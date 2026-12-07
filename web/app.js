@@ -255,6 +255,18 @@ function listen(id, onMessage) {
     };
   });
 }
+function makeRequestId() {
+  const browserCrypto = globalThis.crypto;
+  if (typeof browserCrypto?.randomUUID === 'function') return browserCrypto.randomUUID();
+  if (typeof browserCrypto?.getRandomValues === 'function') {
+    const bytes = browserCrypto.getRandomValues(new Uint8Array(16));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`;
+  }
+  return `${Date.now().toString(16)}-${Math.floor(Math.random() * 2 ** 52).toString(16)}`;
+}
 async function generate(data, revision) {
   if (generating) return;
   generating = true;
@@ -275,7 +287,7 @@ async function generate(data, revision) {
   try {
     const endpoint = revision ? `/api/apps/${revision.id}/revise` : '/api/apps';
     const result = await api(endpoint,'POST',{
-      ...data, request_id: crypto.randomUUID(), locale,
+      ...data, request_id: makeRequestId(), locale,
       ...(revision ? {expected_version:revision.version} : {harness}),
     });
     await listen(result.job_id, feed.update);
