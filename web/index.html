@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en" data-theme="paper">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#F7F5F0">
+  <title>Ulemi</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/ulemi-logo.svg">
+  <link rel="icon" sizes="96x96" type="image/png" href="/favicon-96x96.png">
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header class="top">
+    <div class="shell top-inner">
+      <a class="brand" href="#" aria-label="Ulemi"><img src="/assets/ulemi-logo.svg" alt="" width="32" height="32">Ulemi</a>
+      <nav aria-label="Workspace">
+        <button id="memory" class="quiet" data-text="memory">Canon Memory</button>
+        <button id="theme" class="quiet">Paper</button>
+        <button id="language" class="quiet" aria-label="Change language">EN / 中文</button>
+      </nav>
+    </div>
+  </header>
+  <main class="shell">
+    <div id="notice" class="notice" role="status" hidden></div>
+    <section id="workspace">
+      <div class="studio">
+        <div class="intro">
+          <h1 id="headline">Make an app <em>your way.</em></h1>
+          <p data-text="intro">Describe an app, then keep using and shaping it as your work changes.</p>
+        </div>
+        <form id="composer" class="composer">
+          <label for="goal" data-text="promptLabel">Describe an app</label>
+          <textarea id="goal" rows="4" maxlength="10000" placeholder="A reading list with a checklist and space for notes"></textarea>
+          <div class="composer-footer">
+            <span class="composer-mode">
+              <span class="dot"></span><span id="chosen">Native</span>
+            </span>
+            <button class="primary" id="create" data-text="create">Create app ↗</button>
+          </div>
+        </form>
+      </div>
+      <div class="control-row">
+        <p data-text="harness">Harness</p>
+        <div id="harnesses" class="chips" aria-label="Inference harnesses"></div>
+      </div>
+      <div class="control-row starters">
+        <p data-text="starters">Start with</p>
+        <div id="starters" class="chips"></div>
+      </div>
+      <section class="gallery" aria-labelledby="gallery-label">
+        <div class="section-head">
+          <h2 id="gallery-label" data-text="gallery">Your apps</h2>
+          <div class="actions"><span id="read-speed" class="mono"></span><button id="archive-toggle" class="quiet"></button></div>
+        </div>
+        <div id="cards" class="cards"></div>
+      </section>
+    </section>
+    <section id="stage" hidden>
+      <div class="section-head stage-nav">
+        <a href="#" data-text="back">← Your apps</a>
+        <div class="actions">
+          <button class="quiet" id="activity" data-text="activity">Activity &amp; Eval</button>
+          <button class="primary" id="revise" data-text="revise">Revise</button>
+        </div>
+      </div>
+      <div class="stage-sheet">
+        <div class="stage-heading">
+          <div id="stage-meta" class="mono"></div>
+          <h1 id="stage-title"></h1>
+        </div>
+        <div id="canvas"></div>
+      </div>
+    </section>
+  </main>
+  <dialog id="drawer">
+    <div class="drawer-head">
+      <h2 id="drawer-title"></h2>
+      <button id="close-drawer" class="quiet close" aria-label="Close">×</button>
+    </div>
+    <div id="drawer-body"></div>
+  </dialog>
+</body>
+</html>

@@ -1,149 +1,82 @@
-# LiveUIAgent
+# Ulemi
 
-[Join the waitlist](https://docs.google.com/forms/d/e/1FAIpQLSckrULbwm5t1j0UiV7KwVIUwq2-qsMnI4pkikL7Ii1J6K55QA/viewform) | [Product](https://guios.stonezhang.com/) | [Paper website](https://liveuibench.stonezhang.com/) | [Arxiv](https://arxiv.org/abs/2610.27977) | [LiveUIBench](https://github.com/tongmd/liveuibench) | [Deployment](deploy/README.md) | [DSH integration](packages/dsh-plugin/README.md) | [System design](SYSTEM_DESIGN.md) | [Issues](https://github.com/tongmd/liveuiagent/issues)
+![Ulemi · Make an app your way](assets/ulemi-banner.png)
 
-LiveUIAgent is an open-source runtime for personalized applications. Describe what you need, let an agent create the interface and behavior, and revise the application while keeping its saved state. A shared runtime connects the interface, memory, and service actions. Optional [RecallOS · 知我](RECALLOS.md) integration shares Git-versioned preferences with your agent harnesses.
+Ulemi turns a description into a working app you can open, use, and revise. Checklists, notes, and HTML app storage persist between sessions. The workspace ships as one Rust executable with an embedded web frontend.
 
-## Philosophy
+[简体中文](README.zh-CN.md) · [Product page](https://stonezhang.com/ulemi/)
 
-The user is the developer. Context is the software.
+## Quick start
 
-Our goal is to make software development part of everyday use. Users shape their applications by expressing intent and building context through conversations, data, preferences, and interactions. That context guides how an application works and how it evolves.
-
-![LiveUIAgent application workflow](assets/overview.png)
-
-
-## Applications
-
-Four independent applications generated with Codex: Workspace Layout, 3D Packing, Function Comparison, and Talk Planner. Rotate the 3D views, select chart points and diagram nodes, and reopen an application with its saved state.
-
-<p>
-  <a href="assets/demos/workspace-layout.gif"><img src="assets/demos/workspace-layout.gif" width="400" alt="Room layout: rotate and zoom the 3D workspace, then reopen the saved view" /></a>
-  <a href="assets/demos/3d-packing.gif"><img src="assets/demos/3d-packing.gif" width="400" alt="3D packing: inspect the arrangement from different angles and reopen the saved view" /></a>
-</p>
-<p>
-  <a href="assets/demos/function-comparison.gif"><img src="assets/demos/function-comparison.gif" width="400" alt="Function comparison: select points on the curves and reopen the saved selection" /></a>
-  <a href="assets/demos/talk-planner.gif"><img src="assets/demos/talk-planner.gif" width="400" alt="Talk planning: select a section in the timing diagram and reopen the saved selection" /></a>
-</p>
-
-## Get Started
-
-Requires Node.js 22.19 or later and npm. Linux and macOS are supported by the local workflow.
-
-```bash
-git clone --recurse-submodules https://github.com/tongmd/liveuiagent.git
-cd liveuiagent
-npm ci --workspace @liveuiagent/dsh-plugin --include-workspace-root
-cp .env.example .env
-npm run build
-npm start
+```sh
+cargo run --release --bin ulemi -- serve
 ```
 
-Existing checkouts should run `git submodule update --init --recursive` after pulling.
-RecallOS is pinned at `vendor/recallos` as a Git submodule; web, iOS app, and Android APK workflows fetch the same recorded commit. See [RecallOS integration](RECALLOS.md).
+Open [http://127.0.0.1:19620](http://127.0.0.1:19620). Start with a built-in example for instant playback, or select a configured harness and describe an app. The default database is `ulemi.redb` in the working directory. Use `--db PATH` to choose another file.
 
-Open `http://127.0.0.1:8787`. In Settings, choose a model, configure an OpenAI-compatible API endpoint and key, then describe an application. For example:
-
-> Create a reading tracker with books, notes, and a weekly reading goal.
-
-After using it, ask for a revision:
-
-> Add a filter for unfinished books and keep my existing notes.
-
-Model requests use your configured provider. No model API calls are needed for the offline tests.
-
-## Features
-
-- Application generation and revision through natural-language requests.
-- A shared runtime for component interfaces, persistent data, tools, and service actions.
-- Separate agent-role invocations, validated handoffs, independent result review, and persistent execution records.
-- Model and harness selection through the application settings, with per-app Agent switching that preserves content and interaction state.
-- Memory for saved preferences and context.
-- Background job scheduling, status, and cancellation.
-- Browser-based application evaluation and an AppWorld integration.
-
-## Supported Harnesses
-
-All six harnesses can list and read the signed-in user’s Native, visual, and HTML applications, and request edits from the same conversation. Native and visual edits use the selected harness while preserving the application’s saved executor binding and data. HTML edits use the existing DSH coding service as a tool and report that delegation. Questions read saved content without regenerating the app. Version checks and durable request receipts prevent stale or repeated edits from being silently submitted again.
-
-| Harness | Application representation | Configuration |
-| --- | --- | --- |
-| LiveUIAgent (native) | Application specifications rendered by the shared runtime | Included in the local runtime |
-| Codex | Native component specifications with Codex reasoning and host-managed actions | Configure an authenticated Codex inference relay |
-| DeepSeek Harness | Native component specifications with DSH-backed agent reasoning | Set `LIVEUI_NATIVE_DSH_COMMAND` to an installed DSH CLI |
-| Qwen Code | Native applications and visual workspaces using the configured Qwen API model | Official Qwen Code CLI |
-| Kimi Code | Native applications and visual workspaces using the configured Kimi API model | Official Kimi Code CLI |
-| ZCode | Native applications and visual workspaces using the configured GLM API model | Official ZCode CLI |
-
-See [harness installation](deploy/domestic-harnesses.md) and the [complete system design](SYSTEM_DESIGN.md).
-
-All six harnesses use the same visual workspace runtime: interactive 3D scenes, line/scatter/bar plots, dependency diagrams, responsive layouts, and saved interaction state. The selected harness generates and revises the component tree; the host validates it and preserves the previous version if delivery fails. LiveUIAgent's native harness also generates these workspaces with its configured model, including 3D room layouts and project diagrams.
-
-New applications use A2UI component specifications. Agent roles pass validated contracts to a host executor, which owns permitted service calls and commits reviewed state. Existing HTML applications remain supported; API callers can explicitly request `delivery: "html"` for the [HTML plugin](packages/dsh-plugin/README.md) path.
-
-The web interface is included. [Android and iOS projects](apps/mobile/README.md) package the hosted workspace with native sign-in and secure credential storage, plus an on-device Gemma 4 assistant with verified in-app model downloads. The earlier `apps/shell` React Native prototype renders a limited component subset and is not the mobile release target.
-
-## Configuration
-
-Start with [.env.example](.env.example). Storage paths are local and ignored by Git. Keep real credentials in your environment or local `.env`.
-
-| Setting | Purpose |
-| --- | --- |
-| `PORT`, `HOST` | Local HTTP listener |
-| `DB_PATH` | Persistent SQLite database |
-| `GENERATED_APPS_DIR` | Generated application storage |
-| `OPENAI_API_BASE`, `OPENAI_API_KEY` | Model provider connection |
-| `LIVEUIAGENT_ORCHESTRATOR_MODEL` | Default orchestration model |
-| `LIVEUIAGENT_CODEX_BASE_URL`, `LIVEUIAGENT_CODEX_TOKEN` | Server-only Codex inference relay URL (ending in `/v1`) and bearer token |
-| `LIVEUIAGENT_CODEX_ALLOWED_USERS` | Optional comma-separated account allowlist; unset allows authenticated users |
-| `LIVEUIAGENT_CODEX_MODEL` | Relay model, default `gpt-6-astra`; independent of provider model settings |
-| `LIVEUIAGENT_CODEX_TIMEOUT_MS`, `LIVEUIAGENT_CODEX_MAX_CONCURRENT` | Codex inference deadline (default 180000 ms) and capacity (default 2) |
-| `LIVEUI_NATIVE_DSH_COMMAND`, `LIVEUI_NATIVE_DSH_ARGS` | DSH reasoning executable and optional JSON argument array |
-| `LIVEUI_NATIVE_DSH_TIMEOUT_MS`, `LIVEUI_NATIVE_DSH_MAX_CONCURRENT` | Per-inference deadline and concurrent-worker limit |
-| `LIVEUIAGENT_DSH_API_BASE` | Optional service endpoint for existing or explicit HTML applications |
-
-Codex appears in the harness selector when its server connection is configured. The relay must provide an inference-only `POST /v1/chat/completions` endpoint and manage its Codex login on the relay host. It must disable file, shell, network, MCP and delegated-agent execution; LiveUIAgent retains all application actions. Use HTTPS or a loopback tunnel. The Codex model is fixed by the server. Existing Native apps and visual workspaces can switch their Agent from the app window without changing their identity or saved content. Each app keeps its selected model independently of the default for new apps. Switching waits for active work to finish and rejects stale or unavailable choices. Legacy HTML apps continue to use their DSH coding runtime.
-
-The application settings can override provider settings for the current user. `liveuiagent.config.json` configures optional service and evaluator integrations. For a hosted installation with authentication and persistent storage, follow the [deployment guide](deploy/README.md).
-
-## Development and Contributing
-
-Administrators can ask the selected harness to modify liveUI itself. The harness reads the project and related app history, edits source, and runs configured tests in a persistent development workspace. Explicit continuation requests retain the same conversation and edits. Responses include the actual diff and test results. An installation can enable automatic deployment for selected owners: tested changes enter an independent review and deployment queue, with version checks, backups, and rollback on failed deployment checks. The original conversation shows the recorded deployment outcome. Changes outside the configured deployment scope remain in the workspace with a specific reason.
-
-```bash
-npm run dev
-npm test
-npm run check:docs
-npm run check:release
+```sh
+cargo install --path crates/ulemi-server --locked
+ulemi harness-check --live
+ulemi bench-concurrency
 ```
 
-The frontend source bundle is in `frontend/snapshot/`. After reviewing a frontend change, run `node scripts/update-frontend-manifest.mjs` before building. Set `CHROME_PATH` to run the browser checks:
+Ulemi binds to loopback by default. For a remote workspace, configure `ULEMI_TOKEN` and put the server behind HTTPS. The browser and mobile WebView can use HTTP Basic authentication with any nonempty username and the token as the password. API clients can send the token as a bearer credential. Each database serves one account.
 
-```bash
-npm run test:runtime-ui
-npm run test:driver
-npm run test:evaluator
-npm run test:catalog
+## Harnesses
+
+Select a CLI harness that is already configured on the host. Ulemi starts each turn in a temporary working directory, bounds subprocess concurrency, and records availability and timing. App revisions keep their original harness.
+
+For Native, export one of `OPENLUX_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, or `ANTHROPIC_API_KEY`. Use `ULEMI_PROVIDER` and `ULEMI_MODEL` to set the provider and model explicitly. Set `OPENLUX_BASE_URL` to use a local OpenLux relay. Provider credentials stay in the Rust host. CLI adapters use their own host configuration and authentication.
+
+| Harness | Host probe | TTFT | Total |
+| --- | --- | ---: | ---: |
+| Native | OpenLux HTTP 401 | — | 0.74 s |
+| Codex | Valid A2UI | 48.86 s | 48.86 s |
+| Claude | Upstream HTTP 401 | — | 4.96 s |
+| Antigravity | Valid A2UI | 18.06 s | 18.06 s |
+| DSH | Valid A2UI | 9.56 s | 9.56 s |
+| Qwen | Valid A2UI | 14.47 s | 14.60 s |
+| ZCode | Valid A2UI | 14.43 s | 14.43 s |
+| OpenCode | Deadline expired | — | 80.01 s |
+
+OpenRouter returned HTTP 402 and Gemini returned HTTP 401 when probed separately. The OpenCode diagnostics recorded a rate-limit response before the deadline.
+
+TTFT is the time to the first answer text exposed by the adapter. Line-oriented CLIs can report their first text near completion. The interface displays a progress skeleton before model output arrives.
+
+## Performance
+
+| Metric | Throughput | p50 | p95 | p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Snapshot reads | 15,969,637/s | 0.291 µs | 0.667 µs | 0.834 µs |
+| Durable revisions | 1,038/s | 7.992 ms | 11.856 ms | 19.019 ms |
+
+Across 2,560,000 reads and 1,920 committed revisions, the run found zero lost updates and zero inconsistent versions.
+
+The benchmark runs 64 snapshot readers and 16 optimistic revision writers on eight shared apps. It checks every committed version, compares the final counts against the submitted writes, and exercises HTTP saturation. Saturated requests return HTTP 503 with `Retry-After: 1`. The numbers describe an internal local benchmark and depend on the host and storage.
+
+Playwright covered the English and Chinese workspace at 1440×900 and 390×844. The three live DSH, Antigravity, and ZCode workflows showed the progress view within 61 ms of clicking Create, revised through natural language, and kept their records after reopening. A checklist change took less than 2 ms in the browser handler. DevTools timing resolution reported 0.0 ms for the sampled handler. The same Playwright run checked both favicon endpoints and found zero console errors, page errors, or horizontal overflow.
+
+## App and data APIs
+
+- `GET /api/apps` lists persisted snapshots. `GET /api/apps/{id}` opens an app without inference.
+- `POST /api/apps` and `POST /api/apps/{id}/revise` accept a stable `request_id` and return a job receipt. Revisions require `expected_version`. Send either a natural-language `prompt` or an RFC 6902 `patch`. Stale writes return 409. Follow progress at `/api/jobs/{id}/events`.
+- `/api/apps/{id}/records` and `/api/apps/{id}/notes` expose per-app CRUD. The HTML iframe exposes `window.ulemi.ai(prompt, context)`, the `window.liveuiagent` alias, and host-backed `localStorage`.
+- `PUT /api/apps/{id}/tool-definitions` registers declarative record operations. `POST /api/apps/{id}/tools` invokes a named tool or the public HTTP fetch tool.
+- `GET /evaluator/gui?app_id=…` evaluates A2UI structure and contrast. `POST /evaluator/run` accepts an `app_id` and an array of behavior `steps`.
+- Canon memory uses `CANON_URL` or `http://127.0.0.1:19504` and reads `~/.canon/token`. `CANON_OWNER` selects a Canon workspace. Recall has a 4 ms timeout and local redb preferences provide fallback. The drawer supports preference inspection, explicit edits and forgetting. Ordinary generation prompts are ephemeral.
+
+The store uses pure-Rust redb and publishes committed snapshots with `ArcSwap`. A bounded single writer batches ACID mutations. The A2UI renderer accepts a whitelist of components and properties and enforces a 60-node limit. HTML apps run in an opaque sandbox with a host bridge.
+
+## Legacy data
+
+The TypeScript source is preserved at `legacy-ts-v1`. Android and iOS source remains in `apps/mobile/`.
+
+`ulemi migrate-legacy --input exported-apps.json --db ulemi.redb` imports a normalized JSON export in one transaction. Each array entry supplies `id`, `harness`, a validated `spec`, and optional `version`, `records`, and `local_storage` maps. This importer accepts exported app documents. Direct SQLite database import and conversion of legacy component trees require an export step.
+
+## Verification
+
+```sh
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test && cargo build --release
 ```
 
-Bug reports should include the Node version, harness, reproduction steps, and relevant redacted logs. For changes, open a pull request with a focused description and the checks you ran. Do not include credentials, private deployments, or user application data.
-
-## Evaluation
-
-[LiveUIBench](https://github.com/tongmd/liveuibench) maintains the evaluation dataset, isolated runners, and metrics. It pins this runtime as a Git submodule. Use that repository for benchmark runs and the evaluation protocol.
-
-## Citation
-
-```bibtex
-@misc{zhang2026liveuibench,
-  title = {{LiveUIBench}: Evaluating Agent as App Workflows},
-  author = {Zhang, Tong and Cheng, Yuxuan and Zhang, Ruimin and Peng, Yun and Xie, Tao},
-  year = {2026},
-  eprint = {2610.27977},
-  archivePrefix = {arXiv},
-  primaryClass = {cs.SE},
-  url = {https://arxiv.org/abs/2610.27977}
-}
-```
-
-[BibTeX](citation.bib) · [CITATION.cff](CITATION.cff). Code is licensed under [Apache-2.0](LICENSE).
+The lockfile contains zero `rusqlite` and `libsqlite3-sys` entries. On macOS the executable links the operating system's standard libraries.

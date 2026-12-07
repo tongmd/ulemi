@@ -1,0 +1,30 @@
+[package]
+name = "ulemi-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "ulemi"
+path = "src/main.rs"
+
+[dependencies]
+async-stream.workspace = true
+axum.workspace = true
+base64.workspace = true
+rustls-rustcrypto.workspace = true
+clap.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tower.workspace = true
+uuid.workspace = true
+ulemi-core.workspace = true
+ulemi-store.workspace = true
+ulemi-memory.workspace = true
+ulemi-harness.workspace = true
+ulemi-tools.workspace = true
+ulemi-eval.workspace = true
