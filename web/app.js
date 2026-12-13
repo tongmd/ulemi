@@ -106,8 +106,8 @@ function renderHarnesses() {
     });
     const state = status?.state || 'pending';
     chip.dataset.state = state;
-    chip.title = [label, t(state), status?.detail].filter(Boolean).join(' · ');
-    chip.setAttribute('aria-label', `${label} · ${t(state)}`);
+    chip.title = [label, t(state), status?.detail].filter(Boolean).join(', ');
+    chip.setAttribute('aria-label', `${label}, ${t(state)}`);
     chip.setAttribute('aria-pressed', String(harness === id));
     chip.append(element('span','dot'), label);
     if (status?.ttft_ms != null) chip.append(element('span','mono',elapsed(status.ttft_ms)));
@@ -117,7 +117,7 @@ function renderHarnesses() {
 function renderGallery() {
   const cards = $('#cards');
   $('#archive-toggle').textContent = t(archived ? 'back' : 'archived');
-  $('#read-speed').textContent = gallery.read_ms == null ? '' : `${t('read')} · ${elapsed(gallery.read_ms)}`;
+  $('#read-speed').textContent = gallery.read_ms == null ? '' : `${t('read')}, ${elapsed(gallery.read_ms)}`;
   cards.replaceChildren();
   if (!gallery.apps.length) cards.append(element('p','empty',t('empty')));
   for (const app of gallery.apps) {
@@ -135,7 +135,7 @@ function renderGallery() {
     name.href = url;
     const title = element('h3');
     title.append(name);
-    copy.append(title,element('p','mono',`${app.mode.toUpperCase()}  ·  v${app.version}  ·  ${names[app.harness] || app.harness}`));
+    copy.append(title,element('p','mono',`${app.mode.toUpperCase()} — v${app.version} — ${names[app.harness] || app.harness}`));
     const footer = element('div','card-foot');
     footer.append(element('p','mono',`${app.record_count} ${t('records')}`),button(t('remove'),'',async () => {
       if (!confirm(t('confirm'))) return;
@@ -228,7 +228,7 @@ function progress() {
       } catch { /* Keep the skeleton until the token stream forms valid JSON. */ }
     }
 
-    label.textContent = [t(value.status),value.ttft_ms != null ? `${elapsed(value.ttft_ms)} TTFT` : ''].filter(Boolean).join(' · ');
+    label.textContent = [t(value.status),value.ttft_ms != null ? `${elapsed(value.ttft_ms)} TTFT` : ''].filter(Boolean).join(', ');
     if (value.status === 'done') { meter.max = 1; meter.value = 1; }
     if (value.status === 'delta') { meter.max = 1; meter.value = Math.min(.92,.18 + Math.log1p(value.bytes)/12); }
   }};
@@ -294,7 +294,7 @@ async function generate(data, revision) {
     if (revision) {
       await route();
       if ($('#drawer').open && drawerMode === 'revise') {
-        $('#drawer-body').replaceChildren(element('p','',`${t('done')} · v${current.version}`),feed.region);
+        $('#drawer-body').replaceChildren(element('p','',`${t('done')}, v${current.version}`),feed.region);
       }
     } else {
       location.hash = `app/${result.app_id}`;
@@ -343,7 +343,7 @@ function save(app, key, value, traditionalKey = false) {
         }
       }
     }
-  })().catch(error => { notice(`${t('unsaved')} · ${error.message}`); }).finally(() => pending.delete(path));
+  })().catch(error => { notice(`${t('unsaved')}, ${error.message}`); }).finally(() => pending.delete(path));
   return change.task;
 }
 function renderNode(node, app, depth) {
@@ -503,7 +503,7 @@ function revisionDrawer() {
   input.id = 'revision-prompt'; input.required = true; input.rows = 4;
   input.placeholder = t('revisePlaceholder');
   const submit = element('button','primary',t('apply'));
-  form.append(label,input,element('p','mono',`${names[app.harness]} · v${app.version}`),submit);
+  form.append(label,input,element('p','mono',`${names[app.harness]}, v${app.version}`),submit);
   form.addEventListener('submit',async event => {
     event.preventDefault();
     if (!input.value.trim()) return;
@@ -548,13 +548,13 @@ async function activityDrawer() {
   const body = drawer('activity');
   const [activity, gui] = await Promise.all([api(`/api/apps/${id}/activity`),api(`/evaluator/gui?app_id=${id}`)]);
   if (drawerMode !== 'activity' || !$('#drawer').open) return;
-  body.append(element('p','mono',`${t('latest')} · ${gui.score ?? '—'}`));
+  body.append(element('p','mono',`${t('latest')}, ${gui.score ?? '—'}`));
   for (const issue of gui.issues || []) body.append(element('p','',issue));
   if (!activity.length) body.append(element('p','',t('noActivity')));
   for (const receipt of activity.slice().reverse()) {
     const row = element('article','receipt');
-    row.append(element('p','',`${names[receipt.harness]} · ${t(receipt.status)}`),
-      element('p','mono',`v${receipt.version ?? '—'}  ·  ${elapsed(receipt.total_ms)}  ·  ${elapsed(receipt.ttft_ms)} TTFT`));
+    row.append(element('p','',`${names[receipt.harness]}, ${t(receipt.status)}`),
+      element('p','mono',`v${receipt.version ?? '—'} — ${elapsed(receipt.total_ms)} — ${elapsed(receipt.ttft_ms)} TTFT`));
     if (receipt.error) row.append(element('p','',receipt.error));
     body.append(row);
   }
