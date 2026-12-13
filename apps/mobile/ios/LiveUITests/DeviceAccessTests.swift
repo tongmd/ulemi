@@ -122,7 +122,7 @@ final class DeviceObservationTransferTests: XCTestCase {
         <script>window.sent=0;window.inputs=0;document.addEventListener('submit',e=>{e.preventDefault();window.sent++});document.addEventListener('input',e=>{window.inputs++;window.received=e.target.value});</script>
         <script>window.webkit.messageHandlers.fixtureReady.postMessage(document.readyState);</script></body></html>
         """, baseURL: nil)
-        await fulfillment(of: [ready], timeout: 15)
+        guard await waitForFixture(navigation) else { return }
         let dangerousName = "Desk');window.pwned=true;//\n\"quoted\""
         let model = DeviceAccessModel()
         model.record(DeviceObservation(id: "ble:fixture", source: "CoreBluetooth advertisement", capturedAt: Date(timeIntervalSince1970: 1000),
@@ -160,7 +160,7 @@ final class DeviceObservationTransferTests: XCTestCase {
         });
         </script><script>window.webkit.messageHandlers.fixtureReady.postMessage(document.readyState);</script>
         """, baseURL: nil)
-        await fulfillment(of: [ready], timeout: 15)
+        guard await waitForFixture(navigation) else { return }
         let requestID = UUID(), text = "Accelerometer observed 12:00 UTC: x 0.25 g"
         let first = try await transfer(text, requestID: requestID, web: web) as? [String: Any]
         XCTAssertEqual(first?["ok"] as? Bool, true)
@@ -178,11 +178,19 @@ final class DeviceObservationTransferTests: XCTestCase {
         let ready = expectation(description: "Loaded missing composer fixture")
         let navigation = DeviceTestNavigation(ready); web.configuration.userContentController.add(navigation, name: "fixtureReady"); web.navigationDelegate = navigation
         web.loadHTMLString("<form class='liveui-composer'><textarea>Keep global</textarea></form><section class='app-sheet'>An app without an instruction field</section><script>window.webkit.messageHandlers.fixtureReady.postMessage(document.readyState);</script>", baseURL: nil)
-        await fulfillment(of: [ready], timeout: 15)
+        guard await waitForFixture(navigation) else { return }
         let result = try await transfer("Actual reading", requestID: UUID(), web: web) as? [String: Any]
         XCTAssertEqual(result?["ok"] as? Bool, false)
         let value = try await execute("return document.querySelector('textarea').value", web: web) as? String
         XCTAssertEqual(value, "Keep global")
+    }
+
+    private func waitForFixture(_ navigation: DeviceTestNavigation) async -> Bool {
+        // Starting WebContent alone can take over 15 seconds on a cold simulator.
+        // XCTest reports timeouts and the delegate reports navigation errors.
+        // In either case, avoid evaluating scripts against an unloaded document.
+        await fulfillment(of: [navigation.ready], timeout: 60)
+        return navigation.loaded
     }
 
     private func makeFixtureWebView() -> WKWebView {
@@ -218,10 +226,12 @@ final class DeviceObservationTransferTests: XCTestCase {
 private final class DeviceTestNavigation: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     let ready: XCTestExpectation
     private var completed = false
+    private(set) var loaded = false
     init(_ ready: XCTestExpectation) { self.ready = ready }
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.name == "fixtureReady", !completed else { return }
         completed = true
+        loaded = true
         ready.fulfill()
     }
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { fail(error) }
