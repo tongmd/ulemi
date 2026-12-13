@@ -5,7 +5,7 @@ pub(super) struct Model {
     http: reqwest::Client,
     endpoint: String,
     key: String,
-    name: String,
+    pub(super) name: String,
 }
 
 fn upstream(reason: impl Into<String>) -> Fault {
@@ -19,35 +19,27 @@ impl Model {
         Self {
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(55))
+                .timeout(Duration::from_secs(115))
                 .build()
                 .expect("HTTP client"),
-            endpoint: format!("{}/chat/completions", base.trim_end_matches('/')),
+            endpoint: base.trim_end_matches('/').to_owned(),
             key: std::env::var("OPENAI_API_KEY").unwrap_or_default(),
-            name: std::env::var("ULEMI_MODEL").unwrap_or_else(|_| "gpt-4.1-mini".into()),
+            name: std::env::var("ULEMI_MODEL").unwrap_or_else(|_| "gpt-6.3-astra".into()),
         }
     }
 
-    async fn chat(&self, messages: &[Value], tools: Option<&[Value]>) -> Api<Value> {
+    pub(super) async fn request(&self, path: &str, request: &Value) -> Api<Value> {
         if self.key.trim().is_empty() {
             return Err(Fault(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Model API key is missing".into(),
             ));
         }
-        let mut request = json!({"model":self.name,"messages":messages});
-        if let Some(tools) = tools {
-            if !tools.is_empty() {
-                request["tools"] = json!(tools);
-            }
-        } else {
-            request["response_format"] = json!({"type":"json_object"});
-        }
         let mut response = self
             .http
-            .post(&self.endpoint)
+            .post(format!("{}/{path}", self.endpoint))
             .bearer_auth(&self.key)
-            .json(&request)
+            .json(request)
             .send()
             .await
             .map_err(|_| upstream("Model request failed"))?;
@@ -68,8 +60,19 @@ impl Model {
             }
             data.extend_from_slice(&chunk);
         }
-        let mut body: Value =
-            serde_json::from_slice(&data).map_err(|_| upstream("Invalid model response"))?;
+        serde_json::from_slice(&data).map_err(|_| upstream("Invalid model response"))
+    }
+
+    pub(super) async fn chat(&self, messages: &[Value], tools: Option<&[Value]>) -> Api<Value> {
+        let mut request = json!({"model":self.name,"messages":messages});
+        if let Some(tools) = tools {
+            if !tools.is_empty() {
+                request["tools"] = json!(tools);
+            }
+        } else {
+            request["response_format"] = json!({"type":"json_object"});
+        }
+        let mut body = self.request("chat/completions", &request).await?;
         let message = body
             .pointer_mut("/choices/0/message")
             .map(Value::take)

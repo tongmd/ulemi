@@ -2,7 +2,7 @@ use super::*;
 use ulemi_store::StoreSnapshot;
 
 // Existing apps without an agent or actions keep their original tool set.
-fn allowed(spec: &Value, name: &str) -> bool {
+pub(super) fn allowed(spec: &Value, name: &str) -> bool {
     if spec.get("agent").is_none() && spec.get("actions").is_none() {
         return true;
     }

@@ -29,7 +29,7 @@ impl Default for Canon {
         Self {
             client: reqwest::Client::builder()
                 .no_proxy()
-                .timeout(Duration::from_millis(4))
+                .timeout(Duration::from_millis(250))
                 .build()
                 .expect("Canon HTTP client"),
             base: std::env::var("CANON_URL")

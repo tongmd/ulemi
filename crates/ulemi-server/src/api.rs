@@ -12,6 +12,8 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 mod actions;
 mod agent;
+mod desk;
+mod desk_tools;
 #[cfg(test)]
 mod run_tests;
 mod schedules;
@@ -103,6 +105,7 @@ impl IntoResponse for Fault {
 
 pub async fn startup(state: &State) -> Result<(), Error> {
     agent::recover(state).await?;
+    desk::recover(state).await?;
     schedules::spawn(state.clone());
     Ok(())
 }
@@ -173,6 +176,8 @@ pub fn router(state: State) -> Router {
             get(|| async { Json(json!({"status":"ok","service":"ulemi"})) }),
         )
         .route("/api/activity", get(recent_activity))
+        .route("/api/desk", get(desk::history).post(desk::submit))
+        .route("/api/desk/{id}", get(desk::read))
         .route("/api/apps", get(gallery).post(create))
         .route("/api/apps/{id}", get(open).delete(remove))
         .route("/api/apps/{id}/revise", post(revise))
