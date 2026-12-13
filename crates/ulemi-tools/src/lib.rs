@@ -19,7 +19,7 @@ fn public_v4(ip: Ipv4Addr) -> bool {
             | (203, 0, 113)
     )
 }
-fn public(ip: IpAddr) -> bool {
+pub fn public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => public_v4(ip),
         IpAddr::V6(ip) => {
@@ -57,6 +57,7 @@ async fn fetch_public(input: &str) -> Result<String, &'static str> {
     }
     let client = reqwest::Client::builder()
         .no_proxy()
+        .user_agent("Ulemi/0.1")
         .redirect(reqwest::redirect::Policy::none())
         .resolve_to_addrs(host, &addresses)
         .build()

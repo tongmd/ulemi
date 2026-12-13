@@ -3,7 +3,7 @@ const $ = selector => document.querySelector(selector);
 const strings = {
   zh: {
     welcome:'你的应用从这里开始', intro:'提个问题、开始任务，或创建一个应用。', apps:'我的应用', archiveTitle:'已归档', expand:'放大', shrink:'还原', library:'已归档', gallery:'桌面', memory:'记忆', search:'搜索应用', manage:'管理', activity:'记录', send:'发送',
-    placeholder:'你想做什么？', none:'没有找到应用',
+    placeholder:'问问题、交代任务，或创建应用',closeDesk:'关闭问答',followup:'继续追问', none:'没有找到应用',
     agent:'助手', ask:'让助手操作当前应用', revise:'修改', change:'描述你想修改的界面或功能',
     working:'正在执行…', generating:'正在生成应用…', starters:'从示例开始', confirmAction:'允许助手执行以下指令吗？', canceled:'已取消',
     archive:'归档', restore:'恢复', pin:'置顶', unpin:'取消置顶', remove:'删除', confirm:'从应用列表删除这个应用？',
@@ -16,7 +16,7 @@ const strings = {
   },
   en: {
     welcome:'Your apps start here', intro:'Ask a question, start a task, or build an app.', apps:'My apps', archiveTitle:'Archive', expand:'Expand', shrink:'Restore size', library:'Archive', gallery:'Desktop', memory:'Memory', search:'Search apps', manage:'Manage', activity:'Activity', send:'Send',
-    placeholder:'What would you like to do?', none:'No apps found',
+    placeholder:'Ask a question, start a task, or build an app',closeDesk:'Close conversation',followup:'Continue conversation', none:'No apps found',
     agent:'Agent', ask:'Ask a question or give your agent a task', revise:'Edit', change:'Describe what you want to change',
     working:'Working…', generating:'Building your app…', starters:'Start with an example', confirmAction:'Let the agent run this instruction?', canceled:'Canceled',
     archive:'Archive', restore:'Restore', pin:'Pin', unpin:'Unpin', remove:'Delete', confirm:'Delete this app from your gallery?',
@@ -29,6 +29,11 @@ const strings = {
   }
 };
 Object.assign(strings.zh,{
+  copy:'复制',copied:'已复制',copyFailed:'复制失败',
+  read_app:'读取应用',search_records:'搜索记录',list_schedules:'查看定时任务',list_versions:'查看版本历史',
+  create_app:'创建应用',open_app:'打开应用',modify_app:'修改应用',operate_app:'操作应用',remove_app:'删除应用',
+  search_sources:'检索来源',read_article:'读取正文',web_search:'搜索网页',get_weather:'查询天气',github_repo:'查询 GitHub 仓库',exchange_rate:'查询汇率',search_papers:'检索论文',
+  calculate:'计算',statistics:'统计分析',convert_units:'单位换算',format_json:'格式化 JSON',encode_text:'文本编解码',
   open:'已打开',minimize:'最小化',stop:'停止',running:'正在执行',thinking:'思考中',queued:'等待中',commit:'正在保存',run_action:'执行动作',
   conflicts:'解决编辑冲突',compare:'本地修改已保留。选择要使用的内容。',localValue:'本地',serverValue:'服务端',mine:'保留我的',remote:'使用服务端',changed:'应用版本已变更，请重新确认。',
   versions:'版本历史',preserved:'恢复时会创建一个新版本，已有数据和笔记会保留。',preview:'预览',rollback:'恢复到',current:'当前版本',repaired:'已修复',browser:'浏览器检查',a2ui:'组件检查',syntax:'语法检查',static:'静态检查',validating:'正在验证应用…',repairing:'正在修复应用…',
@@ -36,6 +41,11 @@ Object.assign(strings.zh,{
   action:'应用动作',unknown:'未找到此动作',permissions:'工具权限',selected:'读取选中项',input:'读取输入',checked:'已勾选',unchecked:'未勾选',dedup:'去重',filter:'筛选',map:'格式化',count:'计数',sum:'求和',analyze:'模型分析',sort:'排序'
 });
 Object.assign(strings.en,{
+  copy:'Copy',copied:'Copied',copyFailed:'Copy failed',
+  read_app:'Read app',search_records:'Search records',list_schedules:'List schedules',list_versions:'List versions',
+  create_app:'Create app',open_app:'Open app',modify_app:'Edit app',operate_app:'Operate app',remove_app:'Delete app',
+  search_sources:'Find sources',read_article:'Read article',web_search:'Search the web',get_weather:'Check weather',github_repo:'Look up GitHub repository',exchange_rate:'Check exchange rate',search_papers:'Search papers',
+  calculate:'Calculate',statistics:'Statistics',convert_units:'Convert units',format_json:'Format JSON',encode_text:'Encode or decode text',
   open:'Open',minimize:'Minimize',stop:'Stop',running:'Running',thinking:'Thinking',queued:'Queued',commit:'Saving',run_action:'Run action',
   conflicts:'Review edits',compare:'Your draft is safe. Choose which value to keep.',localValue:'Local',serverValue:'Server',mine:'Keep mine',remote:'Use server value',changed:'The app has changed. Confirm the new version first.',
   versions:'Versions',preserved:'Restoring creates a new version and keeps your data and notes.',preview:'Preview',rollback:'Restore',current:'Current',repaired:'Repaired',browser:'Browser checked',a2ui:'Components checked',syntax:'Syntax checked',static:'Static check',validating:'Checking app…',repairing:'Repairing app…',
@@ -44,6 +54,43 @@ Object.assign(strings.en,{
 });
 let locale = localStorage.getItem('ulemi.language');
 if (!Object.hasOwn(strings,locale)) locale = navigator.language.startsWith('zh') ? 'zh' : 'en';
+// Service names, operation labels and the exact fields shown before a write.
+const connectionLabels = {
+  humanizer:['写作润色','Edit prose'], search_conversations:['搜索历史对话','Search past conversations'],
+  connections:['连接','Connections'], connectionOff:['未连接','Disconnected'], connectionDisconnect:['断开连接','Disconnect'], connectionTools:['个工具','tools'],
+  connectionWarning:[
+    '连接后，此私有工作区可通过所选账号读取记录，并将相关内容发送给模型。每次更改外部数据前都需要再次确认。',
+    'This private workspace can read records through the connected account and send relevant results to its model. Each external change requires separate confirmation.'
+  ],
+  connectionAllow:['允许连接此账号吗？','Connect this account?'], connectionEmpty:['暂无可连接的账号。','No accounts are available.'],
+  connectionWrite:['需确认','Confirmation required'], connectionConfirm:['确认执行','Confirm'], connectionCancel:['取消','Cancel'],
+  connectionAccount:['账号','Account'], service_github:['GitHub','GitHub'], service_drive:['Google 云端硬盘','Google Drive'],
+  service_calendar:['Google 日历','Google Calendar'], service_tasks:['Google 任务','Google Tasks'], service_gmail:['Gmail','Gmail'],
+  service_contacts:['Google 通讯录','Google Contacts'], service_chat:['Google Chat','Google Chat'],
+  github_profile:['查看 GitHub 资料','View GitHub profile'], github_repositories:['列出仓库','List repositories'],
+  github_search_issues:['搜索议题和拉取请求','Search issues and pull requests'], github_issue:['查看议题','Read issue'],
+  github_pull_request:['查看拉取请求','Read pull request'], github_commits:['查看近期提交','List recent commits'],
+  github_runs:['查看工作流运行记录','List workflow runs'], github_file:['读取仓库文件','Read repository file'],
+  github_create_issue:['创建 GitHub 议题','Create a GitHub issue'], github_comment:['发布 GitHub 评论','Post a GitHub comment'],
+  drive_search:['搜索云端硬盘','Search Drive'], drive_list:['列出文件','List files'], drive_get:['查看文件详情','View file details'],
+  docs_read:['读取文档','Read document'], sheets_read:['读取表格','Read spreadsheet'], slides_list:['列出演示文稿中的幻灯片','List slides'],
+  slides_read:['读取幻灯片','Read slide'], docs_create:['新建 Google 文档','Create a Google document'], docs_append:['向 Google 文档追加文字','Append text to a Google document'],
+  calendar_list:['列出日历','List calendars'], calendar_events:['查看日程','List events'], calendar_search:['搜索日程','Search events'],
+  calendar_freebusy:['查看空闲时间','Check availability'], calendar_create_event:['创建 Google 日历日程','Create a Google Calendar event'],
+  tasks_lists:['列出任务清单','List task lists'], tasks_list:['查看任务','List tasks'], tasks_create:['创建 Google 任务','Create a Google task'],
+  gmail_search:['搜索邮件会话','Search email threads'], gmail_messages:['搜索邮件','Search messages'], gmail_get:['阅读邮件','Read message'],
+  gmail_thread:['查看邮件会话','Read email thread'], gmail_draft:['创建 Gmail 草稿','Create a Gmail draft'],
+  contacts_search:['搜索联系人','Search contacts'], chat_spaces:['列出聊天空间','List chat spaces'], chat_messages:['查看聊天消息','Read chat messages'],
+  field_repo:['仓库','Repository'], field_number:['议题或拉取请求编号','Issue or pull request number'], field_title:['标题','Title'],
+  field_body:['正文','Body'], field_to:['收件人','Recipient'], field_subject:['主题','Subject'], field_from:['开始时间','Start'],
+  field_end:['结束时间','End'], field_location:['地点','Location'], field_description:['说明','Description'], field_calendar_id:['日历 ID','Calendar ID'],
+  field_due:['截止日期','Due date'], field_list_id:['任务清单 ID','Task list ID'], field_notes:['备注','Notes'],
+  field_folder_id:['文件夹 ID','Folder ID'], field_doc_id:['文档 ID','Document ID'], field_text:['追加内容','Text to append']
+};
+for (const [key,[zh,en]] of Object.entries(connectionLabels)) {
+  strings.zh[key] = zh;
+  strings.en[key] = en;
+}
 const t = key => strings[locale]?.[key] ?? key;
 const records = new Map(), pending = new Map(), uiState = new Map();
 const board = $('#cards'), goal = $('#goal');
@@ -66,13 +113,32 @@ function notice(message) {
   banner.textContent = message;
   banner.hidden = !message;
 }
+// Android's authenticated transport sends a port only to the top document.
+const android = navigator.userAgent.includes(' UlemiAndroid/');
+let mobileRequest;
+if (android) window.addEventListener('message',event => {
+  if (event.data !== 'ulemi' || !event.ports.length || event.source || mobileRequest) return;
+  const port = event.ports[0], requests = new Map();
+  let next = 0;
+  port.onmessage = ({data}) => {
+    const [id,status,body] = JSON.parse(data);
+    requests.get(id)?.(new Response(status === 204 ? null : body,{status}));
+    requests.delete(id);
+  };
+  mobileRequest = (url,options) => new Promise((resolve,reject) => {
+    const id = ++next;
+    const timeout = setTimeout(() => { requests.delete(id); reject(new Error(t('requestFailed'))); },45000);
+    requests.set(id,response => { clearTimeout(timeout); resolve(response); });
+    port.postMessage(JSON.stringify({id,url,method:options.method,body:options.body}));
+  });
+});
 async function api(url, method = 'GET', data) {
   const options = {method};
   if (data !== undefined) {
     options.headers = {'Content-Type':'application/json'};
     options.body = JSON.stringify(data);
   }
-  const response = await fetch(url, options);
+  const response = await (mobileRequest && method !== 'GET' ? mobileRequest(url,options) : fetch(url,options));
   if (response.ok) return response.status === 204 ? undefined : response.json();
   const body = await response.json().catch(() => ({}));
   const error = new Error(body.error || `${t('requestFailed')} (${response.status})`);
@@ -303,6 +369,8 @@ function language() {
   document.title = 'Ulemi';
   for (const node of document.querySelectorAll('[data-text]')) node.textContent = t(node.dataset.text);
   $('#language').textContent = locale === 'zh' ? 'EN' : '中文';
+  $('#desk-close').setAttribute('aria-label',t('closeDesk'));
+  $('#logout').textContent = locale === 'zh' ? '退出登录' : 'Sign out';
   $('#search').placeholder = t('search');
   $('#archive-toggle').textContent = t(archived ? 'gallery' : 'library');
   $('#quick').replaceChildren(...starters[locale].map(([title,prompt]) => button(title,'starter',() => {
@@ -339,7 +407,9 @@ async function refreshGallery() {
 }
 function renderGallery() {
   const query = $('#search').value.toLowerCase().trim();
-  const empty = !building && !apps.length && !archived && !query && !current;
+  const alone = !$('#desk').hidden && !building && !apps.length && !archived && !query && !current;
+  $('.hub-bar').hidden = board.hidden = alone;
+  const empty = $('#desk').hidden && !building && !apps.length && !archived && !query && !current;
   document.body.classList.toggle('is-empty',empty);
   document.body.classList.toggle('has-apps',!empty);
   $('#welcome').hidden = !empty;
@@ -466,7 +536,26 @@ function contextFor(app,extra) {
   return {tab,selected:selected.slice(0,80),keys:[...(choice.length ? choice : checks)].map(el=>el.dataset.key).slice(0,80),
     ...app.context,...extra};
 }
-function listen(id) {
+async function listen(id) {
+  if (android) {
+    let retries = 0;
+    for (;;) {
+      let job;
+      try {
+        job = await api('/api/jobs/' + id);
+        retries = 0;
+      } catch (e) {
+        if ((e.status && e.status < 500 && e.status !== 429) || ++retries > 12) throw e;
+        notice(locale === 'zh' ? '正在重新连接，任务进度会自动恢复' : 'Reconnecting to check progress');
+        await new Promise(resolve => setTimeout(resolve,Math.min(5000,1000 * retries)));
+        continue;
+      }
+      if (job.status === 'done') return job;
+      if (['failed','interrupted'].includes(job.status)) throw new Error(job.error || t('proseError'));
+      if (['repairing','validating'].includes(job.status)) notice(t(job.status));
+      await new Promise(resolve => setTimeout(resolve,900));
+    }
+  }
   return new Promise((resolve,reject) => {
     const sse = new EventSource('/api/jobs/' + id + '/events');
     sse.onmessage = event => {
@@ -511,6 +600,221 @@ function generate(data, edit) {
     else location.hash = 'app/' + job.app_id;
   });
 }
+// The desktop remembers only receipt IDs in this tab. Closing it starts a fresh thread.
+const turns = $('#desk-turns');
+function saveDesk() {
+  const ids = [...turns.children].map(turn => turn.dataset.id).slice(-24);
+  sessionStorage.setItem('ulemi.desk',JSON.stringify(ids));
+  $('#desk').hidden = !ids.length;
+  renderGallery();
+}
+$('#desk-close').onclick = () => {
+  turns.replaceChildren();
+  saveDesk();
+  goal.focus();
+};
+function sourceLink(url,label) {
+  let target;
+  try { target = new URL(url); } catch {}
+  if (target?.protocol !== 'https:' || target.username || target.password || !/^https:\/\/[^/\\]/i.test(url) || /[\s\\]/.test(url)) {
+    return document.createTextNode(label || '');
+  }
+  const link = element('a','',label || target.hostname);
+  link.href = target.href;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  return link;
+}
+function appendInline(node,text) {
+  let pos = 0;
+  for (const match of text.matchAll(/\[([^\]\n]{1,512})\]\((https:\/\/(?:[^()\s]|\([^()\s]*\))+)\)|\*\*([^*\n]+)\*\*/gi)) {
+    node.append(text.slice(pos,match.index),match[3] ? element('strong','',match[3]) : sourceLink(match[2],match[1]));
+    pos = match.index + match[0].length;
+  }
+  node.append(text.slice(pos));
+}
+function tableCells(line) {
+  if (!line?.includes('|')) return [];
+  const cells = line.trim().split(/(?<!\\)\|/);
+  if (cells.length === 1) return [];
+  if (cells[0] === '') cells.shift();
+  if (cells[cells.length-1] === '') cells.pop();
+  return cells.map(cell => cell.trim().replace(/\\\|/g,'|'));
+}
+function renderAnswer(turn,row,desktop=false) {
+  const answer = element('div','desk-answer');
+  const lines = row.answer.replace(/^#{1,6} +/gm,'').split(/\r?\n/);
+  const paragraph = [];
+  function flush() {
+    const text = paragraph.join('\n').replace(/^\n+|\n+$/g,'');
+    paragraph.length = 0;
+    if (!text) return;
+    const p = element('p');
+    appendInline(p,text);
+    answer.append(p);
+  }
+  for (let i=0; i<lines.length;) {
+    const header = tableCells(lines[i]), divider = tableCells(lines[i+1]);
+    if (!header.some(Boolean) || divider.length !== header.length || !divider.every(s => /^:?-{3,}:?$/.test(s))) {
+      paragraph.push(lines[i++]);
+      continue;
+    }
+    const rows = [];
+    let j = i + 2;
+    while (j < lines.length && lines[j].includes('|')) rows.push(tableCells(lines[j++]));
+    if (!rows.length || rows.some(cells => cells.length !== header.length)) {
+      paragraph.push(...lines.slice(i,j));
+      i = j;
+      continue;
+    }
+    flush();
+    const table = element('table');
+    function addRow(section,cells,tag) {
+      const tr = section.insertRow();
+      for (const text of cells) {
+        const cell = element(tag);
+        if (tag === 'th') cell.scope = 'col';
+        appendInline(cell,text);
+        tr.append(cell);
+      }
+    }
+    addRow(table.createTHead(),header,'th');
+    const body = table.createTBody();
+    for (const cells of rows) addRow(body,cells,'td');
+    answer.append(table);
+    i = j;
+  }
+  flush();
+  turn.append(answer);
+  const links = element('div','desk-sources');
+  for (const source of row.sources || []) links.append(sourceLink(source.url,source.title));
+  if (desktop) {
+    const copy = button(t('copy'),'quiet desk-copy',async () => {
+      copy.disabled = true;
+      try {
+        await navigator.clipboard.writeText(row.answer);
+        copy.textContent = t('copied');
+      } catch { copy.textContent = t('copyFailed'); }
+      setTimeout(() => { copy.textContent = t('copy'); copy.disabled = false; },1800);
+    });
+    copy.dataset.text = 'copy';
+    copy.setAttribute('aria-live','polite');
+    links.append(copy);
+  }
+  if (links.childNodes.length) turn.append(links);
+}
+function showAnswer(turn,row) {
+  renderAnswer(turn,row,true);
+  if (row.tools?.length) showResult(turn,row,true);
+}
+function addTurn(id,prompt) {
+  const turn = element('article','desk-turn');
+  turn.dataset.id = id;
+  turn.append(element('p','desk-question',prompt),element('div','desk-pending',t('thinking')));
+  turns.append(turn);
+  saveDesk();
+  turns.scrollTop = turns.scrollHeight;
+  return turn;
+}
+function confirmTool(node,row) {
+  node.className = 'tool-confirm';
+  const fields = element('dl','tool-confirm-args');
+  function field(label,value) {
+    const content = element('dd','',value);
+    content.dir = 'auto';
+    fields.append(element('dt','',label),content);
+  }
+  field(t('connectionAccount'),row.account);
+  for (const [key,value] of Object.entries(row.args)) {
+    const id = key === 'to' && row.name === 'calendar_create_event' ? 'end' : key;
+    field(t('field_' + id),value);
+  }
+  const actions = element('div','tool-confirm-actions actions');
+  node.replaceChildren(element('strong','',t(row.name)),fields,actions);
+  return new Promise(resolve => {
+    function decide(confirmed) {
+      approve.disabled = decline.disabled = true;
+      resolve(confirmed);
+    }
+    const approve = button(t('connectionConfirm'),'primary',() => decide(true));
+    const decline = button(t('connectionCancel'),'quiet',() => decide(false));
+    actions.append(decline,approve);
+  });
+}
+async function askDesk(prompt,restore) {
+  const parent = turns.querySelectorAll('[data-answered]');
+  const id = restore || requestId();
+  const turn = addTurn(id,prompt);
+  const pending = turn.lastChild;
+  const active = () => turn.isConnected && turns.lastChild === turn && !location.hash && !goal.value;
+  const drop = () => { turn.remove(); saveDesk(); };
+  const poll = () => api('/api/desk/' + encodeURIComponent(id));
+  try {
+    let row = restore ? await poll() : await api('/api/desk','POST',{
+      prompt,request_id:id,locale,local_time:new Date().toString(),parent_id:parent[parent.length-1]?.dataset.id
+    });
+    turn.firstChild.textContent = row.prompt;
+    async function settled(receipt) {
+      while (receipt.status === 'running' && turn.isConnected) {
+        await new Promise(resolve => setTimeout(resolve,650));
+        receipt = await poll();
+      }
+      return receipt;
+    }
+    row = await settled(row);
+    if (!turn.isConnected) return;
+    if (row.intent === 'confirm_tool' && row.status === 'done') {
+      const choice = confirmTool(pending,row);
+      if (turn === turns.lastChild) turns.scrollTop = Math.max(0,turn.offsetTop - turns.offsetTop - 16);
+      const confirmed = await choice;
+      if (!turn.isConnected) return;
+      pending.className = 'desk-pending';
+      pending.textContent = t('working');
+      row = await settled(await api('/api/desk/' + encodeURIComponent(id) + '/confirm','POST',{confirmed}));
+    }
+    if (!turn.isConnected) return;
+    if (row.status !== 'done') throw new Error(row.error || t('failed'));
+    if (row.intent === 'answered') {
+      turn.dataset.answered = '';
+      pending.remove();
+      showAnswer(turn,row);
+      if (turn === turns.lastChild) turns.scrollTop = Math.max(0,turn.offsetTop - turns.offsetTop - 16);
+      return;
+    }
+    if (row.intent === 'remove_app') {
+      pending.replaceWith(button(t('remove') + ' ' + row.title,'quiet',safe(async () => {
+        if (!confirm(row.title + ' — ' + t('confirm'))) return;
+        const path = '/api/apps/' + row.app_id;
+        if ((await api(path)).version !== row.version) throw new Error(t('changed'));
+        await api(path,'DELETE');
+        closeView(row.app_id);
+        drop();
+        await refreshGallery();
+      })));
+      return;
+    }
+    if (row.job_id) {
+      pending.textContent = t('generating');
+      await listen(row.job_id);
+      if (active()) { archived = false; $('#search').value = ''; language(); notice(''); }
+      await refreshGallery();
+    }
+    const open = () => { drop(); location.hash = 'app/' + row.app_id; };
+    if (active()) open();
+    else pending.replaceWith(button(row.title || t('apps'),'quiet',open));
+  } catch (error) {
+    if (restore && error.status === 404) return drop();
+    pending.className = 'desk-error';
+    pending.textContent = error.message;
+    if (!error.status || error.status >= 500) {
+      pending.append(button(locale === 'zh' ? '查看进度' : 'Check progress','quiet',() => {
+        const text = turn.firstChild.textContent;
+        drop();
+        void askDesk(text,id);
+      }));
+    }
+  }
+}
 function showResult(node, result, live=false) {
   const trace = element('div','tool-trace');
   for (const tool of result.tools || []) {
@@ -522,7 +826,10 @@ function showResult(node, result, live=false) {
     if (tool.error) tag.title = tool.error;
     trace.append(tag);
   }
-  if (!live) node.append(element('p','',result.answer || result.error || t(result.status)));
+  if (!live) {
+    if (result.answer) renderAnswer(node,result);
+    else node.append(element('p','',result.error || t(result.status)));
+  }
   if (trace.childElementCount) node.append(trace);
 }
 const active = new Map(), latest = new Map(), waiting = new Map();
@@ -579,20 +886,41 @@ async function onRun(row) {
   for (const tile of board.querySelectorAll('.tile[data-id]')) if (tile.dataset.id===id) markTile(tile,id);
 }
 function followRuns() {
-  const stream = new EventSource('/api/runs/events');
-  stream.onmessage = safe(async e=>{
-    const update = JSON.parse(e.data);
+  async function apply(update) {
     if (!update.snapshot) return onRun(update);
     const missed = new Set([...active.keys(),...waiting.keys()]);
     for (const row of update.snapshot) {
       missed.delete(runPath(row));
-      void onRun(row).catch(err=>notice(err.message));
+      if (row.status === 'running' || latest.get(row.app_id)?.id !== row.id || waiting.has(runPath(row)))
+        void onRun(row).catch(err=>notice(err.message));
     }
     for (const path of missed) {
       const row=await api(path);
       if (row.status!=='running' || active.has(path)) await onRun(row);
     }
-  });
+  }
+  if (!android) {
+    const stream = new EventSource('/api/runs/events');
+    stream.onmessage = safe(e => apply(JSON.parse(e.data)));
+    return;
+  }
+  // Some Android WebViews bypass request interception for EventSource.
+  let timer, refreshing = false;
+  async function refresh() {
+    if (refreshing || document.hidden) return;
+    refreshing = true;
+    clearTimeout(timer);
+    try { await apply(await api('/api/runs')); }
+    catch (error) { if (error.status === 401) notice(error.message); }
+    finally {
+      refreshing = false;
+      timer = setTimeout(refresh,active.size || waiting.size ? 1800 : 15000);
+    }
+  }
+  document.addEventListener('visibilitychange',refresh);
+  window.addEventListener('online',refresh);
+  window.addEventListener('hashchange',refresh);
+  void refresh();
 }
 function awaitResult(row) {
   if (row.status !== 'running') return Promise.resolve(row);
@@ -617,9 +945,9 @@ async function flush(id) {
   const results=await Promise.all([...pending.values()].filter(c=>c.app===id).map(c=>c.task));
   if (results.includes(false) || hasConflicts(id)) throw new Error(t('unsaved'));
 }
-async function ask(prompt,context,action) {
+async function ask(prompt,context,action,userChat=false) {
   const app=current;
-  const input={prompt,action,context:contextFor(app,context),request_id:requestId(),expected_version:app.version};
+  const input={prompt,action,context:contextFor(app,context),user_chat:userChat,request_id:requestId(),expected_version:app.version};
   await flush(app.id);
   const path='/api/apps/'+app.id+'/runs';
   let row;
@@ -628,7 +956,7 @@ async function ask(prompt,context,action) {
     if (e.status) throw e;
     row=await api(path,'POST',input);
   }
-  if (row.status!=='running') await onRun(row);
+  if (android || row.status!=='running') await onRun(row);
   const result=await awaitResult(row);
   if (result.status!=='done') throw new Error(result.error||t(result.status));
   return result.answer;
@@ -947,6 +1275,69 @@ function drawer(mode) {
   if (!$('#drawer').open) $('#drawer').showModal();
   return $('#drawer-body');
 }
+async function connectionsDrawer() {
+  const body = drawer('connections');
+  const section = element('div','connections');
+  const warning = element('p','connection-warning',t('connectionWarning'));
+  const loading = element('p','mono',t('working'));
+  section.append(warning,loading);
+  body.append(section);
+  let rows;
+  try { rows = await api('/api/connections'); }
+  catch (error) { loading.textContent = error.message; return; }
+  if (!section.isConnected || !$('#drawer').open) return;
+  loading.remove();
+  rows = rows.filter(row => row.account || row.available.length);
+  if (!rows.length) section.append(element('p','mono',t('connectionEmpty')));
+  for (const row of rows) {
+    const item = element('article','connection receipt');
+    const service = t('service_' + row.id);
+    const select = element('select','connection-account');
+    select.setAttribute('aria-label',service + ' ' + t('connectionAccount'));
+    const off = new Option(t(row.account ? 'connectionDisconnect' : 'connectionOff'),'');
+    select.append(off);
+    for (const account of new Set([...row.available, row.account])) {
+      if (account) select.append(new Option(account,account));
+    }
+    select.value = row.account;
+    select.disabled = select.options.length <= 1;
+    const feedback = element('p','notice');
+    feedback.hidden = true;
+    feedback.setAttribute('role','status');
+    select.onchange = async () => {
+      const account = select.value, expected = row.account;
+      if (expected === account) return;
+      if (account && !confirm([t('connectionAllow'),service,account,t('connectionWarning')].join('\n\n'))) {
+        select.value = expected;
+        return;
+      }
+      select.disabled = true;
+      feedback.hidden = true;
+      try {
+        await api('/api/connections/' + encodeURIComponent(row.id),'PUT',{account,expected});
+        row.account = account;
+        off.textContent = t(account ? 'connectionDisconnect' : 'connectionOff');
+      } catch (error) {
+        if (error.status === 409 && section.isConnected && $('#drawer').open) {
+          await connectionsDrawer();
+          return;
+        }
+        select.value = expected;
+        feedback.textContent = error.message;
+        feedback.hidden = false;
+      } finally { select.disabled = false; }
+    };
+    const details = element('details','connection-tools');
+    details.append(element('summary','',row.tools.length + (locale === 'zh' ? '' : ' ') + t('connectionTools')));
+    const list = element('ul');
+    for (const tool of row.tools) {
+      list.append(element('li','',t(tool.name) + (tool.write ? ' (' + t('connectionWrite') + ')' : '')));
+    }
+    details.append(list);
+    item.append(element('strong','',service),select,details,feedback);
+    section.append(item);
+  }
+}
 async function memoryDrawer() {
   const body = drawer('memory');
   const status = await api('/api/memory');
@@ -1012,11 +1403,27 @@ async function activityDrawer() {
   const id = current?.id;
   const body = drawer('activity');
   if (!id) {
-    const rows = await api('/api/activity');
+    const [events,answers] = await Promise.all([api('/api/activity'),api('/api/desk')]);
+    const rows = events.concat(answers).sort((a,b) => b.at-a.at);
     if (drawerMode !== 'activity') return;
     if (!rows.length) body.append(element('p','',t('noActivity')));
     for (const event of rows) {
       const row = element('article','receipt');
+      if (event.intent === 'answered') {
+        row.append(element('p','desk-question',event.prompt),element('p','mono',new Date(event.at).toLocaleString(locale)));
+        showAnswer(row,event);
+        row.append(button(t('followup'),'quiet desk-resume',() => {
+          $('#drawer').close();
+          turns.replaceChildren();
+          const turn = addTurn(event.id,event.prompt);
+          turn.lastChild.remove();
+          turn.dataset.answered = '';
+          showAnswer(turn,event);
+          goal.focus();
+        }));
+        body.append(row);
+        continue;
+      }
       row.append(button(event.title,'quiet',() => { $('#drawer').close(); location.hash = 'app/' + event.app_id; }),
         element('p','mono',new Date(event.at).toLocaleString(locale)));
       if (event.prompt) row.append(element('strong','',event.prompt));
@@ -1184,7 +1591,7 @@ $('#composer').addEventListener('submit',safe(async event => {
   const prompt = goal.value.trim();
   if (generating.has(current?.id) || !prompt) return;
   const owner=current;
-  const request=current && !revision ? ask(prompt) : generate({prompt},current);
+  const request = !current ? askDesk(prompt) : revision ? generate({prompt},current) : ask(prompt,undefined,undefined,true);
   goal.value='';
   goal.oninput();
   try { await request; } catch(e) {
@@ -1203,15 +1610,33 @@ goal.onkeydown = event => {
     $('#composer').requestSubmit();
   }
 };
-$('#examples').onclick = () => {
+$('#examples').onclick = safe(async () => {
   const body = drawer('starters');
-  for (const demo of ['reading','packing','dinner','research']) {
-    body.append(button(t(demo),'quiet',safe(async () => {
+  function starter(demo,label) {
+    body.append(button(label,'quiet',safe(async () => {
       $('#drawer').close();
       await generate({demo});
     })));
   }
-};
+  for (const demo of ['reading','packing','dinner','research']) starter(demo,t(demo));
+  const entries = await api('/api/library');
+  if (!entries.length || drawerMode !== 'starters' || !$('#drawer').open) return;
+  body.append(element('h3','',locale === 'zh' ? '更多应用' : 'More apps'));
+  const notices = element('details','connection-tools');
+  notices.append(element('summary','',locale === 'zh' ? '来源与许可' : 'Sources and licenses'));
+  for (const item of [...entries,{id:'humanizer',zh:'写作润色',title:'Humanizer'}]) {
+    const label = locale === 'zh' ? item.zh : item.title;
+    if (item.id !== 'humanizer') starter(item.id,label);
+    const notice = element('details');
+    notice.append(element('summary','',label));
+    notice.ontoggle = safe(async () => {
+      if (notice.open && notice.childElementCount===1)
+        notice.append(element('div','desk-answer',await api('/api/library/'+encodeURIComponent(item.id)+'/license')));
+    });
+    notices.append(notice);
+  }
+  body.append(notices);
+});
 $('#mode').onclick = () => { revision = !revision; controls(); goal.focus(); };
 $('#language').onclick = () => {
   locale = locale === 'zh' ? 'en' : 'zh';
@@ -1239,6 +1664,7 @@ $('#archive-toggle').onclick = safe(async () => {
   else await refreshGallery();
 });
 $('#memory').onclick = safe(memoryDrawer);
+$('#connections').onclick = safe(connectionsDrawer);
 $('#activity').onclick = $('#history').onclick = safe(activityDrawer);
 $('#manage').onclick = safe(manage);
 $('#close-drawer').onclick = () => $('#drawer').close();
@@ -1254,6 +1680,39 @@ document.addEventListener('visibilitychange',()=>{
   if (!document.hidden && current) {showProgress(); void safe(syncRecords)(current);}
 });
 $('#notice').onclick = () => notice('');
+function workspaceBack() {
+  if ($('#drawer').open) $('#drawer').close();
+  else if (!$('#menu-panel').hidden) menu(false);
+  else if (document.body.classList.contains('expanded')) expand(false);
+  else if (location.hash) location.hash = '';
+  else if (!$('#desk').hidden) $('#desk-close').click();
+  else if ($('#search').value) { $('#search').value = ''; renderGallery(); }
+  else if (archived) $('#archive-toggle').click();
+  else return false;
+  return true;
+}
+function receiveText(text) {
+  if (location.hash) {
+    window.addEventListener('hashchange',() => receiveText(text),{once:true});
+    location.hash = '';
+    return;
+  }
+  if ($('#drawer').open) $('#drawer').close();
+  menu(false);
+  goal.value = goal.value ? goal.value + '\n' + text : text;
+  goal.oninput();
+  goal.focus();
+}
+if (android) {
+  $('#logout').hidden = false;
+  $('#logout').onclick = () => { location.href = 'ulemi://logout'; };
+}
+window.addEventListener('offline',() => notice(locale === 'zh' ? '网络已断开，恢复连接后可继续' : 'Offline. Reconnect to continue.'));
+window.addEventListener('online',safe(async () => {
+  notice('');
+  if (current) await syncRecords(current);
+  else await refreshGallery();
+}));
 $('#menu').onclick = () => menu($('#menu-panel').hidden);
 document.addEventListener('click',event => {
   if (!event.target.closest('.top-left') || event.target.closest('#menu-panel button')) menu(false);
@@ -1276,3 +1735,4 @@ followRuns();
 language();
 if (location.hash) safe(refreshGallery)();
 safe(route)();
+for (const id of JSON.parse(sessionStorage.getItem('ulemi.desk') || '[]')) void askDesk('',id);

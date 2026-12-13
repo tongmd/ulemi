@@ -1,0 +1,227 @@
+package dev.ulemi.android;
+
+import android.annotation.SuppressLint;
+import android.app.Activity;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import static dev.ulemi.android.Transport.*;
+import android.view.View;
+import android.view.WindowInsets;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.webkit.*;
+import android.widget.*;
+import org.json.JSONObject;
+
+public final class MainActivity extends Activity {
+    private volatile Transport transport;
+    private Credentials credentials;
+    private View login, progress;
+    private Button submit;
+    private EditText password;
+    private TextView message;
+    private WebView web;
+    private String secret;
+    private boolean ready;
+    private ValueCallback<Uri[]> picker;
+    private final Runnable timeout = () -> failure(R.string.network_error);
+
+    @Override @SuppressLint("SetJavaScriptEnabled")
+    protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        setContentView(R.layout.main);
+        if (Build.VERSION.SDK_INT >= 33) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::handleBack);
+        }
+        if (Build.VERSION.SDK_INT >= 35) {
+            findViewById(R.id.root).setOnApplyWindowInsetsListener((view, insets) -> {
+                var safe = insets.getInsets(WindowInsets.Type.systemBars() |
+                    WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+                view.setPadding(safe.left, safe.top, safe.right, safe.bottom);
+                return WindowInsets.CONSUMED;
+            });
+        }
+        login = findViewById(R.id.login);
+        progress = findViewById(R.id.progress);
+        submit = findViewById(R.id.submit);
+        password = findViewById(R.id.password);
+        password.setSaveEnabled(false);
+        message = findViewById(R.id.message);
+        web = findViewById(R.id.web);
+        credentials = new Credentials(this);
+        WebSettings settings = web.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(false);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        settings.setUserAgentString(settings.getUserAgentString() + " UlemiAndroid/1");
+        WebView.setWebContentsDebuggingEnabled(
+            (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0);
+        web.setWebViewClient(new Workspace());
+        web.setWebChromeClient(new WebChromeClient() {
+            @Override public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> result,
+                                                        FileChooserParams params) {
+                if (!ready || picker != null) return false;
+                picker = result;
+                try {
+                    startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 1);
+                    return true;
+                } catch (ActivityNotFoundException ex) {
+                    picker = null;
+                    return false;
+                }
+            }
+        });
+        submit.setOnClickListener(view -> connect());
+        password.setOnEditorActionListener((view, action, event) -> {
+            if (action != EditorInfo.IME_ACTION_GO) return false;
+            if (submit.isEnabled()) connect();
+            return true;
+        });
+        secret = credentials.read();
+        if (secret != null) connect();
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (Intent.ACTION_SEND.equals(intent.getAction())) {
+            setIntent(intent);
+            if (ready) deliverShare();
+        }
+    }
+
+    private void deliverShare() {
+        if (!Intent.ACTION_SEND.equals(getIntent().getAction())) return;
+        CharSequence text = getIntent().getCharSequenceExtra(Intent.EXTRA_TEXT);
+        setIntent(new Intent());
+        if (text != null && text.length() <= 24000)
+            web.evaluateJavascript("receiveText(" + JSONObject.quote(text.toString()) + ")", null);
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request != 1 || picker == null) return;
+        Uri uri = result == RESULT_OK && data != null ? data.getData() : null;
+        picker.onReceiveValue(uri != null && "content".equals(uri.getScheme()) ? new Uri[]{uri} : null);
+        picker = null;
+    }
+
+    private void connect() {
+        String pass = secret != null ? secret : password.getText().toString();
+        if (pass.isEmpty()) { failure(R.string.empty_password); return; }
+        getSystemService(InputMethodManager.class).hideSoftInputFromWindow(password.getWindowToken(), 0);
+        submit.setEnabled(false);
+        password.setEnabled(false);
+        progress.setVisibility(View.VISIBLE);
+        message.setVisibility(View.GONE);
+        secret = pass;
+        password.getText().clear();
+        transport = new Transport(pass);
+        web.postDelayed(timeout, 30000);
+        web.loadUrl(HOME);
+    }
+
+    private void disconnect() {
+        if (transport != null) transport.close();
+        transport = null;
+    }
+
+    private void failure(int reason) {
+        ready = false;
+        web.removeCallbacks(timeout);
+        web.stopLoading();
+        disconnect();
+        if (reason == R.string.wrong_password || reason == 0) {
+            credentials.forget();
+            secret = null;
+            password.getText().clear();
+        }
+        login.setVisibility(View.VISIBLE);
+        web.setVisibility(View.GONE);
+        progress.setVisibility(View.GONE);
+        password.setVisibility(secret == null ? View.VISIBLE : View.GONE);
+        password.setEnabled(true);
+        submit.setEnabled(true);
+        submit.setText(secret == null ? R.string.submit : R.string.retry);
+        message.setVisibility(reason == 0 ? View.GONE : View.VISIBLE);
+        if (reason != 0) message.setText(reason);
+    }
+
+    private final class Workspace extends WebViewClient {
+        @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+            Transport session = transport;
+            if (session == null || !trusted(request.getUrl()) || !"GET".equals(request.getMethod()))
+                return Transport.error(403);
+            return session.get(request.getUrl());
+        }
+
+        @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+            Uri uri = request.getUrl();
+            if (trusted(uri)) return false;
+            if (!request.isForMainFrame() || !request.hasGesture() || !ready) return true;
+            if ("ulemi://logout".equals(uri.toString())) {
+                failure(0);
+                web.loadUrl("about:blank");
+                web.clearHistory();
+                web.clearCache(true);
+            } else if ("https".equals(uri.getScheme()) && uri.getUserInfo() == null) {
+                try { startActivity(new Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE)); }
+                catch (ActivityNotFoundException ex) {
+                    Toast.makeText(MainActivity.this, R.string.no_browser, Toast.LENGTH_SHORT).show();
+                }
+            }
+            return true;
+        }
+
+        @Override public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+            if (request.isForMainFrame() && transport != null) failure(R.string.network_error);
+        }
+
+        @Override public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse response) {
+            if (request.isForMainFrame() && transport != null)
+                failure(response.getStatusCode() == 401 ? R.string.wrong_password : R.string.network_error);
+        }
+
+        @Override public void onPageFinished(WebView view, String url) {
+            if (!trusted(Uri.parse(url)) || secret == null || ready || submit.isEnabled()) return;
+            web.evaluateJavascript("!!(document.getElementById('goal') && typeof askDesk==='function')", loaded -> {
+                if (isDestroyed() || submit.isEnabled() || ready) return;
+                if (!"true".equals(loaded)) { failure(R.string.network_error); return; }
+                web.removeCallbacks(timeout);
+                transport.attach(web);
+                ready = true;
+                credentials.remember(secret);
+                progress.setVisibility(View.GONE);
+                login.setVisibility(View.GONE);
+                web.setVisibility(View.VISIBLE);
+                web.requestFocus();
+                deliverShare();
+            });
+        }
+    }
+
+    @Override public void onBackPressed() {
+        handleBack();
+    }
+
+    private void handleBack() {
+        if (!ready) { finish(); return; }
+        web.evaluateJavascript("workspaceBack()", handled -> {
+            if (!"true".equals(handled)) moveTaskToBack(true);
+        });
+    }
+
+    @Override protected void onDestroy() {
+        web.removeCallbacks(timeout);
+        if (picker != null) picker.onReceiveValue(null);
+        disconnect();
+        web.destroy();
+        super.onDestroy();
+    }
+}

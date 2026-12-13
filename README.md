@@ -2,11 +2,11 @@
 
 ![Ulemi 应用桌面](assets/ulemi-banner.png)
 
-Ulemi 是一个个人应用桌面。用自然语言描述常用任务，就能创建应用。你可以自己填写表单、勾选清单，也可以让个人智能体在当前应用里代你操作。
+Ulemi 是一个 Rust 个人智能体工作区。你可以直接问问题、交代任务，或把需要反复使用的流程做成应用。网页和 Android 共享同一份应用、数据和操作记录。
 
 ## 使用操作台
 
-1. 第一次打开时，可点选示例填入提示词，修改后点“发送”。也可以直接描述你需要的应用，例如“做一个出发前的行李清单，列出护照、换洗衣物和充电器”。
+1. 在桌面输入“比较北京和上海现在的气温”，可直接看到答复、来源和工具执行记录。继续输入可以追问。关闭问答后可在左上角的“记录”里找回。要创建应用，明确说“做一个出发前的行李清单”。
 2. 在应用中心单击图标打开应用，拖动图标调整顺序。按 `/` 搜索，按回车打开第一项。在电脑上可放大应用窗口。
 3. 打开应用后，底部输入框默认用于给智能体下指令。输入“勾选护照，把还没打包的东西存成一条笔记”，智能体就能读取清单、更新勾选状态并保存笔记。
 4. 想调整应用本身时，切换到修改模式，再输入“加一个填写目的地的输入框”。
@@ -22,6 +22,14 @@ Ulemi 是一个个人应用桌面。用自然语言描述常用任务，就能�
 
 **管理** 中可以查看应用动作及工具权限，预览历史版本或将旧定义恢复为新版本。恢复不会回滚记录和笔记。修改应用后，旧的定时计划失效。确认新动作后再添加计划。定时器以选定时刻为起点按固定间隔运行，夏令时切换后本地钟点可能变化。离线错过多个周期时只补最近一次。需要手动选择内容的动作无法定时执行。
 
+## 连接账号
+
+在左上角菜单打开“连接”，按服务选择账号，确认后再提问。选择“断开”可停止后续访问。账号工具默认关闭。GitHub 可查仓库、议题、拉取请求、提交和工作流。Google 可查云端硬盘、文档、表格、幻灯片、日历、任务、邮件、联系人和 Chat。服务可用性取决于授权范围及对应 API 是否启用。
+
+创建 GitHub 议题或评论、Google 日程或任务、创建或追加文档、保存 Gmail 草稿时，桌面会展示目标账号和完整参数。确认在 15 分钟内有效，同一提案最多执行一次。超时后先到对应服务核实。应用内只开放已连接且列入应用权限的读取操作，必须由用户在输入框直接发起。
+
+仅在自己的单用户工作区开启连接。所有能登录这个工作区的人都可以访问服务器上可选的账号。用服务器的运行用户执行 `gh auth login` 和 `gog auth add 账号` 后，在服务启动环境设置 `ULEMI_CONNECTIONS=1`，并确保 `PATH` 能找到所用命令。密钥留在服务器上。查询结果会发给模型，答复会保存在工作区。
+
 ## 本地运行
 
 安装稳定版 Rust，在仓库根目录执行以下命令。需要模型生成应用或执行指令时，先在启动服务的终端设置 `OPENAI_API_KEY`。
@@ -31,14 +39,20 @@ cargo build --locked --release --bin ulemi
 ./target/release/ulemi serve
 ```
 
-在浏览器中打开 [本地操作台](http://127.0.0.1:19620)。密钥只需在服务端配置。智能体会向模型服务发送本轮指令、当前应用的动作、选区、最近三轮对话和本轮工具结果。带分析步骤的动作会发送该步骤的输入。生成或修改应用时会发送应用需求、启用的项目偏好和待修改的应用定义。
+在浏览器中打开 [本地操作台](http://127.0.0.1:19620)。密钥只需在服务端配置。桌面会发送本轮指令、可用应用摘要、客户端时间和最多四轮追问上下文。应用内智能体会向模型服务发送本轮指令、当前应用的动作、选区、最近三轮对话和本轮工具结果。带分析步骤的动作会发送该步骤的输入。生成或修改应用时会发送应用需求、启用的项目偏好和待修改的应用定义。
 
 | 环境变量 | 用途 | 默认值 |
 | --- | --- | --- |
 | `OPENAI_API_KEY` | 模型服务密钥 | 未设置 |
 | `OPENAI_BASE_URL` | 模型服务地址 | `https://api.openai.com/v1` |
 | `ULEMI_BROWSER_CHECKS` | 设为 `required` 时，新建、修改、恢复都必须通过隔离浏览器检查 | 未设置 |
-| `ULEMI_MODEL` | 生成应用和执行指令使用的模型 | `gpt-4.1-mini` |
+| `ULEMI_MODEL` | 问答、生成应用和执行指令使用的模型 | `gpt-6.3-astra` |
+| `ULEMI_CONNECTIONS` | 设为 `1` 启用账号选择 | 关闭 |
+| `ULEMI_APK_PATH` | 提供已签名的 Android 安装包 | 未设置 |
+| `ULEMI_LIBRARY_DIR` | 预装应用模板目录 | 未设置 |
+| `FIRECRAWL_API_KEY` | 提供额外的网页检索和正文提取服务 | 未设置时使用 Keenable |
+
+实时问答需要模型服务支持 Responses API 的 `web_search`。天气、汇率、公开仓库与论文元数据分别来自 Open-Meteo、Frankfurter、GitHub 和 Crossref。仅用公开信息发起查询。
 
 浏览器检查需要 Node.js、Playwright 和 Chromium 或 Chrome。可运行 `npm install --prefix "$HOME/.ulemi/browser" playwright@1.59.1`，设置 `NODE_PATH="$HOME/.ulemi/browser/node_modules"`。检查期间网络隔离，工具使用模拟回执。未开启强制模式时，A2UI 做组件及动作校验，HTML 优先做浏览器检查，缺少浏览器时做脚本语法检查，缺少 Node.js 时只做静态检查。
 
@@ -50,6 +64,11 @@ cargo build --locked --release --bin ulemi
 
 | 请求 | 用途 |
 | --- | --- |
+| `POST /api/desk` | 传入 `request_id`、`prompt`，追问可附 `parent_id` |
+| `GET /api/desk` | 最近 150 个回答。追加 `/{id}` 可查任务状态 |
+| `POST /api/desk/{id}/confirm` | 传入布尔值 `confirmed`，确认或取消写入提案 |
+| `GET /api/connections` | 查看账号和工具。向 `/{id}` 发送 PUT，传入新 `account` 和旧 `expected` |
+| `GET /api/library` | 列出可安装模板。将选定的 `id` 作为 `demo` 提交给应用创建接口 |
 | `GET /api/apps` | 列出应用 |
 | `GET /api/activity` | 查看最近 40 条应用操作记录 |
 | `GET /api/apps/{id}` | 读取指定应用及版本 |
@@ -103,11 +122,20 @@ A2UI 的按钮用 `props.action` 绑定动作 ID。HTML 可调用 `window.ulemi.
 
 导入在一个事务内完成，遇到重复的应用 ID 会拒绝整批写入。
 
+## 扩展应用
+
+运行 `python3 -B scripts/prepare_apps.py "$HOME/.ulemi/library"`，然后设置 `ULEMI_LIBRARY_DIR="$HOME/.ulemi/library"` 并启动服务。脚本用 Python 3.10 或更高版本下载并核验 [PenguinHarness Apps](https://github.com/Prism-Shadow/penguin-harness-apps) 的固定版本，转换为独立的沙箱页面，并保存来源、修改说明和第三方许可。样式基于 [PenguinHarness 的工作台样式](https://github.com/Prism-Shadow/penguin-harness/blob/d81c37cd93e744ac07cf1e8fa2a302c109ccb3d4/packages/web/public/workbench-ui.css)。
+
+点击输入框旁的 **＋**，选择会议行动簿、冰箱管家、每日一签、学习框图、阅读工作台、英语学习、拼豆创作、考研记忆卡或跑团桌。模板在安装时经过和生成应用相同的校验。数据保存在工作区。学习框图从本地文件导入，英语学习使用内置课程或粘贴文章。沙箱内的导出使用可复制文本或图片预览。
+
+需要润色时，直接发“把这段文字改得自然些，保留所有数据”并附上原文。助手可按需读取 Humanizer 写作参考，支持中文、英语、日语、法语、德语和西班牙语的专项提示。要找历史内容，可以说“帮我找之前讨论北京天气的对话”。搜索范围为最近 150 条已完成的工作区问答。
+
 ## 移动端
 
-[Android 和 iOS 客户端](apps/mobile/)使用固定的托管服务地址和登录认证域，无法直接登录上述自建服务。客户端支持图片查看和设备传感器，智能体请求由服务端处理。
+[下载 Android APK](https://ulemi.pages.dev/ulemi.apk)。安装后填入工作区密码，登录 [在线操作台](https://ulemi.pages.dev)。应用包名为 `dev.ulemi.android`，要求 Android 8.0 及以上版本和可用的系统 WebView。可以在其他应用中分享文本到 Ulemi，编辑后再发送。密码通过 Android Keystore 加密保存，左上角菜单可退出登录。
 
-- Android 需要 JDK 17 或以上版本 和 Android SDK 35。在 `apps/mobile/android` 目录运行 `./gradlew assembleDebug`，调试包位于 `app/build/outputs/apk/debug/`。发布更新时保留原应用 ID，递增 `versionCode`，用原密钥签名后再用[更新打包脚本](apps/mobile/scripts/prepare-android-update.py)生成发布目录。
+在 `apps/mobile/android` 下使用 JDK 17 和 Android SDK 35 运行 `./gradlew assembleDebug assembleRelease lintDebug`。调试包位于 `app/build/outputs/apk/debug/`。发布前用私有签名密钥签名并执行 `apksigner verify`。以后更新需使用同一签名。
+
 - iOS 需要完整的 Xcode。打开 `apps/mobile/ios/LiveUI.xcodeproj`，选择 `LiveUI` 方案。真机运行需配置开发团队和签名。
 
 ## 验证
@@ -117,7 +145,7 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ./target/release/ulemi bench-concurrency
-# 以下两项需要浏览器环境
+# 以下测试需要浏览器环境，公开数据测试需要联网
 cargo test --locked -p ulemi-server -- --ignored
-ULEMI_BIN="$PWD/target/release/ulemi" node crates/ulemi-server/tests/workbench.cjs
+ULEMI_BIN="$PWD/target/release/ulemi" node --test crates/ulemi-server/tests/*.cjs
 ```

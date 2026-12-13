@@ -1,1 +1,18 @@
-<resources><style name="AppTheme" parent="AppTheme.Base"><item name="android:windowLightNavigationBar">true</item></style></resources>
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="AppTheme" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@drawable/bg_workspace</item>
+        <item name="android:statusBarColor">@color/ulemi_bg_top</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:navigationBarColor">@color/ulemi_bg_bottom</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:colorPrimary">@color/ulemi_accent</item>
+        <item name="android:colorPrimaryDark">@color/ulemi_accent_pressed</item>
+        <item name="android:colorAccent">@color/ulemi_accent</item>
+        <item name="android:colorControlActivated">@color/ulemi_accent</item>
+        <item name="android:colorControlHighlight">@color/ulemi_control_highlight</item>
+        <item name="android:textColorPrimary">@color/ulemi_ink_primary</item>
+        <item name="android:textColorSecondary">@color/ulemi_ink_secondary</item>
+        <item name="android:textColorHint">@color/ulemi_ink_hint</item>
+    </style>
+</resources>

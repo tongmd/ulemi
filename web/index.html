@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
   <meta name="theme-color" content="#EEF2F3">
   <title>Ulemi</title>
   <link rel="icon" href="/favicon.ico?v=u2" sizes="any">
@@ -23,6 +23,8 @@
           <button id="history" type="button" class="quiet" data-text="activity">记录</button>
           <button id="archive-toggle" type="button" class="quiet" data-text="library">应用库</button>
           <button id="language" type="button" class="quiet" aria-label="切换语言">EN / 中文</button>
+          <button id="connections" type="button" class="quiet" data-text="connections">连接</button>
+          <button id="logout" type="button" class="quiet" hidden>退出登录</button>
         </div>
       </div>
     </div>
@@ -41,6 +43,11 @@
       <h1 class="welcome-title" data-text="welcome">你的应用从这里开始</h1>
       <p class="welcome-intro" data-text="intro">提个问题、开始任务，或直接生成一个应用。</p>
       <div id="quick" class="quick"></div>
+    </section>
+
+    <section id="desk" hidden>
+      <button id="desk-close" type="button" class="quiet close" aria-label="关闭问答">×</button>
+      <div id="desk-turns" aria-live="polite"></div>
     </section>
 
     <div class="hub-bar">

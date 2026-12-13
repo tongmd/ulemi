@@ -1,5 +1,37 @@
 use super::*;
 
+// These are chat-only reads. They cannot become scheduled action steps.
+pub const ACCOUNT_READS: &[&str] = &[
+    "github_profile",
+    "github_repositories",
+    "github_search_issues",
+    "github_issue",
+    "github_pull_request",
+    "github_commits",
+    "github_runs",
+    "github_file",
+    "drive_search",
+    "drive_list",
+    "drive_get",
+    "docs_read",
+    "sheets_read",
+    "calendar_list",
+    "calendar_events",
+    "calendar_search",
+    "calendar_freebusy",
+    "tasks_lists",
+    "tasks_list",
+    "gmail_search",
+    "gmail_messages",
+    "gmail_get",
+    "gmail_thread",
+    "contacts_search",
+    "chat_spaces",
+    "chat_messages",
+    "slides_list",
+    "slides_read",
+];
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Agent {
@@ -100,16 +132,30 @@ pub(super) fn validate(
             return Err("agent instructions too long".into());
         }
         for tool in &agent.tools {
-            if !matches!(
-                tool.as_str(),
-                "get_app_state"
-                    | "set_field"
-                    | "list_notes"
-                    | "read_note"
-                    | "save_note"
-                    | "fetch_page"
-                    | "analyze"
-            ) || !tools.insert(tool.as_str())
+            if !(ACCOUNT_READS.contains(&tool.as_str())
+                || matches!(
+                    tool.as_str(),
+                    "get_app_state"
+                        | "set_field"
+                        | "list_notes"
+                        | "read_note"
+                        | "save_note"
+                        | "fetch_page"
+                        | "analyze"
+                        | "calculate"
+                        | "statistics"
+                        | "convert_units"
+                        | "format_json"
+                        | "encode_text"
+                        | "web_search"
+                        | "search_sources"
+                        | "read_article"
+                        | "get_weather"
+                        | "exchange_rate"
+                        | "github_repo"
+                        | "search_papers"
+                ))
+                || !tools.insert(tool.as_str())
             {
                 return Err(format!("unknown or duplicate agent tool {tool}"));
             }

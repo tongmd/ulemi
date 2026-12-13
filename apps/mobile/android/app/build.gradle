@@ -1,15 +1,17 @@
 plugins { id 'com.android.application' }
+
 android {
-    namespace 'com.stonezhang.liveui'
+    namespace 'dev.ulemi.android'
     compileSdk 35
     defaultConfig {
-        applicationId 'com.stonezhang.liveui'
+        applicationId 'dev.ulemi.android'
         minSdk 26
         targetSdk 35
-        versionCode = (project.findProperty('updateVersionCode') ?: '6').toInteger()
-        versionName = (project.findProperty('updateVersionName') ?: '0.3.3')
-        testInstrumentationRunner (project.findProperty('updateTestRunner') ?: 'com.stonezhang.liveui.NativeTests')
+        versionCode 3
+        versionName '1.0.2'
     }
-    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
-    buildTypes { release { minifyEnabled false } }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
 }

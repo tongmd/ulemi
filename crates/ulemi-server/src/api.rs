@@ -12,12 +12,21 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 mod actions;
 mod agent;
+mod connections;
 mod desk;
 mod desk_tools;
+mod github;
+mod google;
+mod library;
+mod lookup;
+mod mail;
+mod public_tools;
 #[cfg(test)]
 mod run_tests;
 mod schedules;
+mod utilities;
 mod versions;
+mod web_sources;
 mod workflow;
 use agent::{Model, app_ai};
 use serde::Deserialize;
@@ -170,14 +179,23 @@ pub fn router(state: State) -> Router {
                 )
             }),
         )
+        .route("/ulemi.apk", get(android_package))
         .route("/runtime/{id}", get(runtime))
         .route(
             "/health",
             get(|| async { Json(json!({"status":"ok","service":"ulemi"})) }),
         )
         .route("/api/activity", get(recent_activity))
+        .route("/api/library", get(library::catalog))
+        .route("/api/library/{id}/license", get(library::license))
         .route("/api/desk", get(desk::history).post(desk::submit))
         .route("/api/desk/{id}", get(desk::read))
+        .route("/api/desk/{id}/confirm", post(desk::confirm))
+        .route("/api/connections", get(connections::list))
+        .route(
+            "/api/connections/{id}",
+            axum::routing::put(connections::select),
+        )
         .route("/api/apps", get(gallery).post(create))
         .route("/api/apps/{id}", get(open).delete(remove))
         .route("/api/apps/{id}/revise", post(revise))
@@ -199,6 +217,10 @@ pub fn router(state: State) -> Router {
         .route("/api/apps/{id}/runs", post(agent::launch))
         .route("/api/apps/{id}/runs/{run}", get(agent::read))
         .route("/api/apps/{id}/runs/{run}/stop", post(agent::stop))
+        .route(
+            "/api/runs",
+            get(|Extract(s): Extract<State>| async move { Json(agent::snapshot(&s)) }),
+        )
         .route("/api/runs/events", get(agent::events))
         .route(
             "/api/apps/{id}/schedules",
@@ -225,9 +247,19 @@ async fn protect(Extract(state): Extract<State>, request: Request, next: Next) -
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
         .or_else(|| request.uri().authority().map(|a| a.as_str()));
+    // Allow links to home and the installer, including behind an authenticating
+    // proxy. Host and credential checks below still apply to navigations.
+    let navigation = request.method() == axum::http::Method::GET
+        && matches!(request.uri().path(), "/" | "/ulemi.apk")
+        && headers
+            .get("sec-fetch-mode")
+            .is_some_and(|v| v == "navigate")
+        && headers
+            .get("sec-fetch-dest")
+            .is_some_and(|v| v == "document");
     if headers
         .get("sec-fetch-site")
-        .is_some_and(|site| site == "cross-site")
+        .is_some_and(|site| site == "cross-site" && !navigation)
         || (state.token.is_none()
             && host.is_some_and(|host| {
                 !host
@@ -265,6 +297,10 @@ async fn protect(Extract(state): Extract<State>, request: Request, next: Next) -
     let mut result = next.run(request).await;
     let headers = result.headers_mut();
     headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
@@ -274,6 +310,24 @@ async fn protect(Extract(state): Extract<State>, request: Request, next: Next) -
     );
     headers.entry(header::CONTENT_SECURITY_POLICY).or_insert(HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"));
     result
+}
+
+async fn android_package() -> Api<impl IntoResponse> {
+    let path = std::env::var_os("ULEMI_APK_PATH").ok_or_else(Fault::missing)?;
+    let bytes = tokio::fs::read(path).await.map_err(|_| Fault::missing())?;
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/vnd.android.package-archive",
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                r#"attachment; filename="Ulemi.apk""#,
+            ),
+        ],
+        bytes,
+    ))
 }
 
 fn asset(mime: &'static str, bytes: &'static [u8]) -> impl IntoResponse {
@@ -544,8 +598,11 @@ async fn generate(
     stream: &broadcast::Sender<Value>,
 ) -> Api<AppSpec> {
     if let Some(demo) = &task.input.demo {
-        let value = ulemi_core::demo(demo, task.input.locale.as_deref() == Some("zh"))
-            .ok_or_else(|| Fault::bad("unknown starter"))?;
+        let zh = task.input.locale.as_deref() == Some("zh");
+        let value = match ulemi_core::demo(demo, zh) {
+            Some(spec) => spec,
+            None => library::app(demo, zh).await?,
+        };
         return AppSpec::parse(value).map_err(Fault::bad);
     }
     let old = task.old.as_ref().map(app_spec).transpose()?;

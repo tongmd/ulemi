@@ -20,14 +20,35 @@ const slow = 'How many hours are in a week?';
 const fast = 'How many minutes are in an hour?';
 const failure = 'What is the current weather in Tokyo?';
 const create = 'Create a reusable app for my weekly groceries.';
+const read = 'Check Weekly groceries for Rice, its current version and any scheduled actions.';
+const math = 'What is 6 times 7, and how many meters are in 2.5 km?';
+const search = 'Look up the latest public market bulletin.';
+const past = 'Find my earlier question about Japan.';
+const blocked = new Map([
+  ['Read the weekly list and tell me what is checked.', 'web_search'],
+  ['Read the grocery list and summarize it.', 'create_app'],
+  ['Read my shopping checklist and count the items.', 'operate_app'],
+]);
+const privateTools = new Set(['read_app', 'list_schedules', 'list_versions', 'search_records', 'search_conversations',
+  'calculate', 'statistics', 'convert_units', 'format_json', 'encode_text']);
+const query = 'Most recent public market bulletin';
+const source = {url: 'https://example.org/bulletin', title: 'Market bulletin'};
 const replies = new Map([
   [first, 'Tokyo. <img src=x>'],
   [follow, 'Honshu.'],
   [slow, 'There are 168 hours in a week.'],
   [fast, 'There are 60 minutes in an hour.'],
+  [read, 'Rice is checked. Version 1 has no schedules.'],
+  [math, 'The product is 42 and the distance is 2500 m.'],
+  [search, 'The market bulletin is available.'],
+  [past, 'You asked for the capital of Japan.'],
 ]);
 const spec = {mode: 'a2ui', title: 'Weekly groceries',
   root: {id: 'groceries', type: 'Checklist', props: {items: ['Rice', 'Milk']}}};
+
+function toolCall(name, args) {
+  return {id: 'call_' + name, type: 'function', function: {name, arguments: JSON.stringify(args)}};
+}
 
 async function start(t, mock) {
   const dir = await mkdtemp(join(tmpdir(), 'ulemi-desk-'));
@@ -67,12 +88,32 @@ test('homepage answers, concurrent tasks, history and explicit creation', {timeo
     res.setHeader('Content-Type', 'application/json');
     try {
       assert.equal(req.method, 'POST');
-      assert.equal(req.url, '/v1/chat/completions');
       let body = '';
       for await (const chunk of req) body += chunk;
-      const {model: requested, messages, tools, response_format} = JSON.parse(body);
-      assert.equal(requested, model);
+      const data = JSON.parse(body);
+      assert.equal(data.model, model);
+      if (req.url === '/v1/responses') {
+        calls.push('web_search');
+        assert.equal(data.input, query);
+        assert.equal(data.store, false);
+        assert.deepEqual(data.tools, [{type: 'web_search'}]);
+        assert.ok(!body.includes(spec.title) && !body.includes(replies.get(read)));
+        const citation = {type: 'url_citation', ...source};
+        return res.end(JSON.stringify({output: [
+          {type: 'web_search_call', status: 'completed'},
+          {type: 'message', content: [{type: 'output_text', text: replies.get(search), annotations: [
+            citation, citation, {type: 'url_citation', url: 'file:///ignored'},
+          ]}]},
+        ]}));
+      }
+      assert.equal(req.url, '/v1/chat/completions');
+      const {messages, tools, response_format} = data;
       const message = {role: 'assistant'};
+      function call(name, args) {
+        assert.ok(tools.some(tool => tool.function.name === name));
+        message.content = null;
+        (message.tool_calls ??= []).push(toolCall(name, args));
+      }
       const input = messages.filter(m => m.role === 'user').at(-1).content;
       if (response_format) {
         assert.equal(response_format.type, 'json_object');
@@ -80,9 +121,11 @@ test('homepage answers, concurrent tasks, history and explicit creation', {timeo
         calls.push('generate');
         message.content = JSON.stringify(spec);
       } else {
-        const prompt = [...replies.keys(), failure, create].find(q => input.includes(q));
+        const prompt = [...replies.keys(), ...blocked.keys(), failure, create].find(q => input.includes(q));
         assert.ok(prompt, 'Unexpected desk prompt');
         calls.push(prompt);
+        const results = messages.filter(m => m.role === 'tool');
+        const byId = new Map(results.map(m => [m.tool_call_id, JSON.parse(m.content)]));
         if (prompt === follow) {
           assert.ok(JSON.stringify(messages).includes(first));
           assert.ok(JSON.stringify(messages).includes(replies.get(first)));
@@ -92,10 +135,59 @@ test('homepage answers, concurrent tasks, history and explicit creation', {timeo
           return res.end(JSON.stringify({error: {message: 'Fixture unavailable'}}));
         }
         if (prompt === slow) await held;
-        if (prompt === create) {
-          assert.ok(tools.some(tool => tool.function.name === 'create_app'));
-          message.content = null;
-          message.tool_calls = [{id: 'build', type: 'function', function: {name: 'create_app', arguments: '{}'}}];
+        if (prompt === create) call('create_app', {});
+        else if (prompt === search) call('web_search', {query});
+        else if (prompt === math && !results.length) {
+          call('calculate', {expression: '6 * 7'});
+          call('convert_units', {value: 2.5, from: 'km', to: 'm'});
+        } else if (prompt === math) {
+          assert.equal(results.length, 2);
+          assert.equal(byId.get('call_calculate').result, 42);
+          assert.equal(byId.get('call_convert_units').result, 2500);
+          assert.equal(byId.get('call_convert_units').unit, 'm');
+          message.content = replies.get(math);
+        } else if (prompt === past && !results.length) {
+          call('search_conversations', {query:'Japan'});
+        } else if (prompt === past) {
+          const hits = byId.get('call_search_conversations').matches;
+          assert.equal(hits.length, 1);
+          assert.equal(hits[0].prompt, first);
+          assert.equal(hits[0].answer, replies.get(first));
+          assert.deepEqual(new Set(tools.map(tool => tool.function.name)), privateTools);
+          message.content = replies.get(past);
+        } else if ((prompt === read || blocked.has(prompt)) && !results.length) {
+          const reader = tools.find(tool => tool.function.name === 'read_app');
+          const [app_id] = reader.function.parameters.properties.app_id.enum;
+          call('read_app', {app_id});
+        } else if (prompt === read || blocked.has(prompt)) {
+          const {id, fields} = byId.get('call_read_app');
+          assert.ok(id);
+          assert.deepEqual(fields.filter(field => field.checked).map(field => field.label), ['Rice']);
+          assert.deepEqual(new Set(tools.map(tool => tool.function.name)), privateTools);
+          if (blocked.has(prompt)) {
+            // A model can still return an unoffered call. The server must reject it before dispatch.
+            const name = blocked.get(prompt);
+            const args = name === 'web_search' ? {query: 'Private list: Rice'} : name === 'operate_app' ? {app_id: id} : {};
+            message.content = null;
+            message.tool_calls = [toolCall(name, args)];
+          } else if (results.length === 1) {
+            call('search_records', {query: 'Rice'});
+            call('list_versions', {app_id: id});
+            call('list_schedules', {app_id: id});
+          } else {
+            assert.equal(results.length, 4);
+            const hits = byId.get('call_search_records').apps;
+            assert.deepEqual(hits.map(app => app.id), [id]);
+            assert.deepEqual(hits[0].fields.map(f => [f.label, f.checked]), [['Rice', true]]);
+            const versions = byId.get('call_list_versions');
+            assert.equal(versions.app_id, id);
+            assert.equal(versions.current_version, 1);
+            assert.equal(versions.versions.length, 1);
+            const schedules = byId.get('call_list_schedules');
+            assert.equal(schedules.app_id, id);
+            assert.deepEqual(schedules.schedules, []);
+            message.content = replies.get(read);
+          }
         } else message.content = replies.get(prompt);
       }
       res.end(JSON.stringify({model, choices: [{index: 0, message, finish_reason: message.tool_calls ? 'tool_calls' : 'stop'}]}));
@@ -112,6 +204,14 @@ test('homepage answers, concurrent tasks, history and explicit creation', {timeo
   const browser = await chromium.launch().catch(() => chromium.launch({channel: 'chrome'}));
   t.after(() => browser.close());
   const page = await browser.newPage({locale: 'en-US', baseURL: origin});
+  const headers = {'sec-fetch-site':'cross-site','sec-fetch-mode':'navigate','sec-fetch-dest':'document'};
+  const home = await page.request.get('/', {headers});
+  assert.equal(home.status(), 200);
+  assert.equal(home.headers()['cache-control'], 'private, no-store');
+  assert.equal((await page.request.get('/ulemi.apk', {headers})).status(), 404);
+  assert.equal((await page.request.get('/api/apps', {headers})).status(), 403);
+  assert.equal((await page.request.get('/', {headers:{...headers,'sec-fetch-dest':'iframe'}})).status(), 403);
+  assert.equal((await page.request.post('/api/desk', {headers})).status(), 403);
   page.setDefaultTimeout(12000);
   const submissions = [];
   page.on('request', req => {
@@ -123,6 +223,11 @@ test('homepage answers, concurrent tasks, history and explicit creation', {timeo
   async function get(path) {
     const response = await page.request.get(path);
     assert.ok(response.ok(), path + ' returned ' + response.status());
+    return response.json();
+  }
+  async function replay(id, prompt, parent_id, expected = 202) {
+    const response = await page.request.post('/api/desk', {data: {request_id: id, prompt, parent_id}});
+    assert.equal(response.status(), expected);
     return response.json();
   }
   async function submit(prompt, parent) {
@@ -157,6 +262,7 @@ test('homepage answers, concurrent tasks, history and explicit creation', {timeo
     await answer.filter({hasText: replies.get(prompt)}).waitFor();
     assert.equal(await answer.locator('img').count(), 0);
     assert.equal(await turn.count(), 1);
+    return turn;
   }
 
   await page.goto('/');
@@ -191,6 +297,13 @@ test('homepage answers, concurrent tasks, history and explicit creation', {timeo
   const a = await submit(slow, null);
   for (let i = 0; i < 100 && !calls.includes(slow); i++) await delay(20);
   assert.ok(calls.includes(slow));
+  const duplicates = await Promise.all(Array.from({length: 8}, () => replay(a, slow)));
+  for (const row of duplicates) {
+    assert.equal(row.id, a);
+    assert.equal(row.status, 'running');
+  }
+  await replay(a, fast, null, 409);
+  assert.equal(calls.filter(prompt => prompt === slow).length, 1);
   const b = await submit(fast);
   assert.notEqual(a, b);
   await goal.fill('Unsent draft');
@@ -204,14 +317,60 @@ test('homepage answers, concurrent tasks, history and explicit creation', {timeo
   assert.equal(await goal.inputValue(), 'Unsent draft');
   assert.deepEqual((await get('/api/desk')).map(row => row.id).sort(), [...saved, a, b].sort());
 
-  await finish(await submit(failure), 'failed');
+  // Follow the newest question, even though the earlier reply arrived later.
+  const failed = await finish(await submit(failure, b), 'failed');
+  const errorTurn = page.locator('#desk .desk-turn').filter({has: page.locator('.desk-question', {hasText: failure})});
+  await errorTurn.locator('.desk-error').filter({hasText: failed.error}).waitFor();
+  assert.deepEqual((await get('/api/desk')).map(row => row.id).sort(), [...saved, a, b].sort());
   assert.deepEqual((await get('/api/apps')).apps, []);
   assert.equal(new URL(page.url()).hash, '');
   assert.deepEqual(calls, [first, follow, slow, fast, failure]);
-  await finish(await submit(create));
+  const built = await finish(await submit(create, b));
+  assert.equal(built.intent, 'create_app');
   await page.locator('#stage-title').getByText(spec.title, {exact: true}).waitFor();
+  assert.equal((await replay(built.id, create, b)).job_id, built.job_id);
   assert.deepEqual((await get('/api/apps')).apps.map(app => app.title), [spec.title]);
-  assert.deepEqual(submissions, [first, follow, slow, fast, failure, create]);
-  assert.deepEqual(calls, [...submissions, 'generate']);
+  const records = '/api/apps/' + built.app_id + '/records';
+  const [write] = await Promise.all([
+    page.waitForResponse(r => r.url().startsWith(origin + records + '/') && r.request().method() === 'PATCH'),
+    page.getByRole('checkbox', {name: 'Rice'}).check(),
+  ]);
+  assert.ok(write.ok());
+  await page.locator('#minimize').click();
+  await page.locator('#stage').waitFor({state: 'hidden'});
+  const before = await get(records);
+  const report = await finish(await submit(read));
+  assert.deepEqual(report.tools, ['read_app', 'search_records', 'list_versions', 'list_schedules'].map(name => ({name, ok: true})));
+  await visibleReply(read);
+  const result = await finish(await submit(search, report.id));
+  assert.deepEqual(result.sources, [source]);
+  await visibleReply(search);
+  await page.locator('#desk a[href="' + source.url + '"]').waitFor();
+  const calculated = await finish(await submit(math, result.id));
+  const trace = (await visibleReply(math)).locator('.tool-trace span');
+  const labels = await trace.allTextContents();
+  assert.equal(labels.length, 2);
+  assert.match(labels[0], /^✓ .*calc/i);
+  assert.match(labels[1], /^✓ .*unit/i);
+  const expectedTools = [{name: 'calculate', ok: true}, {name: 'convert_units', ok: true}];
+  assert.deepEqual(calculated.tools, expectedTools);
+  const answers = await get('/api/desk');
+  assert.deepEqual(answers.find(row => row.id === calculated.id).tools, expectedTools);
+  await page.locator('#menu').click();
+  await page.locator('#history').click();
+  await history(math).locator('.tool-trace').waitFor();
+  assert.deepEqual(await history(math).locator('.tool-trace span').allTextContents(), labels);
+  await page.locator('#close-drawer').click();
+  for (const prompt of blocked.keys()) {
+    await finish(await submit(prompt, calculated.id), 'failed');
+  }
+  assert.deepEqual(await get('/api/desk'), answers);
+  assert.equal((await finish(await submit(past, calculated.id))).answer, replies.get(past));
+  assert.deepEqual(await get(records), before);
+  assert.deepEqual((await get('/api/apps')).apps.map(app => app.title), [spec.title]);
+  const denied = [...blocked.keys()];
+  assert.deepEqual(submissions, [first, follow, slow, fast, failure, create, read, search, math, ...denied, past]);
+  assert.deepEqual(calls, [first, follow, slow, fast, failure, create, 'generate', read, read, read, search, 'web_search',
+    math, math, ...denied.flatMap(prompt => [prompt, prompt]), past, past]);
   assert.deepEqual(errors, []);
 });

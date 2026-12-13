@@ -16,8 +16,11 @@ fn nodes<'a>(node: &'a Value, out: &mut Vec<&'a Value>) {
     }
 }
 
-fn summary(app: &Value, nodes: &[&Value]) -> Value {
+fn summary(app: &Value, nodes: Option<&[&Value]>) -> Value {
     let spec = &app["spec"];
+    let mut info =
+        json!({"id":app["id"],"title":spec["title"],"mode":spec["mode"],"version":app["version"]});
+    let Some(nodes) = nodes else { return info };
     let actions = spec["actions"]
         .as_array()
         .into_iter()
@@ -42,8 +45,8 @@ fn summary(app: &Value, nodes: &[&Value]) -> Value {
         }
     }
     let description: String = labels.join(", ").chars().take(160).collect();
-    json!({"id":app["id"],"title":spec["title"],"mode":spec["mode"],
-        "version":app["version"],"description":description})
+    info["description"] = json!(description);
+    info
 }
 
 // Filter full values before clipping, so a match near the end of a long note
@@ -122,7 +125,7 @@ pub(super) fn catalog(state: &State) -> Value {
             }
             let mut tree = Vec::new();
             nodes(&app["spec"]["root"], &mut tree);
-            Some(summary(app, &tree))
+            Some(summary(app, Some(&tree)))
         });
     let mut truncated = false;
     let apps = section(apps, "", 12_000, &mut truncated);
@@ -155,32 +158,73 @@ fn display_data(tree: &[&Value]) -> impl Iterator<Item = Value> {
     })
 }
 
-pub(super) fn read(state: &State, id: &str, query: Option<&str>) -> Result<Value, String> {
-    if !identifier(id) {
-        return Err("Invalid app ID".into());
-    }
-    let query = query.unwrap_or_default().trim().to_lowercase();
+fn normalized(query: &str) -> Result<String, String> {
+    let query = query.trim().to_lowercase();
     if query.len() > 512 {
         return Err("Search text too long".into());
     }
+    Ok(query)
+}
+
+pub(super) fn read(state: &State, id: &str, query: Option<&str>) -> Result<Value, String> {
+    let query = normalized(query.unwrap_or_default())?;
+    read_at(&state.store.snapshot(), id, &query, false)
+}
+
+// All apps in a search share one snapshot and the same record visibility checks as read_app.
+pub(super) fn search(state: &State, catalog: &Value, query: &str) -> Result<Value, String> {
+    let query = normalized(query)?;
+    if query.is_empty() {
+        return Err("Provide a nonempty search term".into());
+    }
     let snapshot = state.store.snapshot();
+    let mut seen = std::collections::HashSet::new();
+    let mut partial = catalog["truncated"] == true;
+    let entries = catalog["apps"].as_array().ok_or("Invalid app catalog")?;
+    let hits = entries.iter().filter_map(|item| {
+        let id = item["id"].as_str()?;
+        if !seen.insert(id) {
+            return None;
+        }
+        let mut view = read_at(&snapshot, id, &query, true).ok()?;
+        partial |= view["truncated"] == true;
+        let fields = view.as_object_mut()?;
+        fields.retain(|_, value| !value.as_array().is_some_and(Vec::is_empty));
+        fields.values().any(Value::is_array).then_some(view)
+    });
+    let mut truncated = false;
+    let apps = section(hits, "", 11_900, &mut truncated);
+    Ok(json!({"apps":apps,"truncated":truncated || partial}))
+}
+
+fn read_at(
+    snapshot: &StoreSnapshot,
+    id: &str,
+    query: &str,
+    cross_app: bool,
+) -> Result<Value, String> {
+    if !identifier(id) {
+        return Err("Invalid app ID".into());
+    }
     let app = snapshot
         .get(Table::Apps, &account_key(id))
-        .filter(|app| active(&snapshot, id, app))
+        .filter(|app| active(snapshot, id, app))
         .ok_or("App not found")?;
     let spec = &app["spec"];
     let mut tree = Vec::new();
     nodes(&spec["root"], &mut tree);
-    let mut result = summary(app, &tree);
+    // The desktop already received the descriptions when it loaded the catalog.
+    let mut result = summary(app, (!cross_app).then_some(tree.as_slice()));
+    let limit = if cross_app { 3_000 } else { usize::MAX };
     let prefix = app_prefix(id);
     let mut truncated = false;
     if actions::allowed(spec, "get_app_state") {
         if spec["mode"] == "a2ui" {
             let mut fields = Vec::new();
-            actions::fields(&spec["root"], &snapshot, &prefix, &mut fields);
+            actions::fields(&spec["root"], snapshot, &prefix, &mut fields);
             fields.retain(|f| f["value"].is_string() || f["value"].is_boolean());
-            result["fields"] = section(fields, &query, 8000, &mut truncated);
-            result["data"] = section(display_data(&tree), &query, 5000, &mut truncated);
+            result["fields"] = section(fields, query, limit.min(8000), &mut truncated);
+            result["data"] = section(display_data(&tree), query, limit.min(5000), &mut truncated);
         } else if spec["mode"] == "html" {
             let start = format!("{prefix}html.");
             let records = snapshot
@@ -198,7 +242,7 @@ pub(super) fn read(state: &State, id: &str, query: Option<&str>) -> Result<Value
                     }
                     Some(json!({"key":key, "value":value}))
                 });
-            result["records"] = section(records, &query, 8000, &mut truncated);
+            result["records"] = section(records, query, limit.min(8000), &mut truncated);
         }
     }
     if actions::allowed(spec, "list_notes") {
@@ -212,7 +256,7 @@ pub(super) fn read(state: &State, id: &str, query: Option<&str>) -> Result<Value
             }
             entry
         });
-        result["notes"] = section(notes, &query, 6000, &mut truncated);
+        result["notes"] = section(notes, query, limit.min(6000), &mut truncated);
     }
     result["truncated"] = json!(truncated);
     Ok(result)
@@ -299,6 +343,73 @@ mod tests {
         for id in ["old", "foreign", "missing", "pack/node.notes"] {
             assert!(read(&state, id, None).is_err());
         }
+
+        let hits = search(&state, &list, "   PaSSpOrt ").unwrap();
+        assert_eq!(hits["apps"].as_array().unwrap().len(), 1);
+        let hit = &hits["apps"][0];
+        assert_eq!(hit["id"], "pack");
+        assert_eq!(hit["fields"].as_array().unwrap().len(), 1);
+        assert_eq!(hit["fields"][0]["label"], "Passport");
+        assert_eq!(hit["notes"][0]["text"], "Passport");
+        assert!(!hit.to_string().contains("Flight 42"));
+        let titles = search(&state, &list, "visible").unwrap();
+        assert_eq!(titles["apps"][0]["notes"], limited["notes"]);
+        for query in ["private", "hidden()", "Save unpacked items"] {
+            assert_eq!(search(&state, &list, query).unwrap()["apps"], json!([]));
+        }
+        assert!(search(&state, &list, "  ").is_err());
+        assert!(search(&state, &list, &"a".repeat(513)).is_err());
+    }
+
+    #[tokio::test]
+    async fn search_rechecks_access_and_bounds_the_combined_result() {
+        let _ = rustls_rustcrypto::provider().install_default();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("search.redb"), 16).unwrap();
+        let mut update = Mutation::default();
+        for i in 0..10 {
+            let id = format!("app{i}");
+            let app = json!({"id":id,"version":1,"spec":{"mode":"html","title":"Travel","html":"<p>hidden</p>"}});
+            let record = json!({"key":"plans","value":format!("{}行李", "文".repeat(490))});
+            update
+                .changes
+                .push(Change(Table::Apps, account_key(&id), Some(app)));
+            update.changes.push(Change(
+                Table::Records,
+                format!("{}html.1", app_prefix(&id)),
+                Some(record),
+            ));
+        }
+        store.write(update).await.unwrap();
+        let state = State::new(store, None);
+        let list = catalog(&state);
+        state
+            .store
+            .write(Mutation {
+                changes: vec![Change(
+                    Table::Preferences,
+                    flag_key("app0", "archived"),
+                    Some(json!(true)),
+                )],
+                ..Mutation::default()
+            })
+            .await
+            .unwrap();
+        let subset = json!({"apps":[{"id":"app0"},{"id":"app1"},{"id":"app1"},{"id":"missing"}]});
+        let hits = search(&state, &subset, "行李").unwrap();
+        assert_eq!(hits["apps"].as_array().unwrap().len(), 1);
+        assert_eq!(hits["apps"][0]["id"], "app1");
+        assert_eq!(hits["truncated"], false);
+        assert!(
+            hits["apps"][0]["records"][0]["value"]
+                .as_str()
+                .unwrap()
+                .contains("行李")
+        );
+        let hits = search(&state, &list, "行李").unwrap();
+        assert_eq!(hits["truncated"], true);
+        assert!(hits["apps"].as_array().unwrap().len() < 9);
+        assert!(hits.to_string().len() <= 12_000);
     }
 
     #[test]

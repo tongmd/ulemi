@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Spacious portrait rhythm (available height >= 540dp) -->
+    <dimen name="login_screen_padding_top">28dp</dimen>
+    <dimen name="login_screen_padding_bottom">48dp</dimen>
+    <dimen name="login_mark_frame_size">64dp</dimen>
+    <dimen name="login_brand_title_margin_top">14dp</dimen>
+    <dimen name="login_welcome_margin_top">6dp</dimen>
+    <dimen name="login_card_margin_top">26dp</dimen>
+    <dimen name="login_card_padding_vertical">24dp</dimen>
+</resources>

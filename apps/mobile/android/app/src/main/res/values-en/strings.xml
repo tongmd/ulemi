@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Ulemi</string>
+    <string name="login_welcome">Your personal workspace</string>
+    <string name="password_hint">Workspace password</string>
+    <string name="brand_mark_description">Ulemi mark</string>
+    <string name="submit">Enter workspace</string>
+    <string name="retry">Try again</string>
+    <string name="wrong_password">Incorrect password, please try again</string>
+    <string name="network_error">Unable to connect right now, please check your network and try again</string>
+    <string name="empty_password">Please enter your workspace password</string>
+    <string name="no_browser">No browser app available</string>
+</resources>
