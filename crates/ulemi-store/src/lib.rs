@@ -65,6 +65,7 @@ pub enum Error {
 pub enum Guard {
     Missing(Table, String),
     Present(Table, String),
+    Expected(Table, String, Option<Value>),
     Version(String, u64),
 }
 
@@ -157,6 +158,11 @@ fn validate(snapshot: &StoreSnapshot, guards: &[Guard]) -> Result<(), Error> {
             Guard::Present(table, key) if snapshot.get(*table, key).is_none() => {
                 return Err(Error::Missing);
             }
+            Guard::Expected(table, key, expected)
+                if snapshot.get(*table, key) != expected.as_ref() =>
+            {
+                return Err(Error::Conflict);
+            }
             Guard::Version(key, version) => {
                 let app = snapshot.get(Table::Apps, key).ok_or(Error::Missing)?;
                 if app["version"].as_u64() != Some(*version) {
@@ -242,4 +248,30 @@ fn commit(
         txn.commit()?;
     }
     Ok(replies)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expected_record_distinguishes_missing_null_and_changed() {
+        let mut snapshot = StoreSnapshot::default();
+        let check = |state: &StoreSnapshot, expected| {
+            validate(
+                state,
+                &[Guard::Expected(Table::Records, "k".into(), expected)],
+            )
+        };
+        check(&snapshot, None).unwrap();
+        let records = Table::Records as usize;
+        snapshot.tables[records].insert("k".into(), Arc::new(Value::Null));
+        assert!(matches!(check(&snapshot, None), Err(Error::Conflict)));
+        check(&snapshot, Some(Value::Null)).unwrap();
+        snapshot.tables[records].insert("k".into(), Arc::new(Value::Bool(true)));
+        assert!(matches!(
+            check(&snapshot, Some(Value::Null)),
+            Err(Error::Conflict)
+        ));
+    }
 }

@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="en" data-theme="paper">
+<html lang="zh-CN">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#F7F5F0">
-  <title>Ulemi</title>
+  <meta name="theme-color" content="#F3F6FA">
+  <title>Ulemi 操作台</title>
   <link rel="icon" href="/favicon.ico?v=u2" sizes="any">
   <link rel="icon" sizes="96x96" type="image/png" href="/favicon-96x96.png?v=u2">
   <link rel="stylesheet" href="/style.css">
@@ -12,71 +12,50 @@
 </head>
 <body>
   <header class="top">
-    <div class="shell top-inner">
-      <a class="brand" href="#" aria-label="Ulemi"><img src="/favicon-96x96.png?v=u2" alt="" width="32" height="32" style="border-radius:7px;">Ulemi</a>
-      <nav aria-label="Workspace">
-        <button id="memory" class="quiet" data-text="memory">Canon Memory</button>
-        <button id="theme" class="quiet">Paper</button>
-        <button id="language" class="quiet" aria-label="Change language">EN / 中文</button>
-      </nav>
+    <a class="brand" href="#" aria-label="Ulemi">
+      <img src="/favicon-96x96.png?v=u2" alt="" width="28" height="28">
+      <span>Ulemi</span>
+      <small class="brand-sub" data-text="console">操作台</small>
+    </a>
+    <div class="top-tools">
+      <input id="search" type="search" placeholder="搜索应用" aria-label="搜索应用" autocomplete="off">
+      <button id="archive-toggle" type="button" class="quiet" data-text="library">应用库</button>
+      <button id="memory" type="button" class="quiet" data-text="memory">记忆</button>
+      <button id="language" type="button" class="quiet" aria-label="切换语言">EN / 中文</button>
+      <span id="count" class="count" aria-live="polite"></span>
     </div>
   </header>
-  <main class="shell">
-    <div id="notice" class="notice" role="status" hidden></div>
-    <section id="workspace">
-      <div class="studio">
-        <div class="intro">
-          <h1 id="headline">Make an app <em>your way.</em></h1>
-          <p data-text="intro">Describe an app, then keep using and shaping it as your work changes.</p>
-        </div>
-        <form id="composer" class="composer">
-          <label for="goal" data-text="promptLabel">Describe an app</label>
-          <textarea id="goal" rows="4" maxlength="10000" placeholder="A reading list with a checklist and space for notes"></textarea>
-          <div class="composer-footer">
-            <span class="composer-mode">
-              <span class="dot"></span><span id="chosen">Native</span>
-            </span>
-            <button class="primary" id="create" data-text="create">Create app ↗</button>
-          </div>
-        </form>
-      </div>
-      <div class="control-row">
-        <p data-text="harness">Harness</p>
-        <div id="harnesses" class="chips" aria-label="Inference harnesses"></div>
-      </div>
-      <div class="control-row starters">
-        <p data-text="starters">Start with</p>
-        <div id="starters" class="chips"></div>
-      </div>
-      <section class="gallery" aria-labelledby="gallery-label">
-        <div class="section-head">
-          <h2 id="gallery-label" data-text="gallery">Your apps</h2>
-          <div class="actions"><span id="read-speed" class="mono"></span><button id="archive-toggle" class="quiet"></button></div>
-        </div>
-        <div id="cards" class="cards"></div>
-      </section>
-    </section>
-    <section id="stage" hidden>
-      <div class="section-head stage-nav">
-        <a href="#" data-text="back">← Your apps</a>
+
+  <div id="notice" class="notice" role="status" hidden></div>
+
+  <main id="workspace">
+    <div id="cards" class="board" aria-label="桌面应用"></div>
+
+    <section id="stage" class="stage" hidden aria-labelledby="stage-title">
+      <header class="stage-head">
+        <h2 id="stage-title"></h2>
         <div class="actions">
-          <button class="quiet" id="activity" data-text="activity">Activity &amp; Eval</button>
-          <button class="primary" id="revise" data-text="revise">Revise</button>
+          <button id="activity" type="button" class="quiet" data-text="activity">记录</button>
+          <button id="manage" type="button" class="quiet" data-text="manage">管理</button>
+          <button id="close-app" type="button" class="quiet close" aria-label="关闭">×</button>
         </div>
-      </div>
-      <div class="stage-sheet">
-        <div class="stage-heading">
-          <div id="stage-meta" class="mono"></div>
-          <h1 id="stage-title"></h1>
-        </div>
-        <div id="canvas"></div>
-      </div>
+      </header>
+      <div id="canvas"></div>
+      <section id="reply" class="reply" hidden aria-live="polite"></section>
     </section>
   </main>
+
+  <form id="composer" class="composer">
+    <button id="examples" type="button" class="composer-plus" aria-label="示例">+</button>
+    <button id="mode" type="button" class="composer-mode" hidden></button>
+    <textarea id="goal" rows="1" maxlength="10000" placeholder="一句话描述想创建的应用" aria-label="输入指令"></textarea>
+    <button id="create" type="submit" class="primary" data-text="send">发送</button>
+  </form>
+
   <dialog id="drawer">
     <div class="drawer-head">
       <h2 id="drawer-title"></h2>
-      <button id="close-drawer" class="quiet close" aria-label="Close">×</button>
+      <button id="close-drawer" type="button" class="quiet close" aria-label="关闭">×</button>
     </div>
     <div id="drawer-body"></div>
   </dialog>

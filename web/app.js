@@ -1,57 +1,38 @@
 'use strict';
 const $ = selector => document.querySelector(selector);
 const strings = {
-  en: {
-    memory:'Canon Memory', intro:'Describe an app, then keep using and shaping it as your work changes.',
-    promptLabel:'Describe an app', placeholder:'A reading list with a checklist and space for notes',
-    create:'Create app ↗', harness:'Harness', starters:'Start with', gallery:'Your apps', back:'← Your apps',
-    activity:'Activity & Eval', revise:'Revise', empty:'Your saved apps will appear here.',
-    records:'saved records', archive:'Archive', archived:'Archived', restore:'Restore', pin:'Pin', unpin:'Unpin', remove:'Delete', confirm:'Delete this app from your gallery?',
-    queued:'Preparing workspace…', generating:'Building the app…', delta:'Receiving the design…',
-    done:'Saved', change:'What should change?', revisePlaceholder:'Add a section for books I want to lend',
-    apply:'Apply revision', read:'snapshot', latest:'GUI score', noActivity:'No execution receipts yet.',
-    fallback:'Local preferences', reachable:'Canon connected', learning:'Enable learning',
-    durable:'Add a durable preference', add:'Save preference', edit:'Save changes', forget:'Forget',
-    pending:'Checking', configured:'Configured', live:'Verified', failed:'Probe failed', unavailable:'Unavailable',
-    all:'All', incomplete:'To do', sort:'Sort A–Z', defaultSort:'Original order', paper:'Paper', carbon:'Carbon',
-    reading:'Reading List', packing:'Trip Packing', dinner:'Dinner Planner', research:'Research Card Workbench',
-    unsaved:'Could not save this change', saved:'Saved', requestFailed:'Request failed', proseError:'The app could not be generated.'
-  },
   zh: {
-    memory:'Canon 知我', intro:'描述你想要的应用，随时回来使用，也可以按需要继续修改。',
-    promptLabel:'描述应用', placeholder:'一个可以勾选书目、记录笔记的阅读清单',
-    create:'创建应用 ↗', harness:'推理工具', starters:'从示例开始', gallery:'我的应用', back:'← 我的应用',
-    activity:'记录与评估', revise:'修订', empty:'已保存的应用将显示在这里。',
-    records:'条保存记录', archive:'归档', archived:'已归档', restore:'恢复', pin:'置顶', unpin:'取消置顶', remove:'删除', confirm:'从应用列表删除这个应用？',
-    queued:'正在准备工作区…', generating:'正在构建应用…', delta:'正在接收设计…',
-    done:'已保存', change:'想修改什么？', revisePlaceholder:'添加一个想借给朋友的书目区域',
-    apply:'应用修订', read:'快照', latest:'界面评分', noActivity:'暂无执行记录。',
-    fallback:'本地偏好', reachable:'Canon 已连接', learning:'启用学习',
-    durable:'添加长期偏好', add:'保存偏好', edit:'保存修改', forget:'忘记',
-    pending:'检查中', configured:'已配置', live:'已验证', failed:'验证失败', unavailable:'不可用',
-    all:'全部', incomplete:'未完成', sort:'按名称排序', defaultSort:'原始顺序', paper:'纸色', carbon:'碳色',
+    console:'操作台', library:'已归档', gallery:'桌面', memory:'记忆', search:'搜索应用', manage:'管理', activity:'记录', send:'发送',
+    create:'创建', placeholder:'一句话描述想创建的应用', empty:'描述一个应用，或点 + 从示例开始', none:'没有找到应用',
+    agent:'助手', ask:'让助手操作当前应用', revise:'修改', change:'描述你想修改的界面或功能',
+    working:'正在执行…', generating:'正在生成应用…', starters:'从示例开始', confirmAction:'允许助手执行以下指令吗？', canceled:'已取消',
+    archive:'归档', restore:'恢复', pin:'置顶', unpin:'取消置顶', remove:'删除', confirm:'从应用列表删除这个应用？',
+    fallback:'本地偏好', reachable:'Canon 已连接', learning:'启用学习', durable:'添加长期偏好', add:'保存偏好', edit:'保存修改', forget:'忘记',
+    get_app_state:'读取应用', set_field:'更新字段', save_note:'保存笔记', list_notes:'查找笔记', read_note:'读取笔记', fetch_page:'读取网页',
+    notes:'笔记', done:'已保存', failed:'执行失败', interrupted:'已中断', noActivity:'暂无记录',
+    all:'全部', incomplete:'未完成', sort:'按名称排序', defaultSort:'原始顺序',
     reading:'阅读清单', packing:'出行清单', dinner:'今晚吃什么', research:'科研卡片台',
     unsaved:'无法保存修改', saved:'已保存', requestFailed:'请求失败', proseError:'应用生成失败。'
+  },
+  en: {
+    console:'Desktop', library:'Archive', gallery:'Desktop', memory:'Memory', search:'Search apps', manage:'Manage', activity:'Activity', send:'Send',
+    create:'Create', placeholder:'Describe an app to create', empty:'Describe an app or press + to try an example', none:'No apps found',
+    agent:'Agent', ask:'Ask a question or give your agent a task', revise:'Edit', change:'Describe what you want to change',
+    working:'Working…', generating:'Building your app…', starters:'Start with an example', confirmAction:'Let the agent run this instruction?', canceled:'Canceled',
+    archive:'Archive', restore:'Restore', pin:'Pin', unpin:'Unpin', remove:'Delete', confirm:'Delete this app from your gallery?',
+    fallback:'Local preferences', reachable:'Canon connected', learning:'Enable learning', durable:'Add a durable preference', add:'Save preference', edit:'Save changes', forget:'Forget',
+    get_app_state:'Read app', set_field:'Update field', save_note:'Save note', list_notes:'Find notes', read_note:'Read note', fetch_page:'Read page',
+    notes:'Notes', done:'Saved', failed:'Failed', interrupted:'Interrupted', noActivity:'No activity yet',
+    all:'All', incomplete:'To do', sort:'Sort A–Z', defaultSort:'Original order',
+    reading:'Reading List', packing:'Trip Packing', dinner:'Dinner Planner', research:'Research Card Workbench',
+    unsaved:'Could not save this change', saved:'Saved', requestFailed:'Request failed', proseError:'The app could not be generated.'
   }
 };
-const names = {native:'Native',codex:'Codex',claude:'Claude',agy:'Antigravity',dsh:'DSH',qwen:'Qwen',zcode:'ZCode',opencode:'OpenCode'};
-const starters = ['reading','packing','dinner','research'];
-let locale = localStorage.getItem('ulemi.language') === 'zh' ? 'zh' : 'en';
-let theme = localStorage.getItem('ulemi.theme') === 'carbon' ? 'carbon' : 'paper';
-let harness = localStorage.getItem('ulemi.harness') || 'native';
-let statuses = [];
-let current;
-let gallery = {apps:[]};
-let archived = false;
-let drawerMode;
-let loadSequence = 0;
-let generating = false;
-const records = new Map();
-const pending = new Map();
-const uiState = new Map();
-
-const t = key => strings[locale][key] ?? key;
-const elapsed = value => Number.isFinite(value) ? `${value < 10 ? value.toFixed(2) : value.toFixed(0)} ms` : '—';
+let locale = localStorage.getItem('ulemi.language') || (navigator.language.startsWith('zh') ? 'zh' : 'en');
+const t = key => strings[locale]?.[key] ?? key;
+const records = new Map(), pending = new Map(), uiState = new Map();
+const board = $('#cards'), goal = $('#goal');
+let current, drawerMode, apps = [], archived = false, revision = false, busy = false, loadSequence = 0;
 function element(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -82,233 +63,240 @@ async function api(url, method = 'GET', data) {
   error.status = response.status;
   throw error;
 }
+function appIcon(title, hash) {
+  const icons = [
+    [/旅行|旅游|出行|行李|机票|行程|路线|天气|东京|travel|trip|pack|flight|weather/i, '#2574A9', 'M9 6V4.5A1.5 1.5 0 0 1 10.5 3h3A1.5 1.5 0 0 1 15 4.5V6M6 6h12a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Zm3 0v14m6-14v14'],
+    [/阅读|读书|书|笔记|日记|文摘|read|book|note|journal|library/i, '#2F5BB7', 'M12 6.5v13m0-13C10.5 5 8 4.5 4.5 4.5v13c3.5 0 6 .5 7.5 2m0-13c1.5-1.5 4-2 7.5-2v13c-3.5 0-6 .5-7.5 2'],
+    [/科研|研究|论文|实验|学术|科学|模型|research|paper|lab|science|study|arxiv/i, '#5B4BC4', 'M9 3h6m-5 0v5.5L5.4 17.2Q4.2 19.5 6.8 19.5h10.4q2.6 0 1.4-2.3L14 8.5V3M6.6 15h10.8'],
+    [/餐|饭|吃|菜|食|厨|咖啡|茶|dinner|food|meal|cook|recipe|coffee/i, '#C85A28', 'M4 11.5h16v1a7 7 0 0 1-7 7h-2a7 7 0 0 1-7-7v-1ZM8 8.5c0-1.4 1-1.9 1-3.3M11.5 8.5c0-1.4 1-1.9 1-3.3M15 8.5c0-1.4 1-1.9 1-3.3'],
+    [/清单|待办|日程|安排|计划|习惯|周末|todo|list|plan|task|schedule|daily/i, '#247A54', 'M8 5H6a2 2 0 0 0-2 2v11.5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2M9 3.5h6a1 1 0 0 1 1 1v1a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1v-1a1 1 0 0 1 1-1ZM8.5 12l2 2 5-4.5M8.5 16.5h7'],
+    [/账|预算|花销|理财|财务|汇率|budget|finance|bill|money|expense/i, '#1E7266', 'M6 4h12v16.5l-2-1.5-2 1.5-2-1.5-2 1.5-2-1.5-2 1.5V4Zm3 5h6m-6 4h4'],
+    [/音乐|歌|旋律|播客|通勤|music|audio|song|podcast|radio/i, '#5246C7', 'M4 15v-3a8 8 0 0 1 16 0v3M4 15a2 2 0 0 1 2-2h1.5v6H6a2 2 0 0 1-2-2v-2Zm16 0a2 2 0 0 0-2-2h-1.5v6H18a2 2 0 0 0 2-2v-2Z'],
+    [/跑|运动|健身|健康|步数|锻炼|run|sport|fit|health|workout/i, '#1F8A5B', 'M3.5 12h3.5l2.5-6.5 4.5 13 2.5-6.5h4'],
+    [/照|相册|摄影|画廊|穿搭|衣橱|photo|album|camera|gallery|outfit|style/i, '#82438A', 'M5.5 5h13A1.5 1.5 0 0 1 20 6.5v11a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 17.5v-11A1.5 1.5 0 0 1 5.5 5ZM4 16l4.5-4 3.5 3 3-2.5 5 4M15.5 8.5h.01'],
+    [/联系|人脉|朋友|社交|通讯|伙伴|contact|friend|people|team|crm/i, '#168491', 'M12 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7ZM5.5 19.5a6.5 6.5 0 0 1 13 0'],
+    [/数码|手机|电脑|果机|优选|代码|开发|选型|开源|code|dev|tech|agent|laptop|compare/i, '#3058B8', 'M5 6.5A1.5 1.5 0 0 1 6.5 5h11A1.5 1.5 0 0 1 19 6.5V16H5V6.5ZM3 18.5h18M9.5 10.5l1.7 1.7 3.3-3.4'],
+    [0, '#2F6F5E', 'M12 3.5 14.3 9.7 20.5 12l-6.2 2.3L12 20.5l-2.3-6.2L3.5 12l6.2-2.3Z'],
+    [0, '#3B62A8', 'M4.5 4.5h6v6h-6zM13.5 4.5h6v6h-6zM4.5 13.5h6v6h-6zM13.5 13.5h6v6h-6z'],
+    [0, '#B8632C', 'M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17Zm3.2 5.3-1.8 4.6-4.6 1.8 1.8-4.6Z'],
+    [0, '#6A4B9E', 'M12 4.5 4 8.5l8 4 8-4-8-4ZM4 12.5l8 4 8-4M4 16.5l8 4 8-4'],
+  ];
+  const fallback = icons.filter(([re]) => !re);
+  const [, accent, path] = icons.find(([re]) => re && re.test(String(title || ''))) || fallback[(hash >>> 0) % fallback.length];
+  const icon = element('span', 'tile-icon');
+  icon.style.setProperty('--accent', accent);
+  icon.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg>`;
+  return icon;
+}
 function language() {
   document.documentElement.lang = locale === 'zh' ? 'zh-CN' : 'en';
-  document.documentElement.dataset.theme = theme;
-  document.querySelectorAll('[data-text]').forEach(node => { node.textContent = t(node.dataset.text); });
-  $('#headline').replaceChildren(locale === 'en' ? 'Make an app ' : '按你的方式', element('em','',locale === 'en' ? 'your way.' : '做个应用。'));
-  $('#goal').placeholder = t('placeholder');
-  $('#theme').textContent = t(theme);
-  $('#language').setAttribute('aria-pressed', String(locale === 'zh'));
-  $('#starters').replaceChildren(...starters.map(demo => button(t(demo), 'chip', () => generate({demo}))));
-  renderHarnesses();
+  document.title = 'Ulemi ' + t('console');
+  for (const node of document.querySelectorAll('[data-text]')) node.textContent = t(node.dataset.text);
+  $('#language').textContent = locale === 'zh' ? 'EN' : '中文';
+  $('#search').placeholder = t('search');
+  $('#archive-toggle').textContent = t(archived ? 'gallery' : 'library');
+  controls();
   renderGallery();
-  if (current) renderStage();
 }
-function renderHarnesses() {
-  $('#chosen').textContent = names[harness] || names.native;
-  $('#harnesses').replaceChildren(...Object.entries(names).map(([id, label]) => {
-    const status = statuses.find(item => item.id === id);
-    const chip = button('', 'chip', () => {
-      harness = id;
-      localStorage.setItem('ulemi.harness', id);
-      renderHarnesses();
-    });
-    const state = status?.state || 'pending';
-    chip.dataset.state = state;
-    chip.title = [label, t(state), status?.detail].filter(Boolean).join(', ');
-    chip.setAttribute('aria-label', `${label}, ${t(state)}`);
-    chip.setAttribute('aria-pressed', String(harness === id));
-    chip.append(element('span','dot'), label);
-    if (status?.ttft_ms != null) chip.append(element('span','mono',elapsed(status.ttft_ms)));
-    return chip;
-  }));
+function controls() {
+  const opened = !!current;
+  document.body.classList.toggle('in-app', opened);
+  $('#stage').hidden = $('#mode').hidden = !opened;
+  $('#mode').textContent = t(revision ? 'revise' : 'agent');
+  $('#mode').setAttribute('aria-pressed', String(revision));
+  $('#mode').title = t(revision ? 'agent' : 'revise');
+  goal.placeholder = t(!opened ? 'placeholder' : revision ? 'change' : 'ask');
+  $('#create').textContent = t(!opened ? 'create' : 'send');
+  $('#canvas').inert = busy;
+  for (const node of document.querySelectorAll('#composer > *, #manage')) node.disabled = busy;
+}
+const flag = (id, key, value) => api('/api/apps/' + id + '/layout/' + key,'PUT',value);
+async function refreshGallery() {
+  const library = archived;
+  const data = await api('/api/apps?archived=' + library);
+  if (library !== archived) return;
+  apps = data.apps;
+  renderGallery();
 }
 function renderGallery() {
-  const cards = $('#cards');
-  $('#archive-toggle').textContent = t(archived ? 'back' : 'archived');
-  $('#read-speed').textContent = gallery.read_ms == null ? '' : `${t('read')}, ${elapsed(gallery.read_ms)}`;
-  cards.replaceChildren();
-  if (!gallery.apps.length) cards.append(element('p','empty',t('empty')));
-  for (const app of gallery.apps) {
-    const url = `#app/${app.id}`;
-    const card = element('article','gallery-card');
-    const link = element('a','card-preview');
-    link.href = url;
-    link.setAttribute('aria-label', app.title);
-    const specimen = element('div','specimen');
-    specimen.append(element('p','specimen-title',app.title));
-    for (const label of app.preview || []) specimen.append(element('p','',label));
-    link.append(specimen);
-    const copy = element('div','card-copy');
-    const name = element('a','',app.title);
-    name.href = url;
-    const title = element('h3');
-    title.append(name);
-    copy.append(title,element('p','mono',`${app.mode.toUpperCase()} — v${app.version} — ${names[app.harness] || app.harness}`));
-    const footer = element('div','card-foot');
-    footer.append(element('p','mono',`${app.record_count} ${t('records')}`),button(t('remove'),'',async () => {
-      if (!confirm(t('confirm'))) return;
-      try {
-        await api(`/api/apps/${app.id}`,'DELETE');
-        await refreshGallery();
-      } catch (error) { notice(error.message); }
-    }));
-    const controls = element('div','actions');
-    controls.append(button(t(app.pinned ? 'unpin' : 'pin'),'',safe(() => setFlag(app,'pinned',!app.pinned))),
-      button(t(app.archived ? 'restore' : 'archive'),'',safe(() => setFlag(app,'archived',!app.archived))));
-    controls.append(footer.lastChild);
-    footer.append(controls);
-    card.append(link,copy,footer);
-    cards.append(card);
+  const query = $('#search').value.toLowerCase().trim();
+  const items = apps.filter(app => app.title.toLowerCase().includes(query));
+  const columns = Math.max(1, Math.floor((board.clientWidth - 16) / 100));
+  const slots = new Map();
+  if (!query && !archived) {
+    for (const app of items) {
+      if (Number.isInteger(app.position) && !slots.has(app.position)) slots.set(app.position, app);
+    }
   }
-}
-async function refreshGallery() {
-  gallery = await api(archived ? '/api/apps?archived=true' : '/api/apps');
-  renderGallery();
-}
-async function setFlag(app,flag,value) {
-  await api(`/api/apps/${app.id}/layout/${flag}`,'PUT',value);
-  await refreshGallery();
-}
-async function refreshHarnesses() {
-  statuses = await api('/api/harnesses');
-  renderHarnesses();
-}
-function showStage(show) {
-  $('#workspace').hidden = show;
-  $('#stage').hidden = !show;
+  const placed = new Set(slots.values());
+  let free = 0;
+  for (const app of items) {
+    if (placed.has(app)) continue;
+    while (slots.has(free)) free++;
+    slots.set(free,app);
+  }
+  $('#count').textContent = items.length || '';
+  board.replaceChildren();
+  if (!items.length) board.append(element('div','empty',t(query || archived ? 'none' : 'empty')));
+  for (const [slot, app] of slots) {
+    let dragged = false;
+    const tile = button('','tile',() => { if (!dragged) location.hash = 'app/' + app.id; });
+    tile.title = app.title;
+    tile.setAttribute('aria-current',String(app.id === current?.id));
+    tile.append(appIcon(app.title, Number(recordHash(app.id,10))),element('span','tile-label',app.title));
+    board.append(tile);
+    const col = slot % columns, row = Math.floor(slot / columns);
+    tile.style.left = (16 + col * 100) + 'px';
+    tile.style.top = (20 + row * 108) + 'px';
+    if (query || archived) continue;
+    tile.onpointerdown = start => {
+      if (!start.isPrimary || start.button !== 0) return;
+      dragged = false;
+      tile.setPointerCapture(start.pointerId);
+      tile.onpointermove = event => {
+        const dx = event.clientX - start.clientX, dy = event.clientY - start.clientY;
+        if (!dragged && Math.hypot(dx,dy) < 6) return;
+        dragged = true;
+        tile.classList.add('dragging');
+        tile.style.translate = dx + 'px ' + dy + 'px';
+      };
+      tile.onpointercancel = renderGallery;
+      tile.onpointerup = safe(async end => {
+        tile.onpointermove = tile.onpointerup = null;
+        if (!dragged) return;
+        const x = Math.max(0,Math.min(columns-1,col+Math.round((end.clientX-start.clientX)/100)));
+        const y = Math.max(0,row+Math.round((end.clientY-start.clientY)/108));
+        const dest = Math.min(9999,y*columns+x);
+        const other = slots.get(dest);
+        app.position = dest;
+        if (dest === slot) return renderGallery();
+        if (other) other.position = slot;
+        renderGallery();
+        try {
+          await Promise.all([flag(app.id,'position',dest),other && flag(other.id,'position',slot)]);
+        } catch (error) { await refreshGallery(); throw error; }
+      });
+    };
+  }
 }
 async function route() {
-  const sequence = ++loadSequence;
-  const id = /^#app\/([a-zA-Z0-9-]+)$/.exec(location.hash)?.[1];
-  if (!id) {
-    current = undefined;
-    if ($('#drawer').open) $('#drawer').close();
-    showStage(false);
-    await refreshGallery();
-    return;
-  }
-  const [app, stored] = await Promise.all([api(`/api/apps/${id}`),api(`/api/apps/${id}/records`)]);
-  if (sequence !== loadSequence) return;
+  const seq = ++loadSequence;
+  $('#drawer').close();
+  $('#reply').hidden = true;
+  revision = false;
+  notice('');
+  const id = /^#app\/([\w.-]{1,96})$/.exec(location.hash)?.[1];
+  current = undefined;
+  $('#canvas').replaceChildren();
+  controls();
+  renderGallery();
+  if (!id) return refreshGallery();
+  const path = '/api/apps/' + id;
+  const [app, stored] = await Promise.all([api(path),api(path+'/records')]);
+  if (seq !== loadSequence) return;
   current = app;
-  records.set(id, new Map(Object.entries(stored)));
-  for (const [path, change] of pending) {
-    if (change.app === id && pending.has(path)) records.get(id).set(change.key,change.value);
-  }
+  const map = new Map(Object.entries(stored));
+  for (const change of pending.values()) if (change.app === id) map.set(change.key,change.value);
+  records.set(id,map);
   renderStage();
-  showStage(true);
+  controls();
+  renderGallery();
 }
 function renderStage() {
-  if (!current) return;
   $('#stage-title').textContent = current.spec.title;
-  $('#stage-meta').textContent = `${current.spec.mode.toUpperCase()}  /  v${current.version}  /  ${names[current.harness] || current.harness}`;
-  $('#activity').disabled = false;
-  $('#revise').disabled = false;
   const canvas = $('#canvas');
   if (current.spec.mode === 'html') {
     const frame = element('iframe');
     frame.title = current.spec.title;
     frame.setAttribute('sandbox','allow-scripts');
-    frame.src = `/runtime/${current.id}?v=${current.version}`;
+    frame.src = '/runtime/' + current.id + '?v=' + current.version;
     canvas.replaceChildren(frame);
   } else {
     canvas.replaceChildren(renderNode(current.spec.root, current.id, 0));
   }
 }
-function progress() {
-  const region = element('div','progress');
-  region.setAttribute('role','status');
-  const label = element('p','mono',t('queued'));
-  const meter = element('progress');
-  const skeleton = element('div','skeleton');
-  skeleton.setAttribute('aria-hidden','true');
-  skeleton.append(element('i'),element('i'),element('i'));
-  region.append(label,meter,skeleton);
-  let output = '';
-  return {region,update(value) {
-    if (typeof value.delta === 'string' && output.length < 400000) output += value.delta;
-    const name = /"title"\s*:\s*("(?:[^"\\]|\\.)*")/.exec(output)?.[1];
-    const patch = /"path"\s*:\s*("(?:[^"\\]|\\.)*")/.exec(output)?.[1];
-    if (name || patch) {
-      try {
-        const description = JSON.parse(name || patch);
-        const preview = element('p','mono',String(description).slice(0,120));
-        skeleton.replaceChildren(preview);
-      } catch { /* Keep the skeleton until the token stream forms valid JSON. */ }
-    }
-
-    label.textContent = [t(value.status),value.ttft_ms != null ? `${elapsed(value.ttft_ms)} TTFT` : ''].filter(Boolean).join(', ');
-    if (value.status === 'done') { meter.max = 1; meter.value = 1; }
-    if (value.status === 'delta') { meter.max = 1; meter.value = Math.min(.92,.18 + Math.log1p(value.bytes)/12); }
-  }};
-}
-function listen(id, onMessage) {
+function listen(id) {
   return new Promise((resolve,reject) => {
-    const sse = new EventSource(`/api/jobs/${id}/events`);
+    const sse = new EventSource('/api/jobs/' + id + '/events');
     sse.onmessage = event => {
-      const message = JSON.parse(event.data);
-      onMessage(message);
-      if (message.status === 'done') { sse.close(); resolve(message); }
-      if (['failed','interrupted'].includes(message.status)) {
+      const job = JSON.parse(event.data);
+      if (job.status === 'done') { sse.close(); resolve(job); }
+      if (['failed','interrupted'].includes(job.status)) {
         sse.close();
-        reject(new Error(message.error || t('proseError')));
+        reject(new Error(job.error || t('proseError')));
       }
     };
-    sse.onerror = async () => {
-      sse.close();
-      try {
-        const job = await api(`/api/jobs/${id}`);
-        if (job.status === 'done') resolve(job);
-        else reject(new Error(job.error || t('proseError')));
-      } catch (error) { reject(error); }
+    sse.onerror = () => {
+      if (sse.readyState === EventSource.CLOSED) reject(new Error(t('requestFailed')));
     };
   });
 }
-function makeRequestId() {
-  const browserCrypto = globalThis.crypto;
-  if (typeof browserCrypto?.randomUUID === 'function') return browserCrypto.randomUUID();
-  if (typeof browserCrypto?.getRandomValues === 'function') {
-    const bytes = browserCrypto.getRandomValues(new Uint8Array(16));
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
-    return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`;
-  }
-  return `${Date.now().toString(16)}-${Math.floor(Math.random() * 2 ** 52).toString(16)}`;
-}
-async function generate(data, revision) {
-  if (generating) return;
-  generating = true;
+const requestId = () => Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8,'0')).join('');
+async function run(action) {
+  if (busy) throw new Error(t('working'));
+  busy = true;
+  controls();
   notice('');
-  const feed = progress();
-  const create = $('#create');
-  create.disabled = true;
-  if (revision) {
-    $('#drawer-body').append(feed.region);
-  } else {
-    $('#stage-title').textContent = t('queued');
-    $('#stage-meta').textContent = names[harness];
-    $('#activity').disabled = true;
-    $('#revise').disabled = true;
-    $('#canvas').replaceChildren(feed.region);
-    showStage(true);
-  }
   try {
-    const endpoint = revision ? `/api/apps/${revision.id}/revise` : '/api/apps';
-    const result = await api(endpoint,'POST',{
-      ...data, request_id: makeRequestId(), locale,
-      ...(revision ? {expected_version:revision.version} : {harness}),
-    });
-    await listen(result.job_id, feed.update);
-    if (revision) {
-      await route();
-      if ($('#drawer').open && drawerMode === 'revise') {
-        $('#drawer-body').replaceChildren(element('p','',`${t('done')}, v${current.version}`),feed.region);
-      }
-    } else {
-      location.hash = `app/${result.app_id}`;
-      $('#goal').value = '';
-    }
-    await refreshHarnesses();
-  } catch (error) {
-    feed.region.remove();
-    if (revision && $('#drawer').open) $('#drawer-body').append(element('p','notice',error.message));
-    else { showStage(false); notice(error.message); }
+    const saved = await Promise.all([...pending.values()].map(change => change.task));
+    if (saved.includes(false)) throw new Error(t('unsaved'));
+    return await action();
   } finally {
-    create.disabled = false;
-    generating = false;
+    busy = false;
+    controls();
   }
+}
+function generate(data, edit) {
+  const from = location.hash;
+  return run(async () => {
+    notice(t('generating'));
+    const path = edit ? '/api/apps/' + edit.id + '/revise' : '/api/apps';
+    const job = await api(path,'POST',{...data,locale,request_id:requestId(),expected_version:edit?.version});
+    await listen(job.job_id);
+    notice('');
+    if (!edit) { archived = false; $('#search').value = ''; language(); }
+    await refreshGallery();
+    if (from !== location.hash) return;
+    if (edit) await route();
+    else location.hash = 'app/' + job.app_id;
+  });
+}
+function showResult(node, result) {
+  const trace = element('div','tool-trace');
+  for (const tool of result.tools || []) {
+    const tag = element('span','', (tool.ok ? '✓ ' : '× ') + t(tool.name));
+    if (tool.error) tag.title = tool.error;
+    trace.append(tag);
+  }
+  node.append(element('p','',result.answer || result.error || t(result.status)));
+  if (trace.childElementCount) node.append(trace);
+}
+function ask(prompt,context) {
+  const app = current;
+  return run(async () => {
+    const path = '/api/apps/' + app.id, reply = $('#reply');
+    reply.hidden = false;
+    reply.replaceChildren(element('p','',t('working')));
+    try {
+      const result = await api(path+'/ai','POST',{prompt,context,request_id:requestId()});
+      const updated = await api(path+'/records');
+      if (current?.id === app.id) {
+        records.set(app.id,new Map(Object.entries(updated)));
+        if (app.spec.mode !== 'html' && result.tools.some(x => x.name === 'set_field' && x.ok)) renderStage();
+        reply.replaceChildren(button('×','quiet close',() => reply.hidden = true));
+        showResult(reply,result);
+      }
+      if (result.status !== 'done') throw new Error(result.error);
+      return result.answer;
+    } catch (error) {
+      if (current === app && !reply.querySelector('button')) reply.textContent = error.message;
+      throw error;
+    }
+  });
+}
+function confirmAction(prompt,context) {
+  if (!confirm(t('confirmAction') + '\n\n' + prompt)) throw new Error(t('canceled'));
+  return ask(prompt,context);
 }
 function recordHash(text, radix = 36) {
   let hash = 2166136261;
@@ -343,7 +331,8 @@ function save(app, key, value, traditionalKey = false) {
         }
       }
     }
-  })().catch(error => { notice(`${t('unsaved')}, ${error.message}`); }).finally(() => pending.delete(path));
+    return true;
+  })().catch(error => { notice(`${t('unsaved')}, ${error.message}`); return false; }).finally(() => pending.delete(path));
   return change.task;
 }
 function renderNode(node, app, depth) {
@@ -395,9 +384,7 @@ function renderNode(node, app, depth) {
         check.checked = Boolean(stored?.get(id));
         label.append(check,element('span','',item));
         check.addEventListener('change', () => {
-          const start = performance.now();
           if (preferences.filter) label.hidden = check.checked;
-          check.dataset.localMs = (performance.now()-start).toFixed(3);
           void save(app,id,check.checked);
         });
         options.push({item,label,check});
@@ -428,11 +415,8 @@ function renderNode(node, app, depth) {
     case 'Button':
       el = button(props.label,'primary',async () => {
         try {
-          if (props.action === 'save') { await save(app,key,new Date().toISOString()); notice(t('saved')); }
-          if (props.action === 'ai') {
-            const response = await api(`/api/apps/${app}/ai`,'POST',{prompt:props.prompt,context:{}});
-            notice(typeof response.answer === 'string' ? response.answer : JSON.stringify(response.answer));
-          }
+          if (props.action === 'save' && await save(app,key,new Date().toISOString())) notice(t('saved'));
+          if (props.action === 'ai') await confirmAction(props.prompt);
         } catch (error) { notice(error.message); }
       });
       break;
@@ -493,27 +477,6 @@ function drawer(mode) {
   if (!$('#drawer').open) $('#drawer').showModal();
   return $('#drawer-body');
 }
-function revisionDrawer() {
-  const body = drawer('revise');
-  const app = current;
-  const form = element('form');
-  const label = element('label','',t('change'));
-  label.htmlFor = 'revision-prompt';
-  const input = element('textarea');
-  input.id = 'revision-prompt'; input.required = true; input.rows = 4;
-  input.placeholder = t('revisePlaceholder');
-  const submit = element('button','primary',t('apply'));
-  form.append(label,input,element('p','mono',`${names[app.harness]}, v${app.version}`),submit);
-  form.addEventListener('submit',async event => {
-    event.preventDefault();
-    if (!input.value.trim()) return;
-    submit.disabled = true;
-    await generate({prompt:input.value},app);
-    submit.disabled = false;
-  });
-  body.append(form);
-  input.focus();
-}
 async function memoryDrawer() {
   const body = drawer('memory');
   const status = await api('/api/memory');
@@ -543,22 +506,6 @@ async function updateMemory(payload) {
   try { await api('/api/memory','PUT',payload); await memoryDrawer(); }
   catch (error) { $('#drawer-body').append(element('p','notice',error.message)); }
 }
-async function activityDrawer() {
-  const id = current.id;
-  const body = drawer('activity');
-  const [activity, gui] = await Promise.all([api(`/api/apps/${id}/activity`),api(`/evaluator/gui?app_id=${id}`)]);
-  if (drawerMode !== 'activity' || !$('#drawer').open) return;
-  body.append(element('p','mono',`${t('latest')}, ${gui.score ?? '—'}`));
-  for (const issue of gui.issues || []) body.append(element('p','',issue));
-  if (!activity.length) body.append(element('p','',t('noActivity')));
-  for (const receipt of activity.slice().reverse()) {
-    const row = element('article','receipt');
-    row.append(element('p','',`${names[receipt.harness]}, ${t(receipt.status)}`),
-      element('p','mono',`v${receipt.version ?? '—'} — ${elapsed(receipt.total_ms)} — ${elapsed(receipt.ttft_ms)} TTFT`));
-    if (receipt.error) row.append(element('p','',receipt.error));
-    body.append(row);
-  }
-}
 window.addEventListener('message',async event => {
   const frame = $('#canvas iframe');
   const app = current;
@@ -570,8 +517,8 @@ window.addEventListener('message',async event => {
     await save(app.id,message.key,message.action === 'set' ? message.value : undefined,true);
   } else if (message.action === 'ai' && typeof message.id === 'string' && typeof message.prompt === 'string') {
     try {
-      const result = await api(`/api/apps/${app.id}/ai`,'POST',{prompt:message.prompt,context:message.context ?? {}});
-      event.source.postMessage({bridge:'ulemi',id:message.id,result:result.answer},'*');
+      const result = await confirmAction(message.prompt,message.context);
+      event.source.postMessage({bridge:'ulemi',id:message.id,result},'*');
     } catch (error) {
       event.source.postMessage({bridge:'ulemi',id:message.id,error:error.message},'*');
     }
@@ -582,29 +529,104 @@ function safe(action) {
     try { await action(...args); } catch (error) { notice(error.message); }
   };
 }
-$('#composer').addEventListener('submit',event => {
+async function activityDrawer() {
+  const id = current.id;
+  const body = drawer('activity');
+  const [activity,notes] = await Promise.all(['activity','notes'].map(key => api('/api/apps/' + id + '/' + key)));
+  if (drawerMode !== 'activity' || !$('#drawer').open) return;
+  if (Object.keys(notes).length) body.append(element('h3','',t('notes')));
+  for (const note of Object.values(notes)) {
+    const row = element('article','receipt');
+    row.append(element('strong','',note?.title || t('notes')),element('p','',note?.text ?? JSON.stringify(note)));
+    body.append(row);
+  }
+  body.append(element('h3','',t('activity')));
+  if (!activity.length) body.append(element('p','',t('noActivity')));
+  for (const receipt of activity.reverse()) {
+    const row = element('article','receipt');
+    row.append(element('strong','',receipt.prompt || 'v' + (receipt.version ?? '—')));
+    showResult(row,receipt);
+    body.append(row);
+  }
+}
+async function manage() {
+  const app = current;
+  const body = drawer('manage');
+  let item = apps.find(a => a.id === app.id);
+  if (!item) item = (await api('/api/apps?archived=' + !archived)).apps.find(a => a.id === app.id);
+  if (!item || drawerMode !== 'manage') return;
+  const actions = element('div','actions');
+  for (const [key,label] of [['pinned',item.pinned ? 'unpin' : 'pin'],['archived',item.archived ? 'restore' : 'archive']]) {
+    actions.append(button(t(label),'quiet',safe(async () => {
+      await flag(app.id,key,!item[key]);
+      $('#drawer').close();
+      if (key === 'archived') location.hash = '';
+      else await refreshGallery();
+    })));
+  }
+  actions.append(button(t('remove'),'quiet',safe(async () => {
+    if (!confirm(t('confirm'))) return;
+    await api('/api/apps/' + app.id,'DELETE');
+    records.delete(app.id);
+    location.hash = '';
+  })));
+  body.append(element('p','mono',app.spec.title + '  v' + app.version),actions);
+}
+$('#composer').addEventListener('submit',safe(async event => {
   event.preventDefault();
-  const prompt = $('#goal').value.trim();
-  if (prompt) void generate({prompt});
-});
-$('#language').addEventListener('click',() => {
-  locale = locale === 'en' ? 'zh' : 'en';
+  const prompt = goal.value.trim();
+  if (busy || !prompt) return;
+  if (current && !revision) await ask(prompt);
+  else await generate({prompt},current);
+  goal.value = '';
+  goal.style.height = '';
+}));
+goal.oninput = () => {
+  goal.style.height = 'auto';
+  goal.style.height = goal.scrollHeight + 'px';
+};
+goal.onkeydown = event => {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    $('#composer').requestSubmit();
+  }
+};
+$('#examples').onclick = () => {
+  const body = drawer('starters');
+  for (const demo of ['reading','packing','dinner','research']) {
+    body.append(button(t(demo),'quiet',safe(async () => {
+      $('#drawer').close();
+      await generate({demo});
+    })));
+  }
+};
+$('#mode').onclick = () => { revision = !revision; controls(); goal.focus(); };
+$('#language').onclick = () => {
+  locale = locale === 'zh' ? 'en' : 'zh';
   localStorage.setItem('ulemi.language',locale);
   language();
+  if (current?.spec.mode === 'a2ui') renderStage();
+};
+$('#search').oninput = renderGallery;
+$('#archive-toggle').onclick = safe(async () => {
+  archived = !archived;
+  $('#search').value = '';
+  language();
+  if (location.hash) location.hash = '';
+  else await refreshGallery();
 });
-$('#archive-toggle').addEventListener('click',safe(async () => { archived = !archived; await refreshGallery(); }));
-$('#theme').addEventListener('click',() => {
-  theme = theme === 'paper' ? 'carbon' : 'paper';
-  localStorage.setItem('ulemi.theme',theme);
-  document.documentElement.dataset.theme = theme;
-  $('#theme').textContent = t(theme);
-});
-$('#memory').addEventListener('click',safe(memoryDrawer));
-$('#activity').addEventListener('click',safe(activityDrawer));
-$('#revise').addEventListener('click',revisionDrawer);
-$('#close-drawer').addEventListener('click',() => $('#drawer').close());
-window.addEventListener('hashchange',safe(route));
+$('#memory').onclick = safe(memoryDrawer);
+$('#activity').onclick = safe(activityDrawer);
+$('#manage').onclick = safe(manage);
+$('#close-drawer').onclick = () => $('#drawer').close();
+$('#close-app').onclick = () => location.hash = '';
+$('#notice').onclick = () => notice('');
+new ResizeObserver(renderGallery).observe(board);
+window.addEventListener('hashchange',safe(async () => {
+  goal.value = '';
+  goal.style.height = '';
+  await route();
+}));
 language();
-void safe(route)();
-void safe(refreshHarnesses)();
-setInterval(safe(refreshHarnesses),5000);
+if (location.hash) safe(refreshGallery)();
+safe(route)();

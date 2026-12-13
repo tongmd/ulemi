@@ -4,7 +4,6 @@ mod migrate;
 
 use clap::{Parser, Subcommand};
 use std::{net::IpAddr, path::PathBuf};
-use ulemi_harness::Matrix;
 use ulemi_store::Store;
 
 #[derive(Parser)]
@@ -30,12 +29,6 @@ enum Task {
         #[arg(long, default_value = "ulemi.redb")]
         db: PathBuf,
     },
-    HarnessCheck {
-        #[arg(long)]
-        live: bool,
-        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(ulemi_harness::IDS))]
-        only: Option<String>,
-    },
 }
 
 #[tokio::main]
@@ -51,11 +44,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
             let store = Store::open(db, 1024)?;
             let state = api::State::new(store, token);
-            let probe = state.matrix.clone();
-            tokio::spawn(async move {
-                probe.probe(false, None).await;
-                probe.probe(true, None).await;
-            });
             let listener = tokio::net::TcpListener::bind((host, port)).await?;
             eprintln!("Ulemi listening on http://{}", listener.local_addr()?);
             axum::serve(listener, api::router(state))
@@ -66,14 +54,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         Task::MigrateLegacy { input, db } => migrate::run(&input, &db).await?,
         Task::BenchConcurrency => bench::run().await?,
-        Task::HarnessCheck { live, only } => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(
-                    &Matrix::default().probe(live, only.as_deref()).await
-                )?
-            );
-        }
     }
     Ok(())
 }

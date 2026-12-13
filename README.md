@@ -1,82 +1,89 @@
 # Ulemi
 
-![Ulemi · Make an app your way](assets/ulemi-banner.png)
+![Ulemi 应用桌面](assets/ulemi-banner.png)
 
-Ulemi turns a description into a working app you can open, use, and revise. Checklists, notes, and HTML app storage persist between sessions. The workspace ships as one Rust executable with an embedded web frontend.
+Ulemi 是一个个人应用桌面。用自然语言描述常用任务，就能创建应用。你可以自己填写表单、勾选清单，也可以让个人智能体在当前应用里代你操作。
 
-[简体中文](README.zh-CN.md) · [Product page](https://stonezhang.com/ulemi/)
+## 使用操作台
 
-## Quick start
+1. 描述你需要的应用，例如“做一个出发前的行李清单，列出护照、换洗衣物和充电器”。
+2. 在操作台拖动应用图标调整位置，单击图标打开应用。
+3. 打开应用后，底部输入框默认用于给智能体下指令。输入“勾选护照，把还没打包的东西存成一条笔记”，智能体就能读取清单、更新勾选状态并保存笔记。
+4. 想调整应用本身时，切换到修改模式，再输入“加一个填写目的地的输入框”。
 
-```sh
-cargo run --release --bin ulemi -- serve
-```
+应用版本、填写内容、清单状态、笔记和智能体操作历史都会保存在服务端。打开“记录”可查看笔记、答复和各次工具调用的执行结果。
 
-Open [http://127.0.0.1:19620](http://127.0.0.1:19620). Start with a built-in example for instant playback, or select a configured harness and describe an app. The default database is `ulemi.redb` in the working directory. Use `--db PATH` to choose another file.
+也可以在创建时要求加一个“保存待办”的按钮，让它读取清单并把未完成事项写成笔记。点击应用内的智能体按钮后，先确认指令再执行。底部输入栏中的指令会直接执行。
 
-```sh
-cargo install --path crates/ulemi-server --locked
-ulemi harness-check --live
-ulemi bench-concurrency
-```
+## 本地运行
 
-Ulemi binds to loopback by default. For a remote workspace, configure `ULEMI_TOKEN` and put the server behind HTTPS. The browser and mobile WebView can use HTTP Basic authentication with any nonempty username and the token as the password. API clients can send the token as a bearer credential. Each database serves one account.
-
-## Harnesses
-
-Select a CLI harness that is already configured on the host. Ulemi starts each turn in a temporary working directory, bounds subprocess concurrency, and records availability and timing. App revisions keep their original harness.
-
-For Native, export one of `OPENLUX_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, or `ANTHROPIC_API_KEY`. Use `ULEMI_PROVIDER` and `ULEMI_MODEL` to set the provider and model explicitly. Set `OPENLUX_BASE_URL` to use a local OpenLux relay. Provider credentials stay in the Rust host. CLI adapters use their own host configuration and authentication.
-
-| Harness | Host probe | TTFT | Total |
-| --- | --- | ---: | ---: |
-| Native | OpenLux HTTP 401 | — | 0.74 s |
-| Codex | Valid A2UI | 48.86 s | 48.86 s |
-| Claude | Upstream HTTP 401 | — | 4.96 s |
-| Antigravity | Valid A2UI | 18.06 s | 18.06 s |
-| DSH | Valid A2UI | 9.56 s | 9.56 s |
-| Qwen | Valid A2UI | 14.47 s | 14.60 s |
-| ZCode | Valid A2UI | 14.43 s | 14.43 s |
-| OpenCode | Deadline expired | — | 80.01 s |
-
-OpenRouter returned HTTP 402 and Gemini returned HTTP 401 when probed separately. The OpenCode diagnostics recorded a rate-limit response before the deadline.
-
-TTFT is the time to the first answer text exposed by the adapter. Line-oriented CLIs can report their first text near completion. The interface displays a progress skeleton before model output arrives.
-
-## Performance
-
-| Metric | Throughput | p50 | p95 | p99 |
-| --- | ---: | ---: | ---: | ---: |
-| Snapshot reads | 15,969,637/s | 0.291 µs | 0.667 µs | 0.834 µs |
-| Durable revisions | 1,038/s | 7.992 ms | 11.856 ms | 19.019 ms |
-
-Across 2,560,000 reads and 1,920 committed revisions, the run found zero lost updates and zero inconsistent versions.
-
-The benchmark runs 64 snapshot readers and 16 optimistic revision writers on eight shared apps. It checks every committed version, compares the final counts against the submitted writes, and exercises HTTP saturation. Saturated requests return HTTP 503 with `Retry-After: 1`. The numbers describe an internal local benchmark and depend on the host and storage.
-
-Playwright covered the English and Chinese workspace at 1440×900 and 390×844. The three live DSH, Antigravity, and ZCode workflows showed the progress view within 61 ms of clicking Create, revised through natural language, and kept their records after reopening. A checklist change took less than 2 ms in the browser handler. DevTools timing resolution reported 0.0 ms for the sampled handler. The same Playwright run checked both favicon endpoints and found zero console errors, page errors, or horizontal overflow.
-
-## App and data APIs
-
-- `GET /api/apps` lists persisted snapshots. `GET /api/apps/{id}` opens an app without inference.
-- `POST /api/apps` and `POST /api/apps/{id}/revise` accept a stable `request_id` and return a job receipt. Revisions require `expected_version`. Send either a natural-language `prompt` or an RFC 6902 `patch`. Stale writes return 409. Follow progress at `/api/jobs/{id}/events`.
-- `/api/apps/{id}/records` and `/api/apps/{id}/notes` expose per-app CRUD. The HTML iframe exposes `window.ulemi.ai(prompt, context)`, the `window.liveuiagent` alias, and host-backed `localStorage`.
-- `PUT /api/apps/{id}/tool-definitions` registers declarative record operations. `POST /api/apps/{id}/tools` invokes a named tool or the public HTTP fetch tool.
-- `GET /evaluator/gui?app_id=…` evaluates A2UI structure and contrast. `POST /evaluator/run` accepts an `app_id` and an array of behavior `steps`.
-- Canon memory uses `CANON_URL` or `http://127.0.0.1:19504` and reads `~/.canon/token`. `CANON_OWNER` selects a Canon workspace. Recall has a 4 ms timeout and local redb preferences provide fallback. The drawer supports preference inspection, explicit edits and forgetting. Ordinary generation prompts are ephemeral.
-
-The store uses pure-Rust redb and publishes committed snapshots with `ArcSwap`. A bounded single writer batches ACID mutations. The A2UI renderer accepts a whitelist of components and properties and enforces a 60-node limit. HTML apps run in an opaque sandbox with a host bridge.
-
-## Legacy data
-
-The TypeScript source is preserved at `legacy-ts-v1`. Android and iOS source remains in `apps/mobile/`.
-
-`ulemi migrate-legacy --input exported-apps.json --db ulemi.redb` imports a normalized JSON export in one transaction. Each array entry supplies `id`, `harness`, a validated `spec`, and optional `version`, `records`, and `local_storage` maps. This importer accepts exported app documents. Direct SQLite database import and conversion of legacy component trees require an export step.
-
-## Verification
+安装稳定版 Rust，在仓库根目录执行以下命令。需要模型生成应用或执行指令时，先在启动服务的终端设置 `OPENAI_API_KEY`。
 
 ```sh
-cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test && cargo build --release
+cargo build --locked --release --bin ulemi
+./target/release/ulemi serve
 ```
 
-The lockfile contains zero `rusqlite` and `libsqlite3-sys` entries. On macOS the executable links the operating system's standard libraries.
+在浏览器中打开 [本地操作台](http://127.0.0.1:19620)。密钥只需在服务端配置。模型服务会收到本轮指令、当前应用最近三轮对话和本轮调用的工具结果。生成或修改应用时会发送应用需求、启用的项目偏好和待修改的应用定义。
+
+| 环境变量 | 用途 | 默认值 |
+| --- | --- | --- |
+| `OPENAI_API_KEY` | 模型服务密钥 | 未设置 |
+| `OPENAI_BASE_URL` | 模型服务地址 | `https://api.openai.com/v1` |
+| `ULEMI_MODEL` | 生成应用和执行指令使用的模型 | `gpt-4.1-mini` |
+
+每个数据库对应一个工作区，默认文件是工作目录下的 `ulemi.redb`。通过 `serve --db 路径` 指定文件，使用 `--host` 和 `--port` 修改监听地址。
+
+监听非回环地址前必须设置 `ULEMI_TOKEN`，远程访问请使用 HTTPS。浏览器登录时用户名可填任意非空值，密码为该令牌。API 客户端可使用 Bearer 令牌。
+
+## 应用接口
+
+| 请求 | 用途 |
+| --- | --- |
+| `GET /api/apps` | 列出应用 |
+| `GET /api/apps/{id}` | 读取指定应用及版本 |
+| `POST /api/apps` | 提交 `prompt` 和 `request_id` 创建应用 |
+| `POST /api/apps/{id}/revise` | 提交 `request_id`、`expected_version` 和修改指令 `prompt`，也可用 RFC 6902 格式的 `patch` 代替指令 |
+| `GET /api/jobs/{id}/events` | 用创建或修改任务返回的任务 ID 订阅进度 |
+| `POST /api/apps/{id}/ai` | 让智能体操作当前应用 |
+
+每轮指令使用新的 `request_id`。以下是发给 `POST /api/apps/{id}/ai` 的请求体。
+
+```json
+{"prompt":"把清单中尚未勾选的项目保存为一条笔记","request_id":"packing-001"}
+```
+
+响应中的 `answer` 是智能体的答复。`tools` 数组中每项的 `name` 和 `ok` 分别表示调用的工具和执行是否成功。
+
+- `get_app_state` 和 `set_field` 读取或更新当前应用的输入框和清单状态。每轮先读取字段，写入时校验应用版本和旧值。
+- `list_notes`、`read_note` 和 `save_note` 列出、读取或保存当前应用的笔记。单次最多列出 100 条。
+- `fetch_page` 只读取你在本轮指令中提供的公开网页。它不跟随重定向，单次最多读取 256 KiB。
+
+## 导入应用
+
+导入前先停服并备份数据库。将应用整理为不超过 32 MiB 的 JSON 数组，每项包含唯一的 `id` 和应用定义 `spec`。
+
+- `spec` 必须包含 `title` 和 `mode`。`a2ui` 模式用 `root` 保存组件树，`html` 模式用 `html` 保存页面源码。
+- 每项还可提供版本号 `version`、应用记录对象 `records` 和网页存储键值对 `local_storage`。默认版本号为 1。
+
+```sh
+./target/release/ulemi migrate-legacy --input exported-apps.json --db ulemi.redb
+```
+
+导入在一个事务内完成，遇到重复的应用 ID 会拒绝整批写入。
+
+## 移动端
+
+[Android 和 iOS 客户端](apps/mobile/)使用固定的托管服务地址和登录认证域，无法直接登录上述自建服务。客户端另有离线对话、图片查看和设备传感器功能。离线模型需要先在设备上下载。
+
+- Android 需要 JDK 21 和 Android SDK 35。在 `apps/mobile/android` 目录运行 `./gradlew assembleDebug`，调试包位于 `app/build/outputs/apk/debug/`。发布更新时保留原应用 ID，递增 `versionCode`，用原密钥签名后再用[更新打包脚本](apps/mobile/scripts/prepare-android-update.py)生成发布目录。
+- iOS 需要完整的 Xcode。打开 `apps/mobile/ios/LiveUI.xcodeproj`，选择 `LiveUI` 方案。模拟器测试需要 Apple 芯片的 Mac。真机运行需配置开发团队和签名，离线推理请在真机验证。
+
+## 验证
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+./target/release/ulemi bench-concurrency
+```

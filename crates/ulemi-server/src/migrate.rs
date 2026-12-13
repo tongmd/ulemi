@@ -3,13 +3,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
 use ulemi_core::{AppSpec, identifier};
-use ulemi_harness::IDS;
 use ulemi_store::{Change, Guard, Mutation, Store, Table};
 
 #[derive(Deserialize)]
 struct ExportedApp {
     id: String,
-    harness: String,
     spec: Value,
     #[serde(default = "first_version")]
     version: u64,
@@ -31,12 +29,8 @@ pub async fn run(input: &Path, db: &Path) -> Result<(), Box<dyn std::error::Erro
     let apps: Vec<ExportedApp> = serde_json::from_reader(std::io::BufReader::new(file))?;
     let mut mutation = Mutation::default();
     for app in &apps {
-        if !identifier(&app.id)
-            || !IDS.contains(&app.harness.as_str())
-            || app.version == 0
-            || app.version == u64::MAX
-        {
-            return Err(format!("invalid ID, version or harness for {}", app.id).into());
+        if !identifier(&app.id) || app.version == 0 || app.version == u64::MAX {
+            return Err(format!("invalid ID or version for {}", app.id).into());
         }
         let spec = AppSpec::parse(app.spec.clone())?;
         let key = account_key(&app.id);
@@ -50,7 +44,7 @@ pub async fn run(input: &Path, db: &Path) -> Result<(), Box<dyn std::error::Erro
         mutation
             .guards
             .push(Guard::Missing(Table::Apps, key.clone()));
-        let value = json!({"id":app.id,"harness":app.harness,"spec":spec,"version":app.version,"updated":0});
+        let value = json!({"id":app.id,"spec":spec,"version":app.version,"updated":0});
         mutation
             .changes
             .push(Change(Table::Apps, key.clone(), Some(value.clone())));

@@ -1,9 +1,9 @@
 //! Bounded public HTTP fetch. Each connection uses the validated address.
+use reqwest::Url;
 use std::{
     net::{IpAddr, Ipv4Addr},
     time::Duration,
 };
-use url::Url;
 
 fn public_v4(ip: Ipv4Addr) -> bool {
     let [a, b, c, _] = ip.octets();
@@ -73,21 +73,4 @@ async fn fetch_public(input: &str) -> Result<String, &'static str> {
         bytes.extend(chunk);
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-/// A custom tool can operate on one host-owned record in its own app.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum Operation {
-    Read,
-    Write,
-    Delete,
-}
-
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CustomTool {
-    pub name: String,
-    pub operation: Operation,
-    pub record: String,
 }
