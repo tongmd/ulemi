@@ -152,6 +152,7 @@ pub fn router(state: State) -> Router {
             "/health",
             get(|| async { Json(json!({"status":"ok","service":"ulemi"})) }),
         )
+        .route("/api/activity", get(recent_activity))
         .route("/api/apps", get(gallery).post(create))
         .route("/api/apps/{id}", get(open).delete(remove))
         .route("/api/apps/{id}/revise", post(revise))
@@ -264,26 +265,37 @@ async fn app_flag(
     Path((id, flag)): Path<(String, String)>,
     Json(value): Json<Value>,
 ) -> Api<StatusCode> {
-    let valid = match flag.as_str() {
-        "archived" | "pinned" => value.is_boolean(),
-        "position" => value.as_u64().is_some_and(|slot| slot < 10000),
-        _ => false,
+    let mut update = Mutation::default();
+    let mut set = |app: &str, v: Value| -> Api<()> {
+        if !identifier(app) {
+            return Err(Fault::bad("Invalid app ID"));
+        }
+        update
+            .guards
+            .push(Guard::Present(Table::Apps, account_key(app)));
+        update
+            .changes
+            .push(Change(Table::Preferences, flag_key(app, &flag), Some(v)));
+        Ok(())
     };
-    if !identifier(&id) || !valid {
-        return Err(Fault::bad("invalid app layout flag"));
+    match flag.as_str() {
+        "archived" | "pinned" if value.is_boolean() => set(&id, value)?,
+        "position" => {
+            let slot = |n: &Value| {
+                n.as_u64()
+                    .filter(|i| *i < 10000)
+                    .ok_or_else(|| Fault::bad("Invalid slot"))
+            };
+            let other = value["other"]
+                .as_str()
+                .filter(|other| *other != id)
+                .ok_or_else(|| Fault::bad("Missing other app"))?;
+            set(&id, json!(slot(&value["to"])?))?;
+            set(other, json!(slot(&value["from"])?))?;
+        }
+        _ => return Err(Fault::bad("Invalid app layout flag")),
     }
-    state
-        .store
-        .write(Mutation {
-            guards: vec![Guard::Present(Table::Apps, account_key(&id))],
-            changes: vec![Change(
-                Table::Preferences,
-                flag_key(&id, &flag),
-                Some(json!(value)),
-            )],
-            ..Mutation::default()
-        })
-        .await?;
+    state.store.write(update).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -318,10 +330,31 @@ async fn gallery(Extract(state): Extract<State>, Query(query): Query<GalleryQuer
             }))
         })
         .collect();
-    apps.sort_unstable_by_key(|app| {
-        std::cmp::Reverse((app["pinned"].as_bool(), app["updated"].as_u64()))
+    apps.sort_unstable_by(|a, b| {
+        b["updated"]
+            .as_u64()
+            .cmp(&a["updated"].as_u64())
+            .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
     });
-    Json(json!({"apps":apps,"read_ms":ms(start)}))
+    // Restore user placements and fill gaps left by deleted or archived apps.
+    let mut slots = vec![Value::Null; apps.len()];
+    let mut rest = Vec::new();
+    for app in apps {
+        if let Some(slot) = app["position"]
+            .as_u64()
+            .and_then(|x| slots.get_mut(x as usize))
+            && slot.is_null()
+        {
+            *slot = app;
+        } else {
+            rest.push(app);
+        }
+    }
+    for (slot, app) in slots.iter_mut().filter(|v| v.is_null()).zip(rest) {
+        *slot = app;
+    }
+    slots.sort_by_key(|app| app["pinned"] != true);
+    Json(json!({"apps":slots,"read_ms":ms(start)}))
 }
 async fn open(Extract(state): Extract<State>, Path(id): Path<String>) -> Api<Response> {
     let snapshot = state.store.snapshot();
@@ -521,6 +554,9 @@ async fn execute(state: State, task: Generation, stream: broadcast::Sender<Value
     let result = generate(&state, &task, &stream).await;
     let total = ms(started);
     job["total_ms"] = json!(total);
+    if !task.input.prompt.is_empty() {
+        job["prompt"] = json!(task.input.prompt);
+    }
     let job_key = account_key(&task.job_id);
     let activity_key = format!("{}{:016}-{}", app_prefix(&task.id), now(), task.job_id);
     let failure = match result {
@@ -731,6 +767,34 @@ async fn record(store: &Store, id: &str, key: &str, value: Option<Value>) -> Api
         })
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn recent_activity(Extract(state): Extract<State>) -> Json<Value> {
+    let snapshot = state.store.snapshot();
+    let prefix = account_key("");
+    let mut events = std::collections::BTreeMap::new();
+    for (key, row) in snapshot.prefix(Table::Activity, &prefix) {
+        let Some((app_key, event)) = key.rsplit_once('/') else {
+            continue;
+        };
+        let Some(app) = snapshot.get(Table::Apps, app_key) else {
+            continue;
+        };
+        events.insert((event, app_key), (app, row));
+        if events.len() > 40 {
+            events.pop_first();
+        }
+    }
+    let recent: Vec<_> = events
+        .into_iter()
+        .rev()
+        .map(|((key, _), (app, row))| {
+            let at = key.split('-').next().and_then(|t| t.parse::<u64>().ok());
+            json!({"app_id":app["id"],"title":app["spec"]["title"],"at":at,"status":row["status"],
+          "prompt":row["prompt"],"answer":row["answer"],"tools":row["tools"],"error":row["error"]})
+        })
+        .collect();
+    Json(Value::Array(recent))
 }
 
 async fn activity(Extract(state): Extract<State>, Path(id): Path<String>) -> Api<Json<Value>> {

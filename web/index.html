@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#F3F6FA">
-  <title>Ulemi 操作台</title>
+  <meta name="theme-color" content="#EEF2F3">
+  <title>Ulemi</title>
   <link rel="icon" href="/favicon.ico?v=u2" sizes="any">
   <link rel="icon" sizes="96x96" type="image/png" href="/favicon-96x96.png?v=u2">
   <link rel="stylesheet" href="/style.css">
@@ -12,32 +12,71 @@
 </head>
 <body>
   <header class="top">
-    <a class="brand" href="#" aria-label="Ulemi">
-      <img src="/favicon-96x96.png?v=u2" alt="" width="28" height="28">
-      <span>Ulemi</span>
-      <small class="brand-sub" data-text="console">操作台</small>
-    </a>
-    <div class="top-tools">
-      <input id="search" type="search" placeholder="搜索应用" aria-label="搜索应用" autocomplete="off">
-      <button id="archive-toggle" type="button" class="quiet" data-text="library">应用库</button>
-      <button id="memory" type="button" class="quiet" data-text="memory">记忆</button>
-      <button id="language" type="button" class="quiet" aria-label="切换语言">EN / 中文</button>
-      <span id="count" class="count" aria-live="polite"></span>
+    <div class="top-left">
+      <button id="menu" type="button" class="menu-btn" aria-label="菜单" aria-expanded="false" aria-controls="menu-panel">
+        <svg viewBox="0 0 18 18" width="16" height="16" aria-hidden="true">
+          <path d="M2.5 4.5h13M2.5 9h13M2.5 13.5h13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+        </svg>
+      </button>
+      <div id="menu-panel" class="menu-panel" hidden>
+        <div class="menu-row">
+          <button id="history" type="button" class="quiet" data-text="activity">记录</button>
+          <button id="archive-toggle" type="button" class="quiet" data-text="library">应用库</button>
+          <button id="language" type="button" class="quiet" aria-label="切换语言">EN / 中文</button>
+        </div>
+      </div>
+    </div>
+
+    <a class="brand" href="#" aria-label="Ulemi">Ulemi</a>
+
+    <div class="top-right">
+      <button id="memory" type="button" class="memory-btn" data-text="memory">记忆</button>
     </div>
   </header>
 
   <div id="notice" class="notice" role="status" hidden></div>
 
   <main id="workspace">
+    <section id="welcome" class="welcome" hidden>
+      <h1 class="welcome-title" data-text="welcome">你的应用从这里开始</h1>
+      <p class="welcome-intro" data-text="intro">提个问题、开始任务，或直接生成一个应用。</p>
+      <div id="quick" class="quick"></div>
+    </section>
+
+    <div class="hub-bar">
+      <div class="hub-head">
+        <h2 class="hub-title" data-text="apps">应用</h2>
+        <span id="count" class="count" aria-live="polite"></span>
+      </div>
+      <label class="search-wrap">
+        <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+          <circle cx="7" cy="7" r="4.8" fill="none" stroke="currentColor" stroke-width="1.5"/>
+          <path d="M10.7 10.7 13.8 13.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+        </svg>
+        <input id="search" type="search" placeholder="搜索应用" aria-label="搜索应用" autocomplete="off">
+      </label>
+    </div>
+
     <div id="cards" class="board" aria-label="桌面应用"></div>
 
     <section id="stage" class="stage" hidden aria-labelledby="stage-title">
       <header class="stage-head">
-        <h2 id="stage-title"></h2>
+        <div class="stage-id">
+          <span id="stage-icon" class="stage-icon" aria-hidden="true"></span>
+          <h2 id="stage-title"></h2>
+        </div>
         <div class="actions">
           <button id="activity" type="button" class="quiet" data-text="activity">记录</button>
           <button id="manage" type="button" class="quiet" data-text="manage">管理</button>
-          <button id="close-app" type="button" class="quiet close" aria-label="关闭">×</button>
+          <button id="expand" type="button" class="icon-btn" aria-label="放大窗口" aria-pressed="false">
+            <svg class="ic-expand" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+              <path d="M9.5 2.5h4v4M13.5 2.5l-4.2 4.2M6.5 13.5h-4v-4M2.5 13.5l4.2-4.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <svg class="ic-restore" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+              <path d="M10 6h3.5M10 6V2.5M10 6l3.5-3.5M6 10H2.5M6 10v3.5M6 10l-3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <button id="close-app" type="button" class="close" aria-label="关闭">×</button>
         </div>
       </header>
       <div id="canvas"></div>
@@ -46,16 +85,20 @@
   </main>
 
   <form id="composer" class="composer">
-    <button id="examples" type="button" class="composer-plus" aria-label="示例">+</button>
-    <button id="mode" type="button" class="composer-mode" hidden></button>
-    <textarea id="goal" rows="1" maxlength="10000" placeholder="一句话描述想创建的应用" aria-label="输入指令"></textarea>
-    <button id="create" type="submit" class="primary" data-text="send">发送</button>
+    <div class="composer-main">
+      <textarea id="goal" rows="1" maxlength="10000" placeholder="一句话描述想创建的应用" aria-label="输入指令"></textarea>
+      <button id="create" type="submit" class="primary" data-text="send">发送</button>
+    </div>
+    <div class="composer-bar">
+      <button id="examples" type="button" class="composer-plus" aria-label="示例">+</button>
+      <button id="mode" type="button" class="composer-mode" hidden></button>
+    </div>
   </form>
 
   <dialog id="drawer">
     <div class="drawer-head">
       <h2 id="drawer-title"></h2>
-      <button id="close-drawer" type="button" class="quiet close" aria-label="关闭">×</button>
+      <button id="close-drawer" type="button" class="close" aria-label="关闭">×</button>
     </div>
     <div id="drawer-body"></div>
   </dialog>
