@@ -76,9 +76,13 @@ public final class UpdateFlowTests extends Instrumentation {
                 rejected(cached, next, "Damaged cache accepted");
                 require(AppUpdater.invalidateCached(c, next), "Damaged cached update not invalidated");
                 require(!cached.exists() && AppUpdater.stored(c) == null && !AppUpdater.prefs(c).contains("last_check"), "Damaged cache prevents retry");
+                // Instrumentation teardown kills this process. Drain invalidateCached's
+                // pending apply() before a later phase can see the stale ready fixture.
+                require(AppUpdater.prefs(c).edit().commit(), "Could not flush cache invalidation");
                 AppUpdater.verifyApk(c, apk, next);
                 report("validate", new JSONObject().put("passed", true).put("checks", 7).put("damagedCacheCanRetry", true));
             } else if ("blocked".equals(phase)) {
+                require(AppUpdater.stored(c) == null && !AppUpdater.prefs(c).contains("last_check"), "Damaged update metadata survived validation");
                 require(!c.getPackageManager().canRequestPackageInstalls(), "Unknown sources unexpectedly allowed");
                 int before = c.getPackageManager().getPackageInstaller().getMySessions().size(); boolean denied = false;
                 try { AppUpdater.installVerified(c, apk, release(apk, 1002)); } catch (SecurityException expected) { denied = true; }
