@@ -252,7 +252,7 @@ pub fn demo(name: &str, zh: bool) -> Option<Value> {
                 "actions":[
                     {"id":"extract","label":extract,"steps":[
                         {"op":"input","field":"source"},
-                        {"op":"analyze","prompt":tr("提炼研究问题、方法、证据和局限。各写一行，没提到的写未说明。保留关键数字。","Write one line each for question, method, evidence and limitations. Retain key numbers. Mark missing information as unspecified.")},
+                        {"op":"analyze","prompt":tr("只依据输入，分别用一行写研究问题、方法、证据和局限，缺失处写未说明。证据引用一至三段连续原文，数字及其指标名、单位、分母和统计口径必须原样保留。区分速率和总量，保留百分位名称，不把中位数当均值。不推断数据来源或换算指标。","Use only the input. Write one line each for the question, method, evidence and limitations. Mark missing information as unspecified. Quote one to three source passages for evidence. Preserve numbers with their metric names, units, denominators and statistic labels verbatim. Distinguish rates from counts and medians from means. Do not infer origins or convert units.")},
                         {"op":"set_field","field":"card"},
                         {"op":"save_note","title":tr("研究卡片","Research card")}
                     ]},
