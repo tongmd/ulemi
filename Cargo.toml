@@ -14,6 +14,7 @@ base64 = "0.22"
 async-stream = "0.3"
 axum = { version = "0.8", features = ["http2"] }
 clap = { version = "4", features = ["derive"] }
+csv = "1"
 im = "15"
 json-patch = "4"
 redb = "3"

@@ -24,6 +24,7 @@ mod public_tools;
 #[cfg(test)]
 mod run_tests;
 mod schedules;
+mod tables;
 mod utilities;
 mod versions;
 mod web_sources;

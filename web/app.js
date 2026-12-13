@@ -56,6 +56,7 @@ let locale = localStorage.getItem('ulemi.language');
 if (!Object.hasOwn(strings,locale)) locale = navigator.language.startsWith('zh') ? 'zh' : 'en';
 // Service names, operation labels and the exact fields shown before a write.
 const connectionLabels = {
+  analyze_table:['表格统计','Analyze table'],
   humanizer:['写作润色','Edit prose'], search_conversations:['搜索历史对话','Search past conversations'],
   connections:['连接','Connections'], connectionOff:['未连接','Disconnected'], connectionDisconnect:['断开连接','Disconnect'], connectionTools:['个工具','tools'],
   connectionWarning:[
@@ -1624,9 +1625,10 @@ $('#examples').onclick = safe(async () => {
   body.append(element('h3','',locale === 'zh' ? '更多应用' : 'More apps'));
   const notices = element('details','connection-tools');
   notices.append(element('summary','',locale === 'zh' ? '来源与许可' : 'Sources and licenses'));
-  for (const item of [...entries,{id:'humanizer',zh:'写作润色',title:'Humanizer'}]) {
+  const guides = [{id:'humanizer',zh:'写作润色',title:'Humanizer'},{id:'data-analysis',zh:'数据分析',title:'Data Analysis'}];
+  for (const item of [...entries,...guides]) {
     const label = locale === 'zh' ? item.zh : item.title;
-    if (item.id !== 'humanizer') starter(item.id,label);
+    if (!guides.includes(item)) starter(item.id,label);
     const notice = element('details');
     notice.append(element('summary','',label));
     notice.ontoggle = safe(async () => {

@@ -1,4 +1,4 @@
-"""Build static apps and writing guides from pinned Apache-2.0 packages. Never run installers."""
+"""Build static apps and guides from pinned Apache-2.0 sources. Never run installers."""
 import argparse
 import base64
 import hashlib
@@ -11,7 +11,7 @@ from urllib.request import urlopen
 import desk_apps
 import study_apps
 
-CSS = "https://raw.githubusercontent.com/Prism-Shadow/penguin-harness/d81c37cd93e744ac07cf1e8fa2a302c109ccb3d4/packages/web/public/workbench-ui.css"
+UPSTREAM = "https://raw.githubusercontent.com/Prism-Shadow/penguin-harness/d81c37cd93e744ac07cf1e8fa2a302c109ccb3d4/"
 HUMANIZER = {
     "id": "humanizer",
     "source": "https://github.com/Prism-Shadow/penguin-harness-apps/releases/download/v2026.11.23-rc.6/humanizer-0.2.19-rc.1.tgz",
@@ -24,6 +24,13 @@ def fetch(source, cached):
         return cached.read_bytes()
     with urlopen(source, timeout=45) as response:
         return response.read(5_000_000)
+
+
+def upstream_file(cache, name, path, digest):
+    raw = fetch(UPSTREAM + path, cache and cache / name)
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError("Unexpected digest for " + path)
+    return raw
 
 
 def package(entry, cache, changes):
@@ -80,14 +87,29 @@ def writing_guides(output, cache):
     (output / "humanizer.txt").write_text(notices)
 
 
+def analysis_guide(output, cache):
+    path = "plugins/data-analysis/skills/data-analysis/SKILL.md"
+    text = upstream_file(cache, "data-analysis.skill", path,
+                         "519713281a7c67e4df0907a66baf4619666502dc38710033a3edf8cf37e91e48").decode()
+    license_text = upstream_file(cache, "data-analysis.license", "LICENSE",
+                                 "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4").decode()
+    sections = ("Before you start", "Contract", "Bounded inspection", "Data semantics", "Verification")
+    guide = "\n\n".join("## " + part.strip() for part in text.split("\n## ")
+                        if part.split("\n", 1)[0] in sections)
+    guide = guide.replace("deliverable, location, and format", "deliverable and format").replace("output path and format", "output and format")
+    (output / "data-analysis.guide").write_text(guide + "\n")
+    (output / "data-analysis.txt").write_text(
+        f"Source: {UPSTREAM}{path}\nAdapted for Ulemi. Selected analysis sections, omitted filesystem instructions.\n"
+        f"License: {UPSTREAM}LICENSE\n\n{license_text}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
     parser.add_argument("--cache", type=Path)
     args = parser.parse_args()
-    css = fetch(CSS, args.cache and args.cache / "workbench-ui.css")
-    if hashlib.sha256(css).hexdigest() != "dc36cc440fe27aa58b861752a764c5a1c2812122d605762496810d26eb263626":
-        raise ValueError("Unexpected stylesheet digest")
+    css = upstream_file(args.cache, "workbench-ui.css", "packages/web/public/workbench-ui.css",
+                        "dc36cc440fe27aa58b861752a764c5a1c2812122d605762496810d26eb263626")
     output = args.destination
     output.mkdir(parents=True, exist_ok=True)
     entries = json.loads(Path(__file__).with_name("apps.json").read_text())
@@ -98,6 +120,7 @@ def main():
         (output / f"{name}.txt").write_text(notices)
         print(name, len(html.encode()))
     writing_guides(output, args.cache)
+    analysis_guide(output, args.cache)
     index = [{k: item[k] for k in ("id", "title", "zh")} for item in entries]
     (output / "index.json").write_text(json.dumps(index, ensure_ascii=False))
 

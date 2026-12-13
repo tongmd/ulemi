@@ -33,6 +33,10 @@ pub(super) async fn license(Path(id): Path<String>) -> Api<Json<String>> {
     Ok(Json(read(&id, "txt").await?))
 }
 
+pub(super) async fn analysis_guide() -> Api<String> {
+    read("data-analysis", "guide").await
+}
+
 pub(super) async fn writing_tool() -> Option<Value> {
     let file = directory()?.join("humanizer.guide");
     tokio::fs::try_exists(file).await.ok()?.then(|| json!({

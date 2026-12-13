@@ -28,7 +28,9 @@ const reply = value => console.log(JSON.stringify(value));
 if (name === 'gh' && args[0] === 'api' && args.at(-1) === 'user') {
   reply({login:'${login}', token});
 } else if (name === 'gog' && args.slice(-2).join(' ') === 'auth list') {
-  reply([{email:'${email}', services:['gmail'], token}]);
+  reply([{email:'${email}', services:['gmail','drive'], token}]);
+} else if (name === 'gog' && args.includes('--account=${email}') && args.includes('sheets')) {
+  reply([['region','cost'],['East','10'],['East'],['East','12.5']]);
 } else if (name === 'gog' && args.includes('--account=${email}') && args.includes('gmail')) {
   if (args.includes('search')) reply([{id:'abc123', subject:'Private invoice', token}]);
   else if (args.includes('drafts') && args.includes('create')) {
@@ -92,7 +94,14 @@ test('account tools require opt-in, isolate private reads, and execute approved 
       if (input.role === 'tool') {
         const data = JSON.parse(input.content);
         assert.ok(!names.includes('web_search') && !names.includes('gmail_draft'));
-        if (data.login) {
+        if (data.values) {
+          assert.ok(names.includes('analyze_table') && !names.includes('gmail_search'));
+          call('analyze_table',{column:'cost',group_by:'region'});
+        } else if (data.groups) {
+          assert.equal(data.groups[0].stats.sum,22.5);
+          assert.equal(data.groups[0].missing,1);
+          message.content = 'Totals verified.';
+        } else if (data.login) {
           assert.ok(!names.includes('gmail_search') && names.includes('github_profile'));
           assert.equal(data.login, login);
           message.content = 'Profile verified.';
@@ -108,6 +117,7 @@ test('account tools require opt-in, isolate private reads, and execute approved 
       } else {
         assert.ok(names.includes('gmail_draft') && names.includes('github_profile'));
         if (input.content === 'profile') call('github_profile', {});
+        else if (input.content === 'sheet') call('sheets_read',{spreadsheet_id:'example',range:'A1:B4'});
         else if (input.content === 'private') call('gmail_search', {query:'subject:invoice'});
         else call('gmail_draft', draft);
       }
@@ -163,6 +173,10 @@ test('account tools require opt-in, isolate private reads, and execute approved 
   await connect(api, 'gmail', 'unknown@example.test', '', 422);
   await connect(api, 'gmail', email);
   await connect(api, 'github', login);
+  await connect(api, 'drive', email);
+  const summary = await turn('sheet');
+  assert.equal(summary.answer,'Totals verified.');
+  assert.deepEqual(summary.tools,[{name:'sheets_read',ok:true},{name:'analyze_table',ok:true}]);
   await connect(api, 'gmail', '', '', 409);
   assert.equal((await turn('profile')).answer, 'Profile verified.');
   const blocked = await turn('private', 'failed');

@@ -135,7 +135,9 @@ fn private(name: &str) -> bool {
 // A batch is planned before the model sees any results. Later batches may
 // drill into the same service, or use local calculations on combined results.
 fn read_source(name: &str) -> Option<&'static str> {
-    if private(name) {
+    if name == "analyze_table" {
+        Some("table")
+    } else if private(name) {
         Some("workspace")
     } else if lookup::network(name) {
         Some("public")
@@ -270,6 +272,11 @@ async fn route(state: &State, q: &Question, row: &mut Value) -> Api<Value> {
     let mut tools = tools(&catalog);
     tools.extend(connections::active(state));
     tools.extend(library::writing_tool().await);
+    let mut table = tables::pasted(&q.prompt);
+    let mut table_count = usize::from(table.is_some());
+    if table.is_some() {
+        tools.push(tables::tool());
+    }
     let Json(templates) = library::catalog().await;
     if !templates.is_empty() {
         let ids = templates.iter().map(|v| &v["id"]).collect::<Vec<_>>();
@@ -339,7 +346,20 @@ async fn route(state: &State, q: &Question, row: &mut Value) -> Api<Value> {
                 );
             }
             let call_id = text(&call["id"])?;
-            let result = read_tool(state, q, &catalog, name, &args).await;
+            let result = if name == "analyze_table" {
+                tables::analyze(table.as_ref(), &args).await
+            } else {
+                read_tool(state, q, &catalog, name, &args).await
+            };
+            if name == "sheets_read" {
+                table_count += 1;
+                // Do not guess which of multiple ranges the user meant.
+                table = result
+                    .as_ref()
+                    .ok()
+                    .filter(|d| table_count == 1 && d["values"].is_array())
+                    .cloned();
+            }
             row["tools"]
                 .as_array_mut()
                 .unwrap()
@@ -361,11 +381,14 @@ async fn route(state: &State, q: &Question, row: &mut Value) -> Api<Value> {
             .filter_map(|call| read_source(call["function"]["name"].as_str()?));
         tools.retain(|tool| {
             let name = tool["function"]["name"].as_str().unwrap();
-            name != "humanizer"
+            !matches!(name, "humanizer" | "analyze_table")
                 && !dispatch_only(name)
                 && !connections::write(name)
                 && read_source(name).is_none_or(|source| sources.clone().all(|s| s == source))
         });
+        if table.is_some() {
+            tools.push(tables::tool());
+        }
         if previous + calls.len() == 16 {
             tools.clear();
         }

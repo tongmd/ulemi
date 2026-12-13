@@ -393,7 +393,14 @@ pub(super) fn output(name: &str, data: Value) -> Value {
         "sheets_read" => {
             let mut out = json!({"range":data["range"],"values":[]});
             let mut budget = 10_000;
-            for row in data["values"].as_array().into_iter().flatten().take(500) {
+            // gog --results-only may unwrap a range to its values array.
+            let Some(rows) = data.get("values").unwrap_or(&data).as_array() else {
+                return json!({"error":"No spreadsheet values"});
+            };
+            if rows.len() > 500 {
+                out["truncated"] = json!(true);
+            }
+            for row in rows.iter().take(500) {
                 let n = row.to_string().len() + 1;
                 if n > budget {
                     out["truncated"] = json!(true);

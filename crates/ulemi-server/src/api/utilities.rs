@@ -223,7 +223,7 @@ impl Parser<'_> {
     }
 }
 
-fn statistics(input: &[Value]) -> Checked<Value> {
+pub(super) fn statistics(input: &[Value]) -> Checked<Value> {
     let n = input.len();
     if !(1..=1000).contains(&n) {
         return Err("Expected 1–1000 numbers");
