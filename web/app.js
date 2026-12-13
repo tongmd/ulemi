@@ -693,7 +693,7 @@ function renderAnswer(turn,row,desktop=false) {
     const copy = button(t('copy'),'quiet desk-copy',async () => {
       copy.disabled = true;
       try {
-        await navigator.clipboard.writeText(row.answer);
+        await copyAnswer(row.answer);
         copy.textContent = t('copied');
       } catch { copy.textContent = t('copyFailed'); }
       setTimeout(() => { copy.textContent = t('copy'); copy.disabled = false; },1800);
@@ -703,6 +703,20 @@ function renderAnswer(turn,row,desktop=false) {
     links.append(copy);
   }
   if (links.childNodes.length) turn.append(links);
+}
+async function copyAnswer(text) {
+  // Android WebView advertises the Clipboard API but can deny writeText.
+  // Use the current tap to populate a single native copy event instead.
+  if (android) {
+    const copy = event => {
+      event.clipboardData.setData('text/plain',text);
+      event.preventDefault();
+    };
+    document.addEventListener('copy',copy,{once:true});
+    try { if (document.execCommand('copy')) return; }
+    finally { document.removeEventListener('copy',copy); }
+  }
+  await navigator.clipboard.writeText(text);
 }
 function showAnswer(turn,row) {
   renderAnswer(turn,row,true);

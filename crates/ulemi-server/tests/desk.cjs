@@ -289,6 +289,17 @@ test('homepage answers, concurrent tasks, history and explicit creation', {timeo
   }
   await history(first).locator('.desk-resume').click();
   await visibleReply(first);
+  // Restore an existing receipt in the Android transport, without submitting it again.
+  const mobile = await browser.newPage({baseURL:origin, locale:'en-US', userAgent:'Test UlemiAndroid/1',
+    viewport:{width:360,height:760}});
+  await mobile.addInitScript(id=>{
+    sessionStorage.setItem('ulemi.desk',JSON.stringify([id]));
+    window.addEventListener('copy',e=>{window.copied=e.clipboardData.getData('text/plain')},{once:true});
+  },original.id);
+  await mobile.goto('/');
+  await mobile.locator('.desk-copy').click();
+  assert.equal(await mobile.evaluate(()=>window.copied),replies.get(first));
+  await mobile.close();
   await page.locator('#desk-close').click();
   const saved = [original.id, continuation.id];
   assert.deepEqual((await get('/api/desk')).map(row => row.id).sort(), saved.sort());
