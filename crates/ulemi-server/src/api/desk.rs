@@ -309,8 +309,9 @@ async fn route(state: &State, q: &Question, row: &mut Value) -> Api<Value> {
                 }
                 return Err(bad_reply());
             }
-            let args: Value =
+            let mut args: Value =
                 serde_json::from_str(text(&function["arguments"])?).map_err(|_| bad_reply())?;
+            connections::normalize(&tools, name, &mut args);
             if !args.is_object() {
                 return Err(bad_reply());
             }

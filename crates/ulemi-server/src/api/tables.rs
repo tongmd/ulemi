@@ -112,6 +112,20 @@ fn summarize(table: &Value, args: &Value) -> Result<Value, &'static str> {
 mod tests {
     use super::*;
     #[test]
+    fn empty_optional_model_fields_only() {
+        let mut args = json!({"column":"数量","group_by":""});
+        connections::normalize(&[tool()], "analyze_table", &mut args);
+        let data = pasted("插件,数量\n应用,9\n技能,2\n接口,2\n待移植,64").unwrap();
+        assert_eq!(
+            summarize(&data, &args).unwrap()["groups"][0]["stats"]["sum"],
+            77.0
+        );
+        let mut q = json!({"query":"","calendar_id":"","from":null,"to":"","extra":""});
+        connections::normalize(&google::definitions(), "calendar_search", &mut q);
+        assert_eq!(q, json!({"query":"","extra":""}));
+        assert!(google::plan("calendar_search", &q).is_err());
+    }
+    #[test]
     fn preserve_quoted_groups_nulls_and_zeroes() {
         let data = pasted("各地合计\n城市,金额\n\"甲,乙\",3\n丙,\n\"甲,乙\",0\n丙,-4").unwrap();
         let a = summarize(&data, &json!({"column":"金额","group_by":"城市"})).unwrap();

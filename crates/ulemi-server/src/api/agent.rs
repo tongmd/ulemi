@@ -563,10 +563,11 @@ impl Session<'_> {
                 let call_id = call["id"]
                     .as_str()
                     .ok_or_else(|| upstream("Missing call ID"))?;
-                let args = serde_json::from_str::<Value>(
+                let mut args = serde_json::from_str::<Value>(
                     call["function"]["arguments"].as_str().unwrap_or(""),
                 )
                 .unwrap_or(Value::Null);
+                connections::normalize(&tools, name, &mut args);
                 self.progress(name);
                 let action = args["action"].as_str().filter(|_| name == "run_action");
                 let service = connections::service(name);

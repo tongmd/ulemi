@@ -21,6 +21,25 @@ pub(super) fn tool(name: &str, description: &str, fields: &[&str], required: &[&
       "parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}})
 }
 
+// Astra sometimes supplies empty strings for omitted optional arguments.
+// Keep required and unknown keys intact for the normal validator.
+pub(super) fn normalize(tools: &[Value], name: &str, args: &mut Value) {
+    if service(name).is_none() && name != "analyze_table" {
+        return;
+    }
+    let Some(tool) = tools.iter().find(|t| t["function"]["name"] == name) else {
+        return;
+    };
+    let schema = &tool["function"]["parameters"];
+    if let (Some(object), Some(required)) = (args.as_object_mut(), schema["required"].as_array()) {
+        object.retain(|k, v| {
+            !(v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()))
+                || schema["properties"].get(k).is_none()
+                || required.iter().any(|r| r == k.as_str())
+        });
+    }
+}
+
 pub(super) fn service(name: &str) -> Option<&'static str> {
     let (prefix, _) = name.split_once('_')?;
     if matches!(prefix, "docs" | "sheets" | "slides") {
