@@ -168,7 +168,6 @@ struct RootView: View {
     @State private var revealed = false
     @State private var showGuide = false
     @State private var confirmLogout = false
-    @State private var localChat = false
     @State private var devices = false
 
     var body: some View {
@@ -198,7 +197,6 @@ struct RootView: View {
                                 Button { devices = true } label: { Label("Devices & sensors", systemImage: "sensor") }
                                 Button { browser.imageTools = true } label: { Label("View images", systemImage: "photo") }
                                 Button("Permissions") { MediaAccess.openSettings() }
-                                Button { localChat = true } label: { Label("On-device chat", systemImage: "iphone") }
                                 Button { showGuide = true } label: { Label("Quick tour", systemImage: "sparkles") }
                                 Button { browser.reload() } label: { Label("Reload", systemImage: "arrow.clockwise") }
                                 if !browser.activeDownloads.isEmpty {
@@ -241,7 +239,6 @@ struct RootView: View {
             }
         }
         .tint(AppStyle.ink)
-        .sheet(isPresented: $localChat) { LocalChatView() }
         .fullScreenCover(isPresented: $browser.imageTools) { ImageToolsView() }
         .alert(item: $browser.mediaPermissionIssue) { issue in
             Alert(title: Text("Media access"), message: Text(issue.message),
@@ -261,7 +258,6 @@ struct RootView: View {
             Button("View images") { browser.imageTools = true }
             Button("Permissions") { MediaAccess.openSettings() }
             Button("Back") { browser.goBack() }
-            Button("On-device chat") { localChat = true }
             Button("Quick tour") { showGuide = true }
             Button("Reload") { browser.reload() }
             if !browser.activeDownloads.isEmpty { Button("Cancel download", role: .destructive) { browser.cancelDownloads() } }
@@ -291,13 +287,8 @@ struct RootView: View {
         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) { starting = false }
         showGuide = OnboardingPolicy.shouldPresent(signedIn: browser.authenticated, completed: completedGuide)
         #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("--preview-local-assistant") {
-            showGuide = false
-            localChat = true
-        }
         if ProcessInfo.processInfo.arguments.contains("--preview-devices") {
             showGuide = false
-            localChat = false
             devices = true
         }
         #endif
@@ -317,7 +308,7 @@ struct RootView: View {
                         Button("Back to sign in") { browser.disconnect() }.buttonStyle(SecondaryButtonStyle())
                     } else {
                         VStack(spacing: 16) {
-                            BrandMotion(size: 90, active: !showGuide && !localChat)
+                            BrandMotion(size: 90, active: !showGuide)
                             Text("Opening workspace")
                                 .font(.system(size: 13, design: .monospaced))
                                 .foregroundStyle(.secondary)
@@ -340,7 +331,6 @@ struct ConnectionView: View {
     @State private var error: String?
     @State private var loginTask: Task<Void, Never>?
     @State private var attempt = LoginAttempt()
-    @State private var localChat = false
     @State private var devices = false
     @FocusState private var focusedField: Field?
     private enum Field { case username, password }
@@ -382,7 +372,6 @@ struct ConnectionView: View {
                         .accessibilityIdentifier("login-submit")
                     Button("Devices & sensors") { devices = true }.frame(minHeight: 44)
                     Button("View images") { browser.imageTools = true }.frame(minHeight: 44)
-                    Button("Continue on this device") { localChat = true }.buttonStyle(SecondaryButtonStyle())
                     if busy { Button("Cancel") { cancelLogin() }.frame(minHeight: 44) }
                     else {
                         Link("Join the waitlist", destination: URL(string: "https://docs.google.com/forms/d/e/1FAIpQLSckrULbwm5t1j0UiV7KwVIUwq2-qsMnI4pkikL7Ii1J6K55QA/viewform")!)
@@ -394,7 +383,6 @@ struct ConnectionView: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .background(AppStyle.background)
-        .sheet(isPresented: $localChat) { LocalChatView() }
         .sheet(isPresented: $devices) { DeviceAccessView() }
         .onDisappear { cancelLogin() }
     }

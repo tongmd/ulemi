@@ -90,9 +90,9 @@ public final class UpdateFlowTests extends Instrumentation {
                 require(c.getSharedPreferences("update-test", 0).edit().putString("marker", "keep-this-state-1283").commit(), "Could not save fixture state");
                 c.getSharedPreferences("experience", 0).edit().putBoolean("guide_seen_v1", true).commit();
                 new CredentialStore(c, ".update-test").save(ConnectionPolicy.DEFAULT_URL, "fixture-user", "fixture-password-not-a-real-account");
-                File model = new File(c.getNoBackupFilesDir(), "local-models/update-test-model-marker.bin"); model.getParentFile().mkdirs();
-                Files.write(model.toPath(), "model-file-preserved".getBytes(StandardCharsets.UTF_8));
-                Files.write(fixture("update-test-chat.json").toPath(), "[{\"content\":\"keep my offline history\"}]".getBytes(StandardCharsets.UTF_8));
+                File marker = new File(c.getNoBackupFilesDir(), "update-test-marker.bin");
+                Files.write(marker.toPath(), "private-file-preserved".getBytes(StandardCharsets.UTF_8));
+                Files.write(fixture("update-test-document.txt").toPath(), "keep my document".getBytes(StandardCharsets.UTF_8));
                 // Exercise scheduling independently. A fresh periodic job may run immediately;
                 // production's real v4 channel must not erase this artificial v1002 fixture.
                 require(AppUpdater.prefs(c).edit().putLong("last_check", System.currentTimeMillis()).commit(), "Could not isolate periodic check");
@@ -135,11 +135,12 @@ public final class UpdateFlowTests extends Instrumentation {
                 require(c.getSharedPreferences("experience", 0).getBoolean("guide_seen_v1", false), "Onboarding state lost");
                 JSONObject credentials = new CredentialStore(c, ".update-test").load();
                 require(credentials != null && "fixture-user".equals(credentials.getString("user")) && "fixture-password-not-a-real-account".equals(credentials.getString("password")), "Keystore credential no longer decrypts");
-                require("model-file-preserved".equals(new String(Files.readAllBytes(new File(c.getNoBackupFilesDir(), "local-models/update-test-model-marker.bin").toPath()), StandardCharsets.UTF_8)), "Model marker changed");
-                require("[{\"content\":\"keep my offline history\"}]".equals(new String(Files.readAllBytes(fixture("update-test-chat.json").toPath()), StandardCharsets.UTF_8)), "Chat marker changed");
+                File marker = new File(c.getNoBackupFilesDir(), "update-test-marker.bin");
+                require("private-file-preserved".equals(new String(Files.readAllBytes(marker.toPath()), StandardCharsets.UTF_8)), "Private marker changed");
+                require("keep my document".equals(new String(Files.readAllBytes(fixture("update-test-document.txt").toPath()), StandardCharsets.UTF_8)), "Document changed");
                 report("verify", new JSONObject().put("passed", true).put("installedVersion", 1002)
                     .put("preferencesPreserved", true).put("onboardingPreserved", true).put("credentialDecrypts", true)
-                    .put("modelMarkerPreserved", true).put("chatMarkerPreserved", true)
+                    .put("privateFilePreserved", true).put("documentPreserved", true)
                     .put("installerStatus", AppUpdater.prefs(c).getString("install_status", "")));
             } else throw new IllegalArgumentException("Unknown phase");
             result.putString("stream", "\nUPDATE_TEST_OK " + phase + "\n"); finish(-1, result);

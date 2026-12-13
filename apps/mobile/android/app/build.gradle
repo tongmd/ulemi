@@ -1,7 +1,4 @@
 plugins { id 'com.android.application' }
-if (!JavaVersion.current().isCompatibleWith(JavaVersion.VERSION_21)) {
-    throw new GradleException('Gemma 4 uses LiteRT-LM 0.19.0. Build with JDK 21 or newer (JAVA_HOME).')
-}
 android {
     namespace 'com.stonezhang.liveui'
     compileSdk 35
@@ -11,11 +8,8 @@ android {
         targetSdk 35
         versionCode = (project.findProperty('updateVersionCode') ?: '6').toInteger()
         versionName = (project.findProperty('updateVersionName') ?: '0.3.3')
-        if (project.findProperty('arm64Only') == 'true') { ndk { abiFilters 'arm64-v8a' } }
         testInstrumentationRunner (project.findProperty('updateTestRunner') ?: 'com.stonezhang.liveui.NativeTests')
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
     buildTypes { release { minifyEnabled false } }
 }
-
-dependencies { implementation 'com.google.ai.edge.litertlm:litertlm-android:0.19.0' }

@@ -177,8 +177,6 @@ public final class MainActivity extends Activity {
         connect = button("Sign in", true); connect.setOnClickListener(v -> connect()); LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(-1, dp(54)); bp.topMargin = dp(8); box.addView(connect, bp);
         status = text(message == null ? "" : message, 14, 0xffad3333); status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE); status.setPadding(0, dp(14), 0, 0); box.addView(status); status.setVisibility(message == null || message.isEmpty() ? View.GONE : View.VISIBLE);
         Button waitlist = button("Join the waitlist", false); loginWaitlist = waitlist; waitlist.setTextSize(14); waitlist.setOnClickListener(v -> external("https://docs.google.com/forms/d/e/1FAIpQLSckrULbwm5t1j0UiV7KwVIUwq2-qsMnI4pkikL7Ii1J6K55QA/viewform")); LinearLayout.LayoutParams wp = new LinearLayout.LayoutParams(-1, dp(50)); wp.topMargin = dp(12); box.addView(waitlist, wp);
-        Button local = button("Offline assistant", false); local.setOnClickListener(v -> startActivity(new Intent(this, LocalAssistantActivity.class)));
-        LinearLayout.LayoutParams lpLocal = new LinearLayout.LayoutParams(-1, dp(50)); lpLocal.topMargin = dp(12); box.addView(local, lpLocal);
         Button images = button("Open image", false); images.setOnClickListener(v -> startActivity(new Intent(this, ImageViewerActivity.class)));
         box.addView(images, new LinearLayout.LayoutParams(-1, dp(50)));
         Button devices = button("Devices & sensors", false); devices.setOnClickListener(v -> startActivity(new Intent(this, DeviceAccessActivity.class)));
@@ -404,19 +402,18 @@ public final class MainActivity extends Activity {
     private void showMenu(View anchor) { showAccountMenu(); }
     private void showAccountMenu() {
         if (isFinishing() || isDestroyed()) return;
-        String[] items = {"Offline assistant", "Quick tour", "Reload workspace", "Open in browser", "Share Ulemi", "Sign out", "Check for updates", "Open image", "Permissions", "Devices & sensors"};
+        String[] items = {"Quick tour", "Reload workspace", "Open in browser", "Share Ulemi", "Sign out", "Check for updates", "Open image", "Permissions", "Devices & sensors"};
         new AlertDialog.Builder(this).setTitle("Ulemi").setItems(items, (dialog, item) -> {
             switch (item) {
-                case 7: startActivity(new Intent(this, ImageViewerActivity.class)); break;
-                case 8: capabilities.settings(); break;
-                case 0: startActivity(new Intent(this, LocalAssistantActivity.class)); break;
-                case 1: showGuide(); break;
-                case 2: reloadWorkspace(); break;
-                case 3: external(endpoint.toString()); break;
-                case 4: startActivity(Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, endpoint.toString()), "Share Ulemi")); break;
-                case 6: updater.manualCheck(); break;
-                case 5: new AlertDialog.Builder(this).setMessage("Signing out closes Ulemi. Your apps and content stay saved. Open Ulemi again to sign in.").setNegativeButton("Cancel", null).setPositiveButton("Sign out", (d, w) -> logout()).show(); break;
-                case 9: openDeviceAccess(); break;
+                case 0: showGuide(); break;
+                case 1: reloadWorkspace(); break;
+                case 2: external(endpoint.toString()); break;
+                case 3: startActivity(Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, endpoint.toString()), "Share Ulemi")); break;
+                case 4: new AlertDialog.Builder(this).setMessage("Signing out closes Ulemi. Your apps and content stay saved. Open Ulemi again to sign in.").setNegativeButton("Cancel", null).setPositiveButton("Sign out", (d, w) -> logout()).show(); break;
+                case 5: updater.manualCheck(); break;
+                case 6: startActivity(new Intent(this, ImageViewerActivity.class)); break;
+                case 7: capabilities.settings(); break;
+                case 8: openDeviceAccess(); break;
             }
         }).setNegativeButton("Cancel", null).show();
     }

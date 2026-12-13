@@ -18,7 +18,7 @@ import java.util.UUID;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/** Automatic release checks and verified, OS-managed updates. Never touches user or model data. */
+/** Automatic release checks and verified, OS-managed updates. Never touches user data. */
 final class AppUpdater {
     static final String PREFS = "ulemi_updates", CHANNEL = "ulemi_updates", ACTION = "com.stonezhang.liveui.UPDATE_RESULT";
     static final int JOB = 1283, INSTALL_JOB = 1284, NOTICE = 1283;
@@ -156,7 +156,7 @@ final class AppUpdater {
         if (!manual && recentlyPrompted(r)) return true;
         markPrompted(r); showing = true;
         dialog = new AlertDialog.Builder(activity).setTitle("Update ready")
-            .setMessage("Ulemi " + r.versionName + " is ready. Your account, apps and downloaded models stay on this device. Android may ask you to confirm installation.")
+            .setMessage("Ulemi " + r.versionName + " is ready. Your account and apps stay on this device. Android may ask you to confirm installation.")
             .setNegativeButton("Later", null).setPositiveButton("Update now", (d, w) -> beginInstall(r)).create();
         dialog.setOnDismissListener(d -> { showing = false; dialog = null; }); dialog.show(); return true;
     }
@@ -197,7 +197,7 @@ final class AppUpdater {
         catch (RuntimeException unavailable) { return true; }
     }
     private static boolean automaticInstallBlocked() {
-        return isProcessVisible() || active() != null || LocalAssistantActivity.isUpdateBlocked();
+        return isProcessVisible() || active() != null;
     }
     private static boolean tryAutomatic(Context c, UpdateRelease r, CheckControl control) {
         int savedSession = prefs(c).getInt("session_id", -1);

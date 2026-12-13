@@ -74,10 +74,10 @@ cargo build --locked --release --bin ulemi
 
 ## 移动端
 
-[Android 和 iOS 客户端](apps/mobile/)使用固定的托管服务地址和登录认证域，无法直接登录上述自建服务。客户端另有离线对话、图片查看和设备传感器功能。离线模型需要先在设备上下载。
+[Android 和 iOS 客户端](apps/mobile/)使用固定的托管服务地址和登录认证域，无法直接登录上述自建服务。客户端支持图片查看和设备传感器，智能体请求由服务端处理。
 
-- Android 需要 JDK 21 和 Android SDK 35。在 `apps/mobile/android` 目录运行 `./gradlew assembleDebug`，调试包位于 `app/build/outputs/apk/debug/`。发布更新时保留原应用 ID，递增 `versionCode`，用原密钥签名后再用[更新打包脚本](apps/mobile/scripts/prepare-android-update.py)生成发布目录。
-- iOS 需要完整的 Xcode。打开 `apps/mobile/ios/LiveUI.xcodeproj`，选择 `LiveUI` 方案。模拟器测试需要 Apple 芯片的 Mac。真机运行需配置开发团队和签名，离线推理请在真机验证。
+- Android 需要 JDK 17 或以上版本 和 Android SDK 35。在 `apps/mobile/android` 目录运行 `./gradlew assembleDebug`，调试包位于 `app/build/outputs/apk/debug/`。发布更新时保留原应用 ID，递增 `versionCode`，用原密钥签名后再用[更新打包脚本](apps/mobile/scripts/prepare-android-update.py)生成发布目录。
+- iOS 需要完整的 Xcode。打开 `apps/mobile/ios/LiveUI.xcodeproj`，选择 `LiveUI` 方案。真机运行需配置开发团队和签名。
 
 ## 验证
 

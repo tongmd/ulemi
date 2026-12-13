@@ -10,7 +10,7 @@ import android.widget.*;
 import java.io.*;
 import java.util.concurrent.*;
 
-/** On-device viewing. A selected image is never sent to the workspace or model. */
+/** On-device viewing. A selected image is never sent to the workspace. */
 public final class ImageViewerActivity extends Activity {
     private static final int PICK = 1450;
     static final int MAX_BYTES = 32 * 1024 * 1024;

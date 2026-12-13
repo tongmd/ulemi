@@ -9,6 +9,7 @@ import android.util.Base64;
 /** Platform-only instrumentation runner, with no runtime or test library dependencies. */
 public final class NativeTests extends Instrumentation {
     private interface Check { void run() throws Exception; }
+    private static final int TEST_COUNT = 16;
     private int current = 0, failed = 0;
     private boolean motionPreview;
     @Override public void onCreate(Bundle args) { super.onCreate(args); motionPreview = args != null && "true".equals(args.getString("motionPreview")); start(); }
@@ -59,6 +60,8 @@ public final class NativeTests extends Instrumentation {
                     require(labels.contains("Your ideas, made yours.")); require(labels.contains("Join the waitlist"));
                     require(!labels.contains("服务地址") && !labels.contains("连接设置") && !labels.contains("https://"));
                     require(countInputs(decor) == 2);
+                    android.widget.Button flat = NativeStyle.button(a, "Menu", false);
+                    require(flat.getElevation() == 0 && flat.getStateListAnimator() == null);
                 } catch (Exception e) { throw new AssertionError(e); }
             });
             capture("android-login.png");
@@ -81,59 +84,6 @@ public final class NativeTests extends Instrumentation {
                     } catch (Exception e) { throw new AssertionError(e); }
                 });
             } finally { a.getSharedPreferences("experience", 0).edit().clear().commit(); runOnMainSync(a::finish); }
-        });
-        check("packagedLiteRtNativeLibraryLoads", () -> {
-            com.google.ai.edge.litertlm.Engine.Companion.setNativeMinLogSeverity(com.google.ai.edge.litertlm.LogSeverity.ERROR);
-        });
-        check("offlineAssistantStartsWithoutAccountOrNetwork", () -> {
-            Activity a = startActivitySync(new android.content.Intent(getTargetContext(), LocalAssistantActivity.class).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK));
-            try {
-                runOnMainSync(() -> {
-                    try {
-                        String text = labels(a.getWindow().getDecorView());
-                        require(text.contains("Offline assistant") && text.contains("Gemma 4 E4B") && text.contains("Model source"));
-                        require(!text.contains("Username") && !text.contains("Password") && countInputs(a.getWindow().getDecorView()) == 1);
-                        java.lang.reflect.Field engine = LocalAssistantActivity.class.getDeclaredField("engine"); engine.setAccessible(true); require(engine.get(a) == null);
-                        java.lang.reflect.Field send = LocalAssistantActivity.class.getDeclaredField("send"); send.setAccessible(true);
-                        LocalModelFile model = new LocalModelFile(new java.io.File(a.getNoBackupFilesDir(), "local-models"));
-                        if (!model.installed()) require(!((android.widget.Button)send.get(a)).isEnabled());
-                        java.lang.reflect.Field input = LocalAssistantActivity.class.getDeclaredField("input"); input.setAccessible(true);
-                        android.widget.EditText draft = (android.widget.EditText)input.get(a); draft.setText("保留未发送的草稿\n下一行");
-                        Bundle saved = new Bundle(); NativeTests.this.callActivityOnSaveInstanceState(a, saved);
-                        require("保留未发送的草稿\n下一行".equals(saved.getString("ulemi.local.draft")));
-                        java.lang.reflect.Field scroll = LocalAssistantActivity.class.getDeclaredField("scroll"); scroll.setAccessible(true);
-                        android.view.ViewGroup viewport = (android.view.ViewGroup)scroll.get(a);
-                        require(viewport.getChildCount() == 1);
-                        require(labels(viewport).contains("Gemma 4 E4B") && labels(viewport).contains("Model source"));
-                        require(draft.getParent() == ((android.widget.Button)send.get(a)).getParent());
-
-                    } catch (Exception e) { throw new AssertionError(e); }
-                });
-                capture("android-local-assistant.png");
-                runOnMainSync(() -> { try {
-                    java.lang.reflect.Field f = LocalAssistantActivity.class.getDeclaredField("input"); f.setAccessible(true);
-                    android.widget.EditText input = (android.widget.EditText) f.get(a);
-                    input.requestFocus();
-                    ((android.view.inputmethod.InputMethodManager)a.getSystemService(Context.INPUT_METHOD_SERVICE)).showSoftInput(input, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
-                } catch(Exception e) { throw new AssertionError(e); } });
-                final boolean[] visible = {false};
-                final int[] bounds = {0, 0};
-                for (int poll = 0; poll < 50; poll++) {
-                    runOnMainSync(() -> { try {
-                        java.lang.reflect.Field f = LocalAssistantActivity.class.getDeclaredField("input"); f.setAccessible(true);
-                        android.view.View input = (android.view.View)f.get(a);
-                        visible[0] = input.getRootWindowInsets().isVisible(android.view.WindowInsets.Type.ime());
-                        android.graphics.Rect frame = new android.graphics.Rect(); input.getWindowVisibleDisplayFrame(frame);
-                        int[] at = new int[2]; input.getLocationOnScreen(at);
-                        bounds[0] = at[1] + input.getHeight(); bounds[1] = frame.bottom;
-                    } catch(Exception e) { throw new AssertionError(e); } });
-                    if (visible[0]) break;
-                    android.os.SystemClock.sleep(100);
-                }
-                capture("android-local-keyboard.png");
-                if (!visible[0]) throw new AssertionError("Actual IME did not become visible");
-                if (bounds[0] > bounds[1]) throw new AssertionError("Composer bottom " + bounds[0] + " exceeds visible frame " + bounds[1]);
-            } finally { runOnMainSync(a::finish); }
         });
         check("workspaceHasOneHeaderAndNoBrowserProgress", () -> {
             Activity a = startActivitySync(new android.content.Intent(getTargetContext(), MainActivity.class).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK));
@@ -200,15 +150,6 @@ public final class NativeTests extends Instrumentation {
                 capture("android-motion-2.png");
                 runOnMainSync(() -> { mark[0].setVisibility(android.view.View.GONE); require(!mark[0].motionRunning()); mark[0].setVisibility(android.view.View.VISIBLE); mark[0].setActive(false); require(!mark[0].motionRunning()); });
             } finally { runOnMainSync(a::finish); }
-        });
-        check("englishErrorsPreserveMeaningAndRejectPrivateText", () -> {
-            require(LocalModelFile.isUserMessage("Model verification failed. Please download again.")); require(LocalModelFile.isUserMessage("Free up additional storage: 4.2 GB")); require(!LocalModelFile.isUserMessage("provider: private-token-123"));
-            Activity a = startActivitySync(new android.content.Intent(getTargetContext(), LocalAssistantActivity.class).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK));
-            try { runOnMainSync(() -> { try {
-                java.lang.reflect.Method m = LocalAssistantActivity.class.getDeclaredMethod("readable",Throwable.class); m.setAccessible(true); String memory="Memory is low. Close other apps and try again.";
-                require(memory.equals(m.invoke(a,new java.io.IOException(memory)))); require(!((String)m.invoke(a,new java.io.IOException("provider private-token-123"))).contains("private-token"));
-                android.widget.Button flat=NativeStyle.button(a,"Menu",false); require(flat.getElevation()==0 && flat.getStateListAnimator()==null);
-            } catch(Exception e) { throw new AssertionError(e); } }); } finally { runOnMainSync(a::finish); }
         });
         check("deviceAccessStartsIdleAndIsNotExported", () -> {
             android.content.pm.ActivityInfo info = getTargetContext().getPackageManager().getActivityInfo(new android.content.ComponentName(getTargetContext(), DeviceAccessActivity.class), 0);
@@ -328,12 +269,12 @@ public final class NativeTests extends Instrumentation {
                 capture("android-devices-workspace.png");
             } finally { removeMonitor(monitor); if(devices!=null){final Activity cleanup=devices;runOnMainSync(cleanup::finish);} runOnMainSync(() -> {try{set(host,"currentSession",null);}catch(Exception ignored){}host.finish();}); }
         });
-        Bundle result = new Bundle(); result.putString("stream", failed == 0 ? "\nOK (19 tests)\n" : "\nFAILURES!!! Tests run: 19, Failures: " + failed + "\n");
-        result.putInt("numtests", 19); finish(Activity.RESULT_OK, result);
+        Bundle result = new Bundle(); result.putString("stream", failed == 0 ? "\nOK (" + current + " tests)\n" : "\nFAILURES!!! Tests run: " + current + ", Failures: " + failed + "\n");
+        result.putInt("numtests", current); finish(Activity.RESULT_OK, result);
     }
-    /** Test-only screen recording sequence: real native views, no credentials, network or model requests. */
+    /** Test-only screen recording sequence: real native views, no credentials or network requests. */
     private void recordPreview() {
-        Activity main = null, local = null;
+        Activity main = null;
         Bundle result = new Bundle();
         try {
             main = startActivitySync(new android.content.Intent(getTargetContext(), MainActivity.class).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK));
@@ -348,20 +289,13 @@ public final class NativeTests extends Instrumentation {
             runOnMainSync(() -> { try { invoke(screen, "showGuide"); } catch(Exception e) { throw new AssertionError(e); } });
             android.os.SystemClock.sleep(3000); capture("android-preview-guide.png");
             runOnMainSync(() -> { try { android.app.Dialog d=(android.app.Dialog)get(screen,"guide");d.dismiss(); } catch(Exception e) { throw new AssertionError(e); } });
-            local = startActivitySync(new android.content.Intent(getTargetContext(), LocalAssistantActivity.class).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK));
-            final Activity localScreen = local;
-            runOnMainSync(() -> { try {
-                java.lang.reflect.Field field=LocalAssistantActivity.class.getDeclaredField("input");field.setAccessible(true);
-                ((android.widget.EditText)field.get(localScreen)).setText("");
-            } catch(Exception e) { throw new AssertionError(e); } });
-            android.os.SystemClock.sleep(3000); capture("android-preview-local.png");
             result.putString("stream", "MOTION PREVIEW OK\n");
         } catch(Throwable e) { result.putString("stream", "MOTION PREVIEW FAILED: " + android.util.Log.getStackTraceString(e)); }
-        finally { if(local!=null) { final Activity a=local;runOnMainSync(a::finish); } if(main!=null) { final Activity a=main;runOnMainSync(a::finish); } }
+        finally { if(main!=null) { final Activity a=main;runOnMainSync(a::finish); } }
         finish(Activity.RESULT_OK,result);
     }
     private void check(String name, Check task) {
-        Bundle b = new Bundle(); b.putString("id", "InstrumentationTestRunner"); b.putString("class", getClass().getName()); b.putString("test", name); b.putInt("numtests", 19); b.putInt("current", ++current);
+        Bundle b = new Bundle(); b.putString("id", "InstrumentationTestRunner"); b.putString("class", getClass().getName()); b.putString("test", name); b.putInt("numtests", TEST_COUNT); b.putInt("current", ++current);
         sendStatus(1, b);
         try { task.run(); sendStatus(0, b); }
         catch (Throwable e) { failed++; b.putString("stack", android.util.Log.getStackTraceString(e)); sendStatus(-2, b); }

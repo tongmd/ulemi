@@ -8,7 +8,6 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/stubs/com/stonezhang/liveui" "$tmp/classes"
 # Only activity type references are stubbed; the state transition under test is production AppUpdater.
 printf '%s\n' 'package com.stonezhang.liveui; class MainActivity extends android.app.Activity {}' > "$tmp/stubs/com/stonezhang/liveui/MainActivity.java"
-printf '%s\n' 'package com.stonezhang.liveui; class LocalAssistantActivity { static boolean isUpdateBlocked() { return false; } }' > "$tmp/stubs/com/stonezhang/liveui/LocalAssistantActivity.java"
 javac -cp "$sdk/platforms/android-35/android.jar" -d "$tmp/classes" "$tmp/stubs/com/stonezhang/liveui/"*.java \
  "$base/app/src/main/java/com/stonezhang/liveui/AppUpdater.java" \
  "$base/app/src/main/java/com/stonezhang/liveui/UpdatePolicy.java" \

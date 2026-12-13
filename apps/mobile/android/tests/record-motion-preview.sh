@@ -8,7 +8,7 @@ record_pid=$!
 trap 'kill -INT "$record_pid" 2>/dev/null || true' EXIT
 sleep 1
 adb shell am instrument -w -e motionPreview true com.stonezhang.liveui.test/com.stonezhang.liveui.NativeTests | tee "$out/android-motion-preview.txt"
-for frame in android-motion-1.png android-motion-2.png android-preview-loading.png android-preview-login.png android-preview-guide.png android-preview-local.png; do
+for frame in android-motion-1.png android-motion-2.png android-preview-loading.png android-preview-login.png android-preview-guide.png; do
   adb exec-out run-as com.stonezhang.liveui cat "files/$frame" > "$out/$frame"
 done
 wait "$record_pid"
