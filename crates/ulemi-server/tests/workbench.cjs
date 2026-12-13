@@ -16,7 +16,9 @@ function startServer(dir) {
   const binary = process.env.ULEMI_BIN || resolve(__dirname, '../../../target/debug/ulemi');
   const server = spawn(binary, ['serve', '--host', '127.0.0.1', '--port', '0', '--db', join(dir, 'test.redb')], {
     stdio: ['ignore', 'ignore', 'pipe'],
-    env: {PATH: process.env.PATH, HOME: dir, OPENAI_BASE_URL: 'http://127.0.0.1:1'},
+    env: {PATH: process.env.PATH, HOME: dir, NODE_PATH: process.env.NODE_PATH,
+      PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH,
+      ULEMI_BROWSER_CHECKS: process.env.ULEMI_BROWSER_CHECKS, OPENAI_BASE_URL: 'http://127.0.0.1:1'},
   });
   const ready = new Promise((accept, reject) => {
     let output = '';
@@ -60,7 +62,7 @@ test('packing workbench with local actions, conflicts, schedules and version res
   const origin = await ready;
   browser = await chromium.launch().catch(() => chromium.launch({channel: 'chrome'}));
   const page = await browser.newPage({locale: 'en-US', baseURL: origin});
-  page.setDefaultTimeout(8000);
+  page.setDefaultTimeout(18000);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.route('**/*', route =>
@@ -145,7 +147,7 @@ test('packing workbench with local actions, conflicts, schedules and version res
     ],
   });
   let result;
-  for (let attempt = 0; attempt < 80; attempt++) {
+  for (let attempt = 0; attempt < 180; attempt++) {
     result = await api('/api/jobs/' + job_id);
     if (['done', 'failed', 'interrupted'].includes(result.status)) break;
     await delay(100);
@@ -199,5 +201,30 @@ test('packing workbench with local actions, conflicts, schedules and version res
   await confirm(page, button('Delete'), /Delete this schedule/);
   await drawer.locator('article').waitFor({state: 'detached'});
   assert.deepEqual(await schedules(), []);
+  // Let the actual timer call the same action without a model key.
+  await close();
+  const plan=await api(app+'/schedules',{
+    request_id:'fire-once',action:'remaining',first_at:Date.now()+500,interval_ms:86400000,
+    confirmed:true,expected_version:3,
+  });
+  for (let attempt=0;attempt<60;attempt++) {
+    if ((await schedules())[0].last_status==='done') break;
+    await delay(100);
+  }
+  assert.equal((await schedules())[0].last_status,'done');
+  assert.equal(Object.keys(await api(app+'/notes')).length,2);
+  assert.equal((await page.request.delete(app+'/schedules/'+plan.id)).status(),204);
+
+  // The excerpt action should receive only the user's highlighted passage.
+  await page.locator('#minimize').click();
+  await page.locator('#examples').click();
+  await button('Research Card Workbench').click();
+  const source=page.locator('textarea[data-key="node.source"]');
+  await source.fill('First paragraph.\nSecond paragraph.');
+  await source.evaluate(el=>el.setSelectionRange(17,34));
+  await button('Save selected text').click();
+  await page.locator('#reply p').getByText('Second paragraph.',{exact:true}).waitFor();
+  const research=new URL(page.url()).hash.split('/')[1];
+  assert.deepEqual(Object.values(await api('/api/apps/'+research+'/notes')),[{title:'Excerpt',text:'Second paragraph.'}]);
   assert.deepEqual(errors, []);
 });

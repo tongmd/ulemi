@@ -229,9 +229,14 @@ async fn validate(spec: &AppSpec) -> Api<Value> {
 async fn browser_check(spec: &AppSpec, required: bool) -> Api<Value> {
     static SLOTS: Semaphore = Semaphore::const_new(2);
     let _slot = SLOTS.acquire().await.map_err(|_| Error::Overloaded)?;
-    tokio::time::timeout(Duration::from_secs(16), run_browser(spec, required))
+    tokio::time::timeout(Duration::from_secs(22), run_browser(spec, required))
         .await
-        .map_err(|_| Fault::bad("Browser validation timed out"))?
+        .map_err(|_| {
+            Fault(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Browser validation timed out".into(),
+            )
+        })?
 }
 
 async fn run_browser(spec: &AppSpec, required: bool) -> Api<Value> {

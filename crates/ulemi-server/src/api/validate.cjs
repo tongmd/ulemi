@@ -20,7 +20,7 @@ async function launch() {
   const options = {
     chromiumSandbox:true,
     headless:true,
-    timeout:4000,
+    timeout:6500,
     args:['--disable-background-networking','--host-resolver-rules=MAP * ~NOTFOUND',
           '--force-webrtc-ip-handling-policy=disable_non_proxied_udp'],
   };
