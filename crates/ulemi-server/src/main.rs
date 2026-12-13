@@ -45,6 +45,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let store = Store::open(db, 1024)?;
             let state = api::State::new(store, token);
             let listener = tokio::net::TcpListener::bind((host, port)).await?;
+            api::startup(&state).await?;
             eprintln!("Ulemi listening on http://{}", listener.local_addr()?);
             axum::serve(listener, api::router(state))
                 .with_graceful_shutdown(async {

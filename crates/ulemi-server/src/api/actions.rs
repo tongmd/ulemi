@@ -1,7 +1,17 @@
 use super::*;
 use ulemi_store::StoreSnapshot;
 
-pub(super) fn definitions(keys: &[String]) -> Vec<Value> {
+// Existing apps without an agent or actions keep their original tool set.
+fn allowed(spec: &Value, name: &str) -> bool {
+    if spec.get("agent").is_none() && spec.get("actions").is_none() {
+        return true;
+    }
+    spec["agent"]["tools"]
+        .as_array()
+        .is_some_and(|tools| tools.iter().any(|tool| tool == name))
+}
+
+pub(super) fn definitions(keys: &[String], spec: &Value) -> Vec<Value> {
     fn tool(name: &str, description: &str, properties: Value) -> Value {
         let required: Vec<_> = properties.as_object().unwrap().keys().collect();
         json!({"type":"function","function":{"name":name,"description":description,
@@ -12,7 +22,7 @@ pub(super) fn definitions(keys: &[String]) -> Vec<Value> {
     let mut tools = vec![
         tool(
             "get_app_state",
-            "Read current inputs and checklist. Call this first to enable set_field when asked to edit any value.",
+            "Read current inputs and checklist. Call this before editing any field.",
             json!({}),
         ),
         tool(
@@ -43,14 +53,34 @@ pub(super) fn definitions(keys: &[String]) -> Vec<Value> {
             json!({"key":{"type":"string","enum":keys},"expected":field,"value":field})
         ));
     }
+    tools.retain(|tool| allowed(spec, tool["function"]["name"].as_str().unwrap()));
+    if let Some(actions) = spec["actions"].as_array().filter(|a| !a.is_empty()) {
+        let ids: Vec<_> = actions.iter().map(|action| &action["id"]).collect();
+        let labels: Vec<_> = actions
+            .iter()
+            .map(|action| json!({"id":action["id"],"label":action["label"]}))
+            .collect();
+        tools.push(tool(
+            "run_action",
+            &format!(
+                "Run one declared action when requested. Use the ID from this list: {}",
+                json!(labels)
+            ),
+            json!({"action":{"type":"string","enum":ids}}),
+        ));
+    }
     tools
 }
 
 // Match web/app.js recordHash, including JS charCodeAt on surrogate pairs.
-fn record_hash(text: &str) -> String {
-    let mut hash = text.encode_utf16().fold(2166136261u32, |h, unit| {
+pub(super) fn hash(text: &str) -> u32 {
+    text.encode_utf16().fold(2166136261u32, |h, unit| {
         (h ^ u32::from(unit)).wrapping_mul(16777619)
-    });
+    })
+}
+
+fn record_hash(text: &str) -> String {
+    let mut hash = hash(text);
     let mut digits = String::new();
     loop {
         digits.push(char::from_digit(hash % 36, 36).unwrap());
@@ -61,7 +91,7 @@ fn record_hash(text: &str) -> String {
     }
 }
 
-fn fields(node: &Value, snapshot: &StoreSnapshot, prefix: &str, out: &mut Vec<Value>) {
+pub(super) fn fields(node: &Value, snapshot: &StoreSnapshot, prefix: &str, out: &mut Vec<Value>) {
     let Some(id) = node["id"].as_str() else {
         return;
     };
@@ -81,7 +111,7 @@ fn fields(node: &Value, snapshot: &StoreSnapshot, prefix: &str, out: &mut Vec<Va
                 .filter(|v| !v.is_null())
                 .cloned()
                 .unwrap_or_else(|| json!(props["value"].as_str().unwrap_or_default()));
-            out.push(json!({"key":key,"type":"input","label":label,"value":value}));
+            out.push(json!({"id":id,"key":key,"type":"input","label":label,"value":value}));
         }
         Some("Checklist") => {
             let mut seen = HashMap::new();
@@ -104,7 +134,7 @@ fn fields(node: &Value, snapshot: &StoreSnapshot, prefix: &str, out: &mut Vec<Va
                     Some(v) => v.as_f64() != Some(0.0),
                 };
                 out.push(
-                    json!({"key":key,"type":"checkbox","group":label.unwrap_or(id),
+                    json!({"id":id,"key":key,"type":"checkbox","group":label.unwrap_or(id),
                                 "label":item,"value":checked,"checked":checked}),
                 );
             }
@@ -116,11 +146,16 @@ fn fields(node: &Value, snapshot: &StoreSnapshot, prefix: &str, out: &mut Vec<Va
     }
 }
 
-fn supplied_url(prompt: &str, url: &str) -> bool {
+pub(super) fn supplied_url(prompt: &str, url: &str) -> bool {
     (url.starts_with("https://") || url.starts_with("http://"))
         && prompt
             .split(|c: char| c.is_whitespace() || "<>\"‘’“”`（）()，。！？、：".contains(c))
             .any(|token| token == url)
+}
+
+pub(super) fn note_id() -> String {
+    // Reverse milliseconds keep new notes ahead of older UUIDs in prefix scans.
+    format!("0-{:020}-{}", u64::MAX - now() as u64, new_id())
 }
 
 pub(super) async fn run(
@@ -146,11 +181,14 @@ pub(super) async fn run(
     let app = snapshot
         .get(Table::Apps, &account_key(id))
         .ok_or("App not found")?;
+    if app["version"].as_u64() != Some(app_version) {
+        return Err("The app was revised during this turn. Stop editing.".into());
+    }
+    if !allowed(&app["spec"], name) {
+        return Err("This tool is disabled for the current app".into());
+    }
     let (key, value, guards, receipt) = match (name, argc) {
         ("get_app_state", 0) | ("set_field", 3) => {
-            if name == "set_field" && app["version"].as_u64() != Some(app_version) {
-                return Err("The app was revised during this turn. Stop editing.".into());
-            }
             let spec = &app["spec"];
             let mut items = Vec::new();
             fields(&spec["root"], &snapshot, &prefix, &mut items);
@@ -184,6 +222,9 @@ pub(super) async fn run(
             {
                 return Err("Invalid value or stale field. Read the current state again.".into());
             }
+            if value == &field["value"] {
+                return Ok(json!({"unchanged":true,"key":key,"value":value,"changes":[]}));
+            }
             let guards = vec![
                 Guard::Version(account_key(id), app_version),
                 Guard::Expected(Table::Records, path.clone(), old),
@@ -192,7 +233,7 @@ pub(super) async fn run(
                 path,
                 value.clone(),
                 guards,
-                json!({"saved":true,"key":key,"value":value}),
+                json!({"saved":true,"changes":[{"key":key,"value":value}]}),
             )
         }
         ("save_note", 2) => {
@@ -200,19 +241,17 @@ pub(super) async fn run(
             if title.len() > 240 || body.len() > 24_000 {
                 return Err("Note too long".into());
             }
-            // Prefix scans are ascending. Reverse milliseconds put new notes ahead
-            // of older UUIDs without rewriting legacy records or adding an index.
-            let note = format!("0-{:020}-{}", u64::MAX - now() as u64, new_id());
+            let note = note_id();
             let path = format!("{prefix}note.{note}");
             let guards = vec![
-                Guard::Present(Table::Apps, account_key(id)),
+                Guard::Version(account_key(id), app_version),
                 Guard::Missing(Table::Records, path.clone()),
             ];
             (
                 path,
                 json!({"title":title,"text":body}),
                 guards,
-                json!({"saved":true,"id":note,"title":title}),
+                json!({"saved":true,"id":note,"title":title,"changes":[{"id":note,"title":title}]}),
             )
         }
         ("list_notes", 0) => {
@@ -251,6 +290,9 @@ pub(super) async fn run(
         _ => return Err("Unknown action or invalid arguments".into()),
     };
     drop(snapshot);
+    if receipt.to_string().len() > 48_000 {
+        return Err("Tool result too large".into());
+    }
     store
         .write(Mutation {
             guards,
@@ -304,11 +346,11 @@ mod tests {
         assert_eq!(state["fields"][2]["key"], "check.1c1urpp.vz4en8.1");
         let keys = vec![String::from("node.dtbzht")];
         assert!(
-            definitions(&[])
+            definitions(&[], &app["spec"])
                 .iter()
                 .all(|tool| tool["function"]["name"] != "set_field")
         );
-        let tools = definitions(&keys);
+        let tools = definitions(&keys, &app["spec"]);
         let setter = tools
             .iter()
             .find(|t| t["function"]["name"] == "set_field")
@@ -337,7 +379,11 @@ mod tests {
         let state = run(&db, "one", "get_app_state", &empty, "", 1)
             .await
             .unwrap();
-        assert_eq!(state["fields"][0]["value"], winner["value"]);
+        assert_eq!(state["fields"][0]["value"], winner["changes"][0]["value"]);
+        let long = json!({"key":"node.dtbzht","expected":state["fields"][0]["value"],"value":"字".repeat(8000)});
+        let receipt = run(&db, "one", "set_field", &long, "", 1).await.unwrap();
+        assert!(receipt.to_string().len() <= 48_000);
+        assert_eq!(receipt["changes"][0]["value"], long["value"]);
         assert_eq!(state["fields"][1]["checked"], false);
         assert_eq!(state["fields"][2]["checked"], true);
         let note = json!({"title":"Entry","text":"Saved"});

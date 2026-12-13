@@ -1,12 +1,28 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
+mod actions;
+pub use actions::{Action, Agent, Step};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "lowercase", deny_unknown_fields)]
 pub enum AppSpec {
-    A2ui { title: String, root: Node },
-    Html { title: String, html: String },
+    A2ui {
+        title: String,
+        root: Node,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<Agent>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        actions: Vec<Action>,
+    },
+    Html {
+        title: String,
+        html: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<Agent>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        actions: Vec<Action>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -43,15 +59,27 @@ impl AppSpec {
     pub fn parse(value: Value) -> Result<Self, String> {
         let spec: Self = serde_json::from_value(value).map_err(|error| error.to_string())?;
         match &spec {
-            Self::A2ui { title, root } => {
+            Self::A2ui {
+                title,
+                root,
+                agent,
+                actions,
+            } => {
                 label(title)?;
-                root.validate(&mut HashSet::new(), 0)?;
+                root.validate(&mut HashSet::new(), 0, actions)?;
+                actions::validate(agent.as_ref(), actions, Some(root))?;
             }
-            Self::Html { title, html } => {
+            Self::Html {
+                title,
+                html,
+                agent,
+                actions,
+            } => {
                 label(title)?;
                 if html.trim().is_empty() || html.len() > 250_000 {
                     return Err("invalid HTML length".into());
                 }
+                actions::validate(agent.as_ref(), actions, None)?;
             }
         }
         Ok(spec)
@@ -95,7 +123,12 @@ pub fn color(text: &str) -> bool {
 }
 
 impl Node {
-    fn validate<'a>(&'a self, ids: &mut HashSet<&'a str>, depth: usize) -> Result<(), String> {
+    fn validate<'a>(
+        &'a self,
+        ids: &mut HashSet<&'a str>,
+        depth: usize,
+        actions: &[Action],
+    ) -> Result<(), String> {
         if depth > 12 || !identifier(&self.id) || !ids.insert(&self.id) || ids.len() > 60 {
             return Err("invalid component ID, depth or node count".into());
         }
@@ -107,7 +140,7 @@ impl Node {
             Grid => &["columns"],
             Card => &["title"],
             List | Checklist => &["items", "label"],
-            Input => &["label", "placeholder", "value"],
+            Input => &["label", "placeholder", "value", "multiline"],
             Button => &["label", "action", "prompt"],
             Metric => &["label", "value"],
             Divider => &[],
@@ -117,11 +150,14 @@ impl Node {
         for (key, value) in &self.props {
             let valid = match key.as_str() {
                 "color" | "background" => value.as_str().is_some_and(color),
+                "multiline" => value.is_boolean(),
                 "columns" => value.as_u64().is_some_and(|n| (1..=4).contains(&n)),
                 "src" => value
                     .as_str()
                     .is_some_and(|s| s.starts_with("https://") && s.len() <= 2048),
-                "action" => matches!(value.as_str(), Some("ai" | "save")),
+                "action" => value.as_str().is_some_and(|name| {
+                    matches!(name, "ai" | "save") || actions.iter().any(|a| a.id == name)
+                }),
                 "items" | "labels" => value.as_array().is_some_and(|items| {
                     items.len() <= 100
                         && items
@@ -169,14 +205,17 @@ impl Node {
             return Err("button needs a label and a bound action".into());
         }
         for child in &self.children {
-            child.validate(ids, depth + 1)?;
+            child.validate(ids, depth + 1, actions)?;
         }
         Ok(())
     }
 }
 
-pub const GENERATE: &str = r#"Return only a compact JSON object, no markdown or commentary. Build an interface for the personal agent. When requested, bind explicit action buttons with action "ai" and a natural-language prompt. The agent can read current fields, set inputs or checkboxes, and save and retrieve notes within the app. Use the user’s language. Do not fabricate saved data or tool results.
-App schema: {"mode":"a2ui","title":"Short app name","root":{"id":"root","type":"Stack","props":{},"children":[]}}. Each node needs a unique stable ASCII id. At most 60 nodes and 12 levels. Only Stack, Grid, Card, Tabs can have children. Choose A2UI unless HTML is expressly requested. Legal props by type: Text/Heading/Badge(text), Image(src HTTPS,alt), Stack(), Grid(columns integer 1–4), Card(title), List/Checklist(items array of strings,label), Input(label,placeholder,value), Button(label,action "ai" or "save",prompt required for ai), Metric(label,value), Divider(), Tabs(labels array of strings matching children), Chart(labels array,values number array,label). Optional color/background are #rrggbb. Do not invent types or props. Use Checklist for checkable lists. Checkboxes always start unchecked. Example: {"id":"pack","type":"Checklist","props":{"items":["Passport","Charger"]}}. HTML schema is {"mode":"html","title":"Name","html":"self-contained HTML"}. HTML may use window.ulemi.ai(prompt, context) and localStorage through the host bridge."#;
+pub const GENERATE: &str = r#"Return one compact JSON object in the user's language. Use A2UI unless HTML is expressly requested. Never fabricate saved data or tool results.
+A2UI example: {"mode":"a2ui","title":"Packing","agent":{"instructions":"Help pack for the trip.","tools":["get_app_state","save_note"]},"actions":[{"id":"remaining","label":"Save items to pack","steps":[{"op":"unchecked","field":"pack"},{"op":"save_note","title":"To pack"}]}],"root":{"id":"root","type":"Stack","children":[{"id":"pack","type":"Checklist","props":{"items":["Passport","Charger"]}},{"id":"save-list","type":"Button","props":{"label":"Save items to pack","action":"remaining"}}]}}.
+Each node needs a unique stable ASCII id. At most 60 nodes and 12 levels. Only Stack, Grid, Card, Tabs can have children. Legal props by type: Text/Heading/Badge(text), Image(src HTTPS,alt), Stack(), Grid(columns integer 1–4), Card(title), List/Checklist(items array of strings,label), Input(label,placeholder,value,multiline boolean for long text), Button(label,action), Metric(label,value), Divider(), Tabs(labels array of strings matching children), Chart(labels array,values number array,label). Optional color/background are #rrggbb. Checkboxes start unchecked. The selected source reads List items chosen by the user, falling back to checked items when no List item is selected. Button action is a declared action ID, "save" for a timestamp, or "ai" with a prompt for open-ended requests.
+HTML schema: {"mode":"html","title":"Name","html":"self-contained HTML","agent":{"instructions":"...","tools":[]},"actions":[]}. Use localStorage, window.ulemi.run(actionId,{selected:["text"]}) for declared actions or window.ulemi.ai(prompt,context) for chat. Call window.ulemi.setContext({selected:["text"],page:"current page"}) when the selection or page changes. Listen for the window storage event and update the view when the agent writes an app storage key. No external scripts.
+Both modes: include brief domain-specific agent.instructions and the minimum agent.tools needed from get_app_state, set_field, save_note, list_notes, read_note, fetch_page, analyze. Prefer reusable actions for repeated tasks. Define at most 12 actions, each with a stable ASCII id (letters, digits, ._-), label describing effects, and 1–12 steps. Begin with exactly one source: {"op":"input","field":"inputId"}, {"op":"checked","field":"checklistId"}, {"op":"unchecked","field":"checklistId"} (all need get_app_state), {"op":"selected"} for explicit user selection, or {"op":"fetch_page","url":"https://..."} only with an exact user-supplied URL. In HTML use input with a localStorage key. Apply optional line operations {"op":"filter","contains":"text"}, {"op":"dedup"}, {"op":"sort","descending":false}, {"op":"map","prefix":"- ","suffix":""}, {"op":"count"}, {"op":"sum"} for numeric lines, or a single {"op":"analyze","prompt":"..."} for model analysis. The result is returned automatically. To persist, use {"op":"set_field","field":"outputId"} once per Input or HTML storage key, or one {"op":"save_note","title":"..."}. Include each fetch_page, analyze, set_field and save_note permission used. Only use these props and operations. On revision preserve existing actions and agent settings unless asked to change them."#;
 
 pub fn demo(name: &str, zh: bool) -> Option<Value> {
     let (en, cn, items, chinese) = match name {
@@ -202,25 +241,65 @@ pub fn demo(name: &str, zh: bool) -> Option<Value> {
             ["Buy ingredients", "Prep vegetables", "Set the table"],
             ["买食材", "准备蔬菜", "摆餐具"],
         ),
-        "research" => (
-            "Research Card Workbench",
-            "科研卡片台",
-            [
-                "Read the abstract",
-                "Extract the method",
-                "Record the evidence",
-            ],
-            ["阅读摘要", "提炼方法", "记录证据"],
-        ),
+        "research" => {
+            let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
+            let extract = tr("生成并保存研究卡片", "Generate and save card");
+            let quote = tr("保存选中原文", "Save selected text");
+            return Some(json!({
+                "title":tr("科研卡片台","Research Card Workbench"),"mode":"a2ui",
+                "agent":{"instructions":tr("仅依据用户粘贴的原文整理研究证据。","Use only evidence supplied in the pasted text."),
+                    "tools":["get_app_state","set_field","analyze","save_note","read_note","list_notes"]},
+                "actions":[
+                    {"id":"extract","label":extract,"steps":[
+                        {"op":"input","field":"source"},
+                        {"op":"analyze","prompt":tr("提炼研究问题、方法、证据和局限。各写一行，没提到的写未说明。保留关键数字。","Write one line each for question, method, evidence and limitations. Retain key numbers. Mark missing information as unspecified.")},
+                        {"op":"set_field","field":"card"},
+                        {"op":"save_note","title":tr("研究卡片","Research card")}
+                    ]},
+                    {"id":"excerpt","label":quote,"steps":[
+                        {"op":"selected"},{"op":"save_note","title":tr("摘录","Excerpt")}
+                    ]}
+                ],
+                "root":{"type":"Grid","id":"root","props":{"columns":2},"children":[
+                    {"type":"Card","id":"paper","children":[
+                        {"type":"Input","id":"source","props":{"label":tr("论文原文","Paper text"),"multiline":true,
+                            "placeholder":tr("粘贴摘要，或选中一段文字保存为摘录","Paste an abstract or highlight a passage to save it")}},
+                        {"type":"Button","id":"quote","props":{"label":quote,"action":"excerpt"}}
+                    ]},
+                    {"type":"Card","id":"review","children":[
+                        {"type":"Input","id":"card","props":{"label":tr("研究卡片","Research card"),"multiline":true,
+                            "placeholder":tr("研究问题、方法、证据和局限","Question, method, evidence and limitations")}},
+                        {"type":"Button","id":"extract-button","props":{"label":extract,"action":"extract"}}
+                    ]}
+                ]}
+            }));
+        }
         _ => return None,
     };
     let title = if zh { cn } else { en };
-    Some(
-        json!({"mode":"a2ui","title":title,"root":{"id":"root","type":"Grid","props":{"columns":2},"children":[
-            {"id":"items-card","type":"Card","props":{"title":if zh {"待办"} else {"Checklist"}},"children":[{"id":"items","type":"Checklist","props":{"items":if zh {chinese} else {items}}}]},
-            {"id":"notes-card","type":"Card","props":{"title":if zh {"随手记"} else {"Notes"}},"children":[{"id":"notes","type":"Input","props":{"label":if zh {"备注"} else {"Notes"},"placeholder":if zh {"输入备注"} else {"Write something to remember"}}}]}
-        ]}}),
-    )
+    let mut app = json!({"mode":"a2ui","title":title,"root":{"id":"root","type":"Grid","props":{"columns":2},"children":[
+        {"id":"items-card","type":"Card","props":{"title":if zh {"待办"} else {"Checklist"}},"children":[{"id":"items","type":"Checklist","props":{"items":if zh {chinese} else {items}}}]},
+        {"id":"notes-card","type":"Card","props":{"title":if zh {"随手记"} else {"Notes"}},"children":[{"id":"notes","type":"Input","props":{"label":if zh {"备注"} else {"Notes"},"placeholder":if zh {"输入备注"} else {"Write something to remember"}}}]}
+    ]}});
+    if name == "packing" {
+        let label = if zh {
+            "保存未装箱物品"
+        } else {
+            "Save unpacked items"
+        };
+        app["agent"] = json!({
+            "instructions": if zh { "协助整理行李，区分已装箱和待装箱的物品。" } else { "Help pack for the trip. Distinguish packed and unpacked items." },
+            "tools":["get_app_state","set_field","save_note","list_notes","read_note"]
+        });
+        app["actions"] = json!([{"id":"remaining","label":label,"steps":[
+            {"op":"unchecked","field":"items"},{"op":"dedup"},{"op":"sort"},
+            {"op":"save_note","title":if zh {"未装箱物品"} else {"Unpacked items"}}
+        ]}]);
+        app["root"]["children"][0]["children"].as_array_mut().unwrap().push(
+            json!({"id":"save-remaining","type":"Button","props":{"action":"remaining","label":label}})
+        );
+    }
+    Some(app)
 }
 
 #[cfg(test)]

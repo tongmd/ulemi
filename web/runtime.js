@@ -33,26 +33,52 @@
     },
   });
   Object.defineProperty(window,'localStorage',{value:storage});
+  function request(action,detail) {
+    return new Promise((resolve,reject)=>{
+      const id=String(++sequence);
+      const timeout=setTimeout(()=>{
+        pending.delete(id);
+        reject(new Error('Check activity for this task.'));
+      },180000);
+      pending.set(id,{resolve,reject,timeout});
+      send(action,{id,...detail});
+    });
+  }
+  let state={};
+  function setContext(context) {
+    state=context;
+    send('context',{context});
+  }
+  document.addEventListener('selectionchange',()=>{
+    const highlight=getSelection()?.toString().slice(0,4000);
+    send('context',{context:{...state,highlight}});
+  });
   const bridge = Object.freeze({
-    ai(prompt,context = {}) {
-      return new Promise((resolve,reject) => {
-        const id = String(++sequence);
-        const timeout = setTimeout(() => {
-          pending.delete(id);
-          reject(new Error('AI request timed out'));
-        },70000);
-        pending.set(id,{resolve,reject,timeout});
-        send('ai',{id,prompt:String(prompt),context});
-      });
-    },
+    ai(prompt,context = {}) { return request('ai',{prompt:String(prompt),context}); },
+    run(name,context = {}) { return request('run',{name:String(name),context}); },
+    setContext,
     localStorage:storage,
   });
   Object.defineProperties(window,{
     ulemi:{value:bridge},
     liveuiagent:{value:bridge},
   });
+  function sync(key,value) {
+    const oldValue=methods.getItem(key);
+    if (oldValue===value) return;
+    if (value==null) data.delete(key); else data.set(key,value);
+    dispatchEvent(new StorageEvent('storage',{key,oldValue,newValue:value}));
+  }
   addEventListener('message',event => {
     if (event.source !== parent || event.data?.bridge !== 'ulemi') return;
+    if (event.data.action==='storage') return sync(event.data.key,event.data.value);
+    if (event.data.action==='snapshot') {
+      const snapshot=event.data.data;
+      for (const key of new Set([...data.keys(),...Object.keys(snapshot)])) {
+        sync(key,Object.hasOwn(snapshot,key) ? snapshot[key] : null);
+      }
+      return;
+    }
     const {id,result,error} = event.data;
     const call = pending.get(id);
     if (!call) return;

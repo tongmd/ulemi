@@ -28,12 +28,27 @@ const strings = {
     unsaved:'Could not save this change', saved:'Saved', requestFailed:'Request failed', proseError:'The app could not be generated.'
   }
 };
+Object.assign(strings.zh,{
+  open:'已打开',minimize:'最小化',stop:'停止',running:'正在执行',thinking:'思考中',queued:'等待中',commit:'正在保存',run_action:'执行动作',
+  conflicts:'解决编辑冲突',compare:'本地修改已保留。选择要使用的内容。',localValue:'本地',serverValue:'服务端',mine:'保留我的',remote:'使用服务端',changed:'应用版本已变更，请重新确认。',
+  versions:'版本历史',preserved:'恢复时会创建一个新版本，已有数据和笔记会保留。',preview:'预览',rollback:'恢复到',current:'当前版本',repaired:'已修复',browser:'浏览器检查',a2ui:'组件检查',syntax:'语法检查',static:'静态检查',validating:'正在验证应用…',repairing:'正在修复应用…',
+  schedules:'定时执行',frequency:'重复频率',first:'首次执行',next:'下次',last:'上次',paused:'已暂停',pause:'暂停',resume:'继续',minute:'每分钟',hour:'每小时',day:'每天',week:'每周',schedule:'添加计划',confirmSchedule:'允许按以下计划自动执行？',future:'请选择未来的时间',removeSchedule:'删除这条计划？已开始的任务会继续执行。',noActions:'没有可定时执行的动作。切换到修改模式，添加一个不需要手动选择内容的动作。',
+  action:'应用动作',unknown:'未找到此动作',permissions:'工具权限',selected:'读取选中项',input:'读取输入',checked:'已勾选',unchecked:'未勾选',dedup:'去重',filter:'筛选',map:'格式化',count:'计数',sum:'求和',analyze:'模型分析',sort:'排序'
+});
+Object.assign(strings.en,{
+  open:'Open',minimize:'Minimize',stop:'Stop',running:'Running',thinking:'Thinking',queued:'Queued',commit:'Saving',run_action:'Run action',
+  conflicts:'Review edits',compare:'Your draft is safe. Choose which value to keep.',localValue:'Local',serverValue:'Server',mine:'Keep mine',remote:'Use server value',changed:'The app has changed. Confirm the new version first.',
+  versions:'Versions',preserved:'Restoring creates a new version and keeps your data and notes.',preview:'Preview',rollback:'Restore',current:'Current',repaired:'Repaired',browser:'Browser checked',a2ui:'Components checked',syntax:'Syntax checked',static:'Static check',validating:'Checking app…',repairing:'Repairing app…',
+  schedules:'Schedules',frequency:'Frequency',first:'First run',next:'Next',last:'Last',paused:'Paused',pause:'Pause',resume:'Resume',minute:'Every minute',hour:'Hourly',day:'Daily',week:'Weekly',schedule:'Add schedule',confirmSchedule:'Allow these recurring actions?',future:'Choose a future time',removeSchedule:'Delete this schedule? In-progress tasks will continue.',noActions:'No eligible actions. Use Edit to add an action that can run without a live selection.',
+  action:'App actions',unknown:'Unknown action',permissions:'Tools',selected:'Read selection',input:'Read field',checked:'Checked',unchecked:'Unchecked',dedup:'Deduplicate',filter:'Filter',map:'Format',count:'Count',sum:'Sum',analyze:'Analyze'
+});
 let locale = localStorage.getItem('ulemi.language');
 if (!Object.hasOwn(strings,locale)) locale = navigator.language.startsWith('zh') ? 'zh' : 'en';
 const t = key => strings[locale]?.[key] ?? key;
 const records = new Map(), pending = new Map(), uiState = new Map();
 const board = $('#cards'), goal = $('#goal');
-let current, drawerMode, apps = [], archived = false, revision = false, busy = false, loadSequence = 0;
+let current, drawerMode, apps = [], archived = false, revision = false, loadSequence = 0;
+const views = new Map(), generating = new Set();
 function element(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -306,9 +321,11 @@ function controls() {
   $('#mode').setAttribute('aria-pressed',String(revision));
   $('#mode').title = t(revision ? 'agent' : 'revise');
   goal.placeholder = t(!opened ? 'placeholder' : revision ? 'change' : 'ask');
+  const busy = generating.has(current?.id);
   $('#create').disabled = busy || !goal.value.trim();
   $('#create').textContent = t(busy ? 'working' : 'send');
-  $('#canvas').inert = busy;
+  $('#minimize').title=t('minimize');
+  $('#minimize').setAttribute('aria-label',t('minimize'));
   for (const node of document.querySelectorAll('#goal, #examples, #mode, #manage, .starter')) node.disabled = busy;
 }
 const flag = (id, key, value) => api('/api/apps/' + id + '/layout/' + key,'PUT',value);
@@ -340,6 +357,8 @@ function renderGallery() {
   for (const [index,app] of items.entries()) {
     const tile = button('','tile',() => { location.hash = 'app/' + app.id; });
     tile.title = app.title;
+    tile.dataset.id=app.id;
+    markTile(tile,app.id);
     tile.setAttribute('aria-current',String(app.id === current?.id));
     tile.append(appIcon(app.title,Number(recordHash(app.id,10))),element('span','tile-label',app.title));
     board.append(tile);
@@ -366,50 +385,93 @@ function renderGallery() {
     });
   }
 }
+function closeView(id) {
+  views.get(id)?.view.remove();
+  views.delete(id);
+  records.delete(id);
+  for (const key of uiState.keys()) if (key.startsWith(id+'/')) uiState.delete(key);
+}
 async function route() {
   const seq = ++loadSequence;
   menu(false);
   $('#drawer').close();
   $('#reply').hidden = true;
-  revision = false;
   notice('');
   const id = /^#app\/([\w.-]{1,96})$/.exec(location.hash)?.[1];
+  if (current) {
+    current.draft = goal.value;
+    current.revision = revision;
+    current.view.hidden = true;
+  }
   if (!id || current?.id !== id) expand(false);
   current = undefined;
-  $('#canvas').replaceChildren();
+  revision = false;
+  goal.value = '';
+  goal.style.height = '';
   controls();
   renderGallery();
   if (!id) return refreshGallery();
   const path = '/api/apps/' + id;
-  const [app, stored] = await Promise.all([api(path),api(path+'/records')]);
+  const app = await api(path);
+  const previous = views.get(id);
+  const reuse=previous?.version===app.version;
+  const stored = reuse ? await syncRecords(previous) : await api(path+'/records');
   if (seq !== loadSequence) return;
-  current = app;
-  const map = new Map(Object.entries(stored));
-  for (const change of pending.values()) if (change.app === id) map.set(change.key,change.value);
-  records.set(id,map);
-  renderStage();
-  controls();
-  renderGallery();
-}
-function renderStage() {
+  if (reuse) {
+    current = previous;
+  } else {
+    closeView(id);
+    current = {...app,view:element('div','app-view'),draft:previous?.draft || '',context:{}};
+    views.set(id,current);
+    $('#canvas').append(current.view);
+    records.set(id,new Map(Object.entries(stored)));
+    renderStage();
+  }
+  current.view.hidden = false;
   $('#stage-title').textContent = current.spec.title;
   $('#stage-icon').replaceChildren(appIcon(current.spec.title,Number(recordHash(current.id,10))));
-  const canvas = $('#canvas');
-  if (current.spec.mode === 'html') {
-    const frame = element('iframe');
-    frame.title = current.spec.title;
-    frame.setAttribute('sandbox','allow-scripts');
-    frame.src = '/runtime/' + current.id + '?v=' + current.version;
-    canvas.replaceChildren(frame);
-  } else {
-    canvas.replaceChildren(renderNode(current.spec.root, current.id, 0));
-  }
+  revision = !!current.revision;
+  goal.value = current.draft;
+  controls();
+  goal.oninput();
+  showProgress();
+  renderGallery();
+  if (hasConflicts(id)) conflictsDrawer();
+}
+function frameFor(app,preview=false) {
+  const frame = element('iframe');
+  frame.title = app.spec.title;
+  if (!preview) frame.onload=safe(async()=>{
+    await syncRecords(app);
+    if (views.get(app.id)!==app) return;
+    const data={};
+    for (const [key,item] of records.get(app.id)) if (key.startsWith('html.') && item?.key!=null) data[item.key]=item.value;
+    frame.contentWindow?.postMessage({bridge:'ulemi',action:'snapshot',data},'*');
+  });
+  frame.setAttribute('sandbox','allow-scripts');
+  frame.src = '/runtime/' + app.id + (preview ? '?preview=' : '?v=') + app.version;
+  return frame;
+}
+function renderStage() {
+  current.view.replaceChildren(current.spec.mode === 'html' ? frameFor(current) : renderNode(current.spec.root,current.id,0));
+}
+function contextFor(app,extra) {
+  const view = app.view;
+  const active = el => !el.closest('[role="tabpanel"][hidden]');
+  const choice = [...view.querySelectorAll('.pick[aria-pressed=true]')].filter(active);
+  const checks = [...view.querySelectorAll('input:checked')].filter(active);
+  const tab = [...view.querySelectorAll('[role=tab][aria-selected=true]')].filter(active).map(el => el.textContent);
+  const highlight=typeof app.context.highlight==="string" && app.context.highlight.trim();
+  const selected = highlight ? [highlight] : choice.length ? choice.map(el => el.textContent) : checks.map(el => el.parentElement.textContent);
+  return {tab,selected:selected.slice(0,80),keys:[...(choice.length ? choice : checks)].map(el=>el.dataset.key).slice(0,80),
+    ...app.context,...extra};
 }
 function listen(id) {
   return new Promise((resolve,reject) => {
     const sse = new EventSource('/api/jobs/' + id + '/events');
     sse.onmessage = event => {
       const job = JSON.parse(event.data);
+      if (['repairing','validating'].includes(job.status)) notice(t(job.status));
       if (job.status === 'done') { sse.close(); resolve(job); }
       if (['failed','interrupted'].includes(job.status)) {
         sse.close();
@@ -422,23 +484,16 @@ function listen(id) {
   });
 }
 const requestId = () => Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8,'0')).join('');
-async function run(action) {
-  if (busy) throw new Error(t('working'));
-  busy = true;
+async function run(id,action) {
+  if (generating.has(id)) throw new Error(t('working'));
+  generating.add(id);
   controls();
-  notice('');
-  try {
-    const saved = await Promise.all([...pending.values()].map(change => change.task));
-    if (saved.includes(false)) throw new Error(t('unsaved'));
-    return await action();
-  } finally {
-    busy = false;
-    controls();
-  }
+  try { await flush(id); return await action(); }
+  finally { generating.delete(id); controls(); }
 }
 function generate(data, edit) {
   const from = location.hash;
-  return run(async () => {
+  return run(edit?.id,async () => {
     notice(t('generating'));
     const path = edit ? '/api/apps/' + edit.id + '/revise' : '/api/apps';
     const job = await api(path,'POST',{...data,locale,request_id:requestId(),expected_version:edit?.version});
@@ -447,7 +502,7 @@ function generate(data, edit) {
       renderGallery();
     }
     try { await listen(job.job_id); }
-    finally { building = undefined; renderGallery(); }
+    finally { if (!edit) building = undefined; renderGallery(); }
     notice('');
     if (!edit) { archived = false; $('#search').value = ''; language(); }
     await refreshGallery();
@@ -456,79 +511,273 @@ function generate(data, edit) {
     else location.hash = 'app/' + job.app_id;
   });
 }
-function showResult(node, result) {
+function showResult(node, result, live=false) {
   const trace = element('div','tool-trace');
   for (const tool of result.tools || []) {
     const tag = element('span','', (tool.ok ? '✓ ' : '× ') + t(tool.name));
+    if (tool.action) tag.textContent+=' '+tool.action;
+    for (const change of tool.changes||[]) {
+      tag.textContent+=' '+(change.title || change.key);
+    }
     if (tool.error) tag.title = tool.error;
     trace.append(tag);
   }
-  node.append(element('p','',result.answer || result.error || t(result.status)));
+  if (!live) node.append(element('p','',result.answer || result.error || t(result.status)));
   if (trace.childElementCount) node.append(trace);
 }
-function ask(prompt,context) {
-  const app = current;
-  return run(async () => {
-    const path = '/api/apps/' + app.id, reply = $('#reply');
-    reply.hidden = false;
-    reply.replaceChildren(element('p','',t('working')));
+const active = new Map(), latest = new Map(), waiting = new Map();
+const runPath = row => '/api/apps/'+row.app_id+'/runs/'+row.id;
+const seenKey = id => 'ulemi.read.'+id;
+const running = id => [...active.values()].filter(row=>row.app_id===id);
+function markTile(tile,id) {
+  const row = latest.get(id);
+  const unread = row && localStorage.getItem(seenKey(id)) !== row.id;
+  const status = running(id).length ? 'running' : unread ? row.status : views.has(id) ? 'open' : '';
+  tile.dataset.state = ['failed','canceled','interrupted'].includes(status) ? 'failed' : status;
+  tile.setAttribute('aria-label',tile.title+(status ? '  '+t(status) : ''));
+}
+function showProgress() {
+  if (!current) return;
+  const id = current.id, reply = $('#reply'), row = latest.get(id);
+  const live = running(id);
+  reply.replaceChildren();
+  reply.hidden = !live.length && (!row || current.dismissed===row.id);
+  if (row && !document.hidden) localStorage.setItem(seenKey(id),row.id);
+  if (reply.hidden) return;
+  for (const task of live) {
+    const line = element('div','run-progress');
+    const tools = element('div','actions');
+    tools.append(button(t('stop'),'quiet',safe(async event=>{
+      event.target.disabled = true;
+      try { await api(runPath(task)+'/stop','POST'); }
+      catch(e) {event.target.disabled=false; throw e;}
+    })));
+    line.append(element('span','',task.prompt.slice(0,70)+' — '+t(task.step || 'running')),tools);
+    reply.append(line);
+    if (task.tools.length) showResult(reply,task,true);
+  }
+  if (!live.length && row) {
+    reply.append(button('×','quiet close',()=>{ current.dismissed=row.id; reply.hidden=true; }));
+    showResult(reply,row);
+  }
+}
+async function onRun(row) {
+  const id = row.app_id, path = runPath(row);
+  if (row.status === 'running') {
+    active.set(path,row);
+  } else {
+    active.delete(path);
+    const old = latest.get(id);
+    if (!old || (row.finished||0) >= old.finished) latest.set(id,row);
+    const app = views.get(id);
     try {
-      const result = await api(path+'/ai','POST',{prompt,context,request_id:requestId()});
-      const updated = await api(path+'/records');
-      if (current?.id === app.id) {
-        records.set(app.id,new Map(Object.entries(updated)));
-        if (app.spec.mode !== 'html' && result.tools.some(x => x.name === 'set_field' && x.ok)) renderStage();
-        reply.replaceChildren(button('×','quiet close',() => reply.hidden = true));
-        showResult(reply,result);
-      }
-      if (result.status !== 'done') throw new Error(result.error);
-      return result.answer;
-    } catch (error) {
-      if (current === app && !reply.querySelector('button')) reply.textContent = error.message;
-      throw error;
+      if (app && row.id!==old?.id) await syncRecords(app);
+    } catch(e) { notice(e.message); }
+    waiting.get(path)?.(row);
+  }
+  if (current?.id===id) showProgress();
+  for (const tile of board.querySelectorAll('.tile[data-id]')) if (tile.dataset.id===id) markTile(tile,id);
+}
+function followRuns() {
+  const stream = new EventSource('/api/runs/events');
+  stream.onmessage = safe(async e=>{
+    const update = JSON.parse(e.data);
+    if (!update.snapshot) return onRun(update);
+    const missed = new Set([...active.keys(),...waiting.keys()]);
+    for (const row of update.snapshot) {
+      missed.delete(runPath(row));
+      void onRun(row).catch(err=>notice(err.message));
+    }
+    for (const path of missed) {
+      const row=await api(path);
+      if (row.status!=='running' || active.has(path)) await onRun(row);
     }
   });
+}
+function awaitResult(row) {
+  if (row.status !== 'running') return Promise.resolve(row);
+  const path = runPath(row);
+  return new Promise((resolve,reject)=>{
+    // Recover a fast response or a missed stream event without repeating a write.
+    let timer;
+    function clear() { clearTimeout(timer); waiting.delete(path); }
+    waiting.set(path, result=>{clear();resolve(result);});
+    const poll = async ()=>{
+      if (!waiting.has(path)) return;
+      try {
+        const receipt=await api(path);
+        if (receipt.status!=='running') return await onRun(receipt);
+        timer=setTimeout(poll,5000);
+      } catch(e){clear();reject(e);}
+    };
+    timer=setTimeout(poll,200);
+  });
+}
+async function flush(id) {
+  const results=await Promise.all([...pending.values()].filter(c=>c.app===id).map(c=>c.task));
+  if (results.includes(false) || hasConflicts(id)) throw new Error(t('unsaved'));
+}
+async function ask(prompt,context,action) {
+  const app=current;
+  const input={prompt,action,context:contextFor(app,context),request_id:requestId(),expected_version:app.version};
+  await flush(app.id);
+  const path='/api/apps/'+app.id+'/runs';
+  let row;
+  try { row=await api(path,'POST',input); }
+  catch (e) {
+    if (e.status) throw e;
+    row=await api(path,'POST',input);
+  }
+  if (row.status!=='running') await onRun(row);
+  const result=await awaitResult(row);
+  if (result.status!=='done') throw new Error(result.error||t(result.status));
+  return result.answer;
 }
 function confirmAction(prompt,context) {
   if (!confirm(t('confirmAction') + '\n\n' + prompt)) throw new Error(t('canceled'));
   return ask(prompt,context);
+}
+function describe(action) {
+  return action.steps.map(step=>[t(step.op),step.field,step.title,step.url,step.prompt,step.contains].filter(Boolean).join(' ')).join(' → ');
+}
+function runAction(name,context,fromFrame=false) {
+  const action=current.spec.actions?.find(a=>a.id===name);
+  if (!action) throw new Error(t('unknown'));
+  if ((fromFrame || action.steps.some(s=>['fetch_page','analyze'].includes(s.op))) &&
+       !confirm(action.label+'\n\n'+describe(action))) throw new Error(t('canceled'));
+  return ask(action.label,context,name);
 }
 function recordHash(text, radix = 36) {
   let hash = 2166136261;
   for (let index = 0; index < text.length; index++) hash = Math.imul(hash ^ text.charCodeAt(index), 16777619);
   return (hash >>> 0).toString(radix);
 }
-function save(app, key, value, traditionalKey = false) {
-  const store = records.get(app);
-  if (value === undefined) store?.delete(key);
-  else store?.set(key,value);
-  const path = `/api/apps/${app}/records/${traditionalKey ? `html.${recordHash(key,16).padStart(8,"0")}` : key}`;
-  let change = pending.get(path);
+const conflicts = new Map();
+const same = (a,b) => JSON.stringify(a)===JSON.stringify(b);
+const hasConflicts = id => [...conflicts.values()].some(change=>change.app===id);
+function applyRecord(app,key,value,previous) {
+  const store=records.get(app.id);
+  if (value===undefined) store.delete(key); else store.set(key,value);
+  if (key.startsWith('html.')) {
+    app.view.querySelector('iframe')?.contentWindow.postMessage({bridge:'ulemi',action:'storage',
+      key:value?.key ?? previous?.key,value:value?.value ?? null},'*');
+  } else {
+    const field=[...app.view.querySelectorAll('input[data-key],textarea[data-key]')].find(el=>el.dataset.key===key);
+    if (!field) return;
+    if (field.type==='checkbox') {
+      field.checked=!!value;
+      if (field.closest('.checklist').parentElement.querySelector('.check-tools button')?.getAttribute('aria-pressed')==='true') field.parentElement.hidden=field.checked;
+    } else if (field.value!==(value??field.defaultValue)) {
+      if (field.tagName==='INPUT' && value?.includes?.('\n')) {
+        const multi=element('textarea');
+        multi.dataset.key=key;
+        multi.defaultValue=field.defaultValue;
+        multi.maxLength=field.maxLength;
+        multi.placeholder=field.placeholder;
+        multi.oninput=field.oninput;
+        multi.onfocus=multi.onselect=field.onfocus;
+        multi.value=value;
+        field.replaceWith(multi);
+        if (app.context.field===key) delete app.context.highlight;
+      } else field.value=value??field.defaultValue;
+    }
+  }
+}
+async function syncRecords(app) {
+  const seq=app.read=(app.read||0)+1, epoch=app.epoch;
+  const stored=await api('/api/apps/'+app.id+'/records');
+  if (views.get(app.id)!==app || app.read!==seq) return;
+  if (epoch!==app.epoch) return syncRecords(app);
+  mergeRecords(app,stored);
+}
+function mergeRecords(app,stored) {
+  const store=records.get(app.id);
+  for (const key of new Set([...store.keys(),...Object.keys(stored)])) {
+    const path='/api/apps/'+app.id+'/records/'+key;
+    if (pending.has(path)||conflicts.has(path)) continue;
+    const previous=store.get(key);
+    const value=Object.hasOwn(stored,key) ? stored[key] : undefined;
+    if (!same(previous,value)) applyRecord(app,key,value,previous);
+  }
+}
+function save(app, key, value, html = false) {
+  if (html) {
+    value=value===undefined ? undefined : {key,value};
+    key='html.'+recordHash(key,16).padStart(8,'0');
+  }
+  const store=records.get(app), owner=views.get(app);
+  if (!owner) return Promise.resolve(false);
+  const expected=store.get(key);
+  owner.epoch=(owner.epoch||0)+1;
+  if (value===undefined) store.delete(key); else store.set(key,value);
+  const path='/api/apps/'+app+'/records/'+key;
+  const change=pending.get(path)||conflicts.get(path);
   if (change) {
-    change.value = value;
-    change.latest = traditionalKey && value !== undefined ? {key,value} : value;
-    change.changed = true;
+    change.value=value;
     return change.task;
   }
-  change = {app,key,value,latest:traditionalKey && value !== undefined ? {key,value} : value,changed:true};
-  pending.set(path,change);
-  change.task = (async () => {
-    while (change.changed) {
-      change.changed = false;
-      const latest = change.latest;
-      for (let attempt = 0; ; attempt++) {
+  const edit={app,key,expected,value,version:owner.version};
+  pending.set(path,edit);
+  edit.task=(async()=>{
+    do {
+      const next=edit.value;
+      for (let attempt=0;;attempt++) {
         try {
-          await api(path,latest === undefined ? 'DELETE' : 'PUT',latest);
+          await api(path,'PATCH',{expected_version:edit.version,missing:edit.expected===undefined,
+            expected:edit.expected,remove:next===undefined,value:next});
           break;
         } catch (error) {
-          if (error.status !== 503 || attempt >= 3) throw error;
-          await new Promise(resolve => setTimeout(resolve,1000));
+          if (error.status===409) {
+            const server=await api('/api/apps/'+app);
+            if (server.version!==edit.version) edit.stale=true;
+            edit.remote=(await api('/api/apps/'+app+'/records'))[key];
+            if (!edit.stale && same(edit.remote,next)) break;
+          }
+          if (error.status!==503 || attempt>=3) throw error;
+          await new Promise(resolve=>setTimeout(resolve,500));
         }
       }
-    }
+      edit.expected=next;
+      owner.epoch++;
+    } while (!same(edit.expected,edit.value));
     return true;
-  })().catch(error => { notice(`${t('unsaved')}, ${error.message}`); return false; }).finally(() => pending.delete(path));
-  return change.task;
+  })().catch(error=>{
+    conflicts.set(path,edit);
+    if (current?.id===app) {
+      notice(t('unsaved')+'  '+error.message);
+      conflictsDrawer();
+    }
+    return false;
+  }).finally(()=>pending.delete(path));
+  return edit.task;
+}
+function conflictsDrawer() {
+  const app=current, body=drawer('conflicts');
+  body.append(element('p','',t('compare')));
+  for (const [path,change] of conflicts) {
+    if (change.app!==app.id) continue;
+    const row=element('article','conflict');
+    const format=v=>String(v?.value??v??'—');
+    const label=[...app.view.querySelectorAll('input,textarea')].find(n=>n.dataset.key===change.key)?.parentNode?.textContent;
+    const actions=element('div','actions');
+    async function resolve(mine) {
+      if (!mine) change.remote=(await api('/api/apps/'+app.id+'/records'))[change.key];
+      conflicts.delete(path);
+      records.get(app.id).set(change.key,change.remote);
+      if (mine) await save(app.id,change.key,change.value);
+      else {
+        applyRecord(app,change.key,change.remote,change.value);
+      }
+      if (hasConflicts(app.id)) conflictsDrawer();
+      else { $('#drawer').close(); notice(''); if (change.stale) await route(); }
+    }
+    if (!change.stale) actions.append(button(t('mine'),'primary',safe(()=>resolve(true))));
+    actions.append(button(t('remote'),'quiet',safe(()=>resolve(false))));
+    row.append(element('strong','',label||change.value?.key||change.key),
+      element('p','',t('localValue')+' '+format(change.value)),element('p','',t('serverValue')+' '+format(change.remote)),actions);
+    if (change.stale) row.prepend(element('p','',t('changed')));
+    body.append(row);
+  }
 }
 function renderNode(node, app, depth) {
   if (!node || depth > 12 || !/^[\w.-]{1,96}$/.test(node.id)) return element('div');
@@ -557,7 +806,15 @@ function renderNode(node, app, depth) {
       break;
     case 'List':
       el = element('ul','a2-list');
-      el.append(...(props.items || []).map(item => element('li','',item))); break;
+      (props.items||[]).forEach((item,index)=>{
+        const li=element('li');
+        const pick=button(item,'pick',()=>pick.setAttribute('aria-pressed',String(pick.getAttribute('aria-pressed')!=='true')));
+        pick.setAttribute('aria-pressed','false');
+        pick.dataset.key=node.id+'.'+index;
+        li.append(pick);
+        el.append(li);
+      });
+      break;
     case 'Checklist': {
       el = element('div','checklist');
       const preferences = uiState.get(localKey) || {sort:false, filter:false};
@@ -576,6 +833,7 @@ function renderNode(node, app, depth) {
         const label = element('label');
         const check = element('input');
         check.type = 'checkbox';
+        check.dataset.key = id;
         check.checked = Boolean(stored?.get(id));
         label.append(check,element('span','',item));
         check.addEventListener('change', () => {
@@ -599,11 +857,23 @@ function renderNode(node, app, depth) {
     }
     case 'Input': {
       el = element('label','field',props.label || props.placeholder || 'Input');
-      const input = element('input');
+      const input = element(props.multiline || String(stored?.get(key)??props.value??'').includes('\n') ? 'textarea':'input');
+      if (input.tagName==='TEXTAREA') input.rows=8;
+      input.defaultValue=props.value??'';
+      input.dataset.key=key;
       input.value = stored?.get(key) ?? props.value ?? '';
+      function focus() {
+        const owner=views.get(app);
+        if (owner) owner.context={field:key,label:props.label,highlight:this.value.slice(this.selectionStart,this.selectionEnd)};
+      }
+      input.onselect=input.onfocus=input.onkeyup=input.onmouseup=focus;
       input.placeholder = props.placeholder || '';
       input.maxLength = 8000;
-      input.addEventListener('input', () => void save(app,key,input.value));
+      input.oninput=function(){
+        const owner=views.get(app);
+        if (owner) delete owner.context.highlight;
+        void save(app,key,this.value);
+      };
       el.append(input);
       break;
     }
@@ -612,6 +882,10 @@ function renderNode(node, app, depth) {
         try {
           if (props.action === 'save' && await save(app,key,new Date().toISOString())) notice(t('saved'));
           if (props.action === 'ai') await confirmAction(props.prompt);
+          else if (props.action !== 'save') {
+            el.disabled=true;
+            try { await runAction(props.action); } finally { el.disabled=false; }
+          }
         } catch (error) { notice(error.message); }
       });
       break;
@@ -629,6 +903,7 @@ function renderNode(node, app, depth) {
         return tab;
       });
       function select(index) {
+        if (views.has(app)) views.get(app).context={};
         uiState.set(localKey,index);
         panels.forEach((panel,i) => {
           panel.hidden = i !== index;
@@ -702,17 +977,26 @@ async function updateMemory(payload) {
   catch (error) { $('#drawer-body').append(element('p','notice',error.message)); }
 }
 window.addEventListener('message',async event => {
-  const frame = $('#canvas iframe');
-  const app = current;
-  const message = event.data;
-  if (!frame || !app || event.source !== frame.contentWindow || event.origin !== 'null' || message?.bridge !== 'ulemi') return;
+  const message=event.data;
+  if (event.origin!=='null'||message?.bridge!=='ulemi') return;
+  const app=[...views.values()].find(a=>a.view.querySelector('iframe')?.contentWindow===event.source);
+  if (!app) return;
+  if (message.action==='context') {
+    try {
+      const text=JSON.stringify(message.context);
+      if (text.length<=12000 && message.context && typeof message.context==='object') app.context=JSON.parse(text);
+    } catch { /* Ignore non-JSON frame data. */ }
+    return;
+  }
   if (message.action === 'set' || message.action === 'remove') {
     if (typeof message.key !== 'string' || message.key.length > 512) return;
     if (message.action === 'set' && (typeof message.value !== 'string' || message.value.length > 120000)) return;
     await save(app.id,message.key,message.action === 'set' ? message.value : undefined,true);
-  } else if (message.action === 'ai' && typeof message.id === 'string' && typeof message.prompt === 'string') {
+  } else if (['ai','run'].includes(message.action) && typeof message.id==='string') {
     try {
-      const result = await confirmAction(message.prompt,message.context);
+      if (app!==current || document.hidden) throw new Error(t('canceled'));
+      const result = message.action==='run' ? await runAction(message.name,message.context,true)
+        : await confirmAction(String(message.prompt),message.context);
       event.source.postMessage({bridge:'ulemi',id:message.id,result},'*');
     } catch (error) {
       event.source.postMessage({bridge:'ulemi',id:message.id,error:error.message},'*');
@@ -758,6 +1042,105 @@ async function activityDrawer() {
     body.append(row);
   }
 }
+function actionGroup(...nodes) {
+  const row=element('div','actions');
+  row.append(...nodes);
+  return row;
+}
+async function versionsDrawer() {
+  const app=current, body=drawer('versions'), base='/api/apps/'+app.id;
+  const {versions}=await api(base+'/versions');
+  if (drawerMode!=='versions' || app!==current) return;
+  body.append(element('p','',t('preserved')));
+  for (const v of versions) {
+    const row=element('article','receipt');
+    row.append(element('strong','',v.title+'  v'+v.version+(v.version===app.version ? '  '+t('current') : '')),
+      element('span','mono',[v.updated && new Date(v.updated).toLocaleString(locale),v.validation?.method && t(v.validation.method),v.validation?.repaired && t('repaired')].filter(Boolean).join('  ')));
+    const actions=actionGroup(button(t('preview'),'quiet',safe(async()=>{
+      if (row.querySelector('.version-preview')) return row.querySelector('.version-preview').remove();
+      const old=await api(base+'/versions/'+v.version);
+      const preview=element('section','version-preview');
+      if (old.spec.mode==='html') preview.append(frameFor(old,true));
+      else {
+        const tree=renderNode(old.spec.root,app.id,0);
+        tree.inert=true;
+        preview.append(tree);
+      }
+      row.append(preview);
+    })));
+    if (v.version<app.version) actions.append(button(t('rollback'),'quiet',safe(async e=>{
+      if (!confirm(t('rollback')+' v'+v.version+'?\n'+t('preserved'))) return;
+      e.target.disabled=true;
+      try {
+        await flush(app.id);
+        await api(base+'/rollback','POST',{version:v.version,expected_version:app.version,request_id:requestId()});
+        $('#drawer').close();
+        await Promise.all([route(),refreshGallery()]);
+      } finally {e.target.disabled=false;}
+    })));
+    row.append(actions);
+    body.append(row);
+  }
+}
+const intervals = {60000:'minute',3600000:'hour',86400000:'day',604800000:'week'};
+async function schedulesDrawer() {
+  const app=current, body=drawer('schedules'), path='/api/apps/'+app.id+'/schedules';
+  const schedules=await api(path);
+  if (drawerMode!=='schedules' || app!==current) return;
+  const options=(app.spec.actions||[]).filter(a=>a.steps[0].op!=='selected');
+  for (const schedule of schedules) {
+    const row=element('article','receipt');
+    const url=path+'/'+schedule.id;
+    const status=schedule.stale ? t('changed') : schedule.enabled ?
+      t('next')+' '+new Date(schedule.next_at).toLocaleString(locale) : t('paused');
+    row.append(element('strong','',schedule.prompt+'  '+t(intervals[schedule.interval_ms]||schedule.interval_ms/60000+' min')),element('p','',status));
+    if (schedule.last_at) row.append(element('p','mono',t('last')+' '+new Date(schedule.last_at).toLocaleString(locale)+' '+t(schedule.last_status)));
+    const actions=actionGroup();
+    if (!schedule.stale) actions.append(button(t(schedule.enabled?'pause':'resume'),'quiet',safe(async()=>{
+      await api(url,'PUT',{enabled:!schedule.enabled});
+      await schedulesDrawer();
+    })));
+    actions.append(button(t('remove'),'quiet',safe(async()=>{
+      if (!confirm(t('removeSchedule'))) return;
+      await api(url,'DELETE');
+      await schedulesDrawer();
+    })));
+    row.append(actions);
+    body.append(row);
+  }
+  if (!options.length) return body.append(element('p','',t('noActions')));
+  const form=element('form','schedule-form');
+  const name=element('select'), interval=element('select'), start=element('input');
+  const controls=[[name,'action'],[interval,'frequency'],[start,'first']];
+  for (const [input,key] of controls) {
+    const label=element('label','field',t(key));
+    input.required=true;
+    label.append(input);
+    form.append(label);
+  }
+  options.forEach(a=>name.add(new Option(a.label,a.id)));
+  for (const [ms,key] of Object.entries(intervals)) interval.add(new Option(t(key),ms));
+  interval.value='86400000';
+  start.type='datetime-local';
+  const date=new Date(Date.now()+3600000);
+  start.value=new Date(+date-date.getTimezoneOffset()*60000).toISOString().slice(0,16);
+  const info=element('p','mono'), submit=element('button','primary',t('schedule'));
+  name.onchange=()=>{info.textContent=describe(options[name.selectedIndex]);};
+  name.onchange();
+  form.append(info,submit);
+  form.onsubmit=safe(async e=>{
+    e.preventDefault();
+    const first_at=Date.parse(start.value);
+    if (first_at<Date.now()) return alert(t('future'));
+    if (!confirm([t('confirmSchedule'),name.selectedOptions[0].text,info.textContent,new Date(first_at).toLocaleString(locale),interval.selectedOptions[0].text].join('\n'))) return;
+    submit.disabled=true;
+    try {
+      await api(path,'POST',{action:name.value,expected_version:app.version,confirmed:true,first_at,interval_ms:Number(interval.value),request_id:requestId()});
+      await schedulesDrawer();
+    } finally {submit.disabled=false;}
+  });
+  body.append(form);
+}
 async function manage() {
   const app = current;
   const body = drawer('manage');
@@ -776,23 +1159,41 @@ async function manage() {
   actions.append(button(t('remove'),'quiet',safe(async () => {
     if (!confirm(t('confirm'))) return;
     await api('/api/apps/' + app.id,'DELETE');
-    records.delete(app.id);
+    closeView(app.id);
     location.hash = '';
   })));
-  body.append(element('p','mono',app.spec.title + '  v' + app.version),actions);
+  body.append(element('p','mono',app.spec.title + '  v' + app.version),actions,
+    actionGroup(button(t('versions'),'quiet',safe(versionsDrawer)),button(t('schedules'),'quiet',safe(schedulesDrawer))));
+  if (hasConflicts(app.id)) body.append(button(t('conflicts'),'quiet',conflictsDrawer));
+  if (app.spec.agent) {
+    body.append(element('p','',app.spec.agent.instructions),
+      element('p','mono',t('permissions')+'  '+app.spec.agent.tools.map(t).join(' / ')));
+  }
+  if (app.spec.actions?.length) body.append(element('h3','',t('action')));
+  for (const action of app.spec.actions||[]) {
+    const row=element('article','receipt');
+    row.append(button(action.label,'quiet',safe(async()=>{
+      $('#drawer').close();
+      await runAction(action.id);
+    })),element('p','mono',describe(action)));
+    body.append(row);
+  }
 }
 $('#composer').addEventListener('submit',safe(async event => {
   event.preventDefault();
   const prompt = goal.value.trim();
-  if (busy || !prompt) return;
-  if (current && !revision) await ask(prompt);
-  else await generate({prompt},current);
-  goal.value = '';
-  $('#create').disabled = true;
-  goal.style.height = '';
+  if (generating.has(current?.id) || !prompt) return;
+  const owner=current;
+  const request=current && !revision ? ask(prompt) : generate({prompt},current);
+  goal.value='';
+  goal.oninput();
+  try { await request; } catch(e) {
+    if (owner===current && !goal.value) {goal.value=prompt; goal.oninput();}
+    if (owner===current) throw e;
+  }
 }));
 goal.oninput = () => {
-  $('#create').disabled = busy || !goal.value.trim();
+  $('#create').disabled = generating.has(current?.id) || !goal.value.trim();
   goal.style.height = 'auto';
   goal.style.height = goal.scrollHeight + 'px';
 };
@@ -841,7 +1242,17 @@ $('#memory').onclick = safe(memoryDrawer);
 $('#activity').onclick = $('#history').onclick = safe(activityDrawer);
 $('#manage').onclick = safe(manage);
 $('#close-drawer').onclick = () => $('#drawer').close();
-$('#close-app').onclick = () => location.hash = '';
+$('#minimize').onclick = () => location.hash = '';
+$('#close-app').onclick = safe(async()=>{
+  const app=current;
+  await flush(app.id);
+  if (current!==app) return;
+  closeView(app.id);
+  location.hash='';
+});
+document.addEventListener('visibilitychange',()=>{
+  if (!document.hidden && current) {showProgress(); void safe(syncRecords)(current);}
+});
 $('#notice').onclick = () => notice('');
 $('#menu').onclick = () => menu($('#menu-panel').hidden);
 document.addEventListener('click',event => {
@@ -860,12 +1271,8 @@ document.addEventListener('keydown',event => {
     $('#search').focus();
   }
 });
-window.addEventListener('hashchange',safe(async () => {
-  goal.value = '';
-  $('#create').disabled = true;
-  goal.style.height = '';
-  await route();
-}));
+window.addEventListener('hashchange',safe(route));
+followRuns();
 language();
 if (location.hash) safe(refreshGallery)();
 safe(route)();

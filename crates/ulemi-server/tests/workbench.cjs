@@ -1,0 +1,203 @@
+// cargo build -p ulemi-server && node crates/ulemi-server/tests/workbench.cjs
+// Requires Playwright and Chromium or Chrome. ULEMI_BIN can select a different build.
+'use strict';
+
+const assert = require('node:assert/strict');
+const {spawn} = require('node:child_process');
+const {once} = require('node:events');
+const {mkdtemp, rm} = require('node:fs/promises');
+const {tmpdir} = require('node:os');
+const {join, resolve} = require('node:path');
+const {test} = require('node:test');
+const {setTimeout: delay} = require('node:timers/promises');
+const {chromium} = require('playwright');
+
+function startServer(dir) {
+  const binary = process.env.ULEMI_BIN || resolve(__dirname, '../../../target/debug/ulemi');
+  const server = spawn(binary, ['serve', '--host', '127.0.0.1', '--port', '0', '--db', join(dir, 'test.redb')], {
+    stdio: ['ignore', 'ignore', 'pipe'],
+    env: {PATH: process.env.PATH, HOME: dir, OPENAI_BASE_URL: 'http://127.0.0.1:1'},
+  });
+  const ready = new Promise((accept, reject) => {
+    let output = '';
+    server.once('error', reject);
+    server.once('exit', () => reject(new Error('Server exited before startup\n' + output)));
+    server.stderr.setEncoding('utf8').on('data', chunk => {
+      output += chunk;
+      const address = output.match(/Ulemi listening on (http:\/\/127\.0\.0\.1:\d+)\r?\n/);
+      if (address) accept(address[1]);
+    });
+  });
+  return {server, ready};
+}
+
+async function confirm(page, button, expected) {
+  const [dialog] = await Promise.all([
+    page.waitForEvent('dialog').then(async dialog => {
+      await dialog.accept();
+      return dialog;
+    }),
+    button.click(),
+  ]);
+  assert.equal(dialog.type(), 'confirm');
+  assert.match(dialog.message(), expected);
+}
+
+test('packing workbench with local actions, conflicts, schedules and version restore', {timeout: 60000}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'ulemi-workbench-'));
+  const {server, ready} = startServer(dir);
+  let browser;
+  t.after(async () => {
+    await browser?.close();
+    if (server.pid && server.exitCode === null && server.signalCode === null) {
+      const closed = once(server, 'close');
+      server.kill();
+      await closed;
+    }
+    await rm(dir, {recursive: true, force: true});
+  });
+
+  const origin = await ready;
+  browser = await chromium.launch().catch(() => chromium.launch({channel: 'chrome'}));
+  const page = await browser.newPage({locale: 'en-US', baseURL: origin});
+  page.setDefaultTimeout(8000);
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', route =>
+    new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+  const button = name => page.getByRole('button', {name, exact: true});
+  const drawer = page.locator('#drawer');
+  const close = () => page.locator('#close-drawer').click();
+  async function manage(name) {
+    await page.locator('#manage').click();
+    await button(name).click();
+  }
+  async function api(path, data) {
+    const response = await page.request.fetch(path, {method: data ? 'POST' : 'GET', data});
+    assert.ok(response.ok(), path + ' returned ' + response.status() + ' ' + await response.text());
+    return response.json();
+  }
+
+  await page.goto('/');
+  await page.locator('#examples').click();
+  await button('Trip Packing').click();
+  await page.locator('#stage-title').getByText('Trip Packing', {exact: true}).waitFor();
+  const id = new URL(page.url()).hash.split('/')[1];
+  const app = '/api/apps/' + id;
+  const records = () => api(app + '/records');
+  const notes = page.locator('#canvas [data-key="node.notes"]');
+  const passport = page.getByRole('checkbox', {name: 'Passport'});
+  await passport.check();
+  const [run] = await Promise.all([
+    page.waitForRequest(req => req.url() === origin + app + '/runs' && req.method() === 'POST'),
+    button('Save unpacked items').click(),
+  ]);
+  await page.locator('#reply p').getByText('Charger Travel journal', {exact: true}).waitFor();
+  assert.match(await page.locator('#reply .tool-trace').innerText(), /remaining.*Unpacked items/);
+  const request = run.postDataJSON();
+  assert.equal(request.action, 'remaining');
+  assert.equal((await api(app + '/runs', request)).status, 'done');
+  assert.deepEqual(Object.values(await api(app + '/notes')), [
+    {title: 'Unpacked items', text: 'Charger\nTravel journal'},
+  ]);
+
+  // Minimize must retain this live view, including state that has never reached the server.
+  const original = await notes.elementHandle();
+  const draft = page.locator('#goal');
+  await draft.fill('Unsent draft');
+  await page.locator('#minimize').click();
+  await page.locator('#stage').waitFor({state: 'hidden'});
+  await page.locator(`#cards [data-id="${id}"][data-state="open"]`).click();
+  await notes.waitFor();
+  assert.ok(await notes.evaluate((field, before) => field === before, original));
+  assert.equal(await draft.inputValue(), 'Unsent draft');
+  assert.ok(await passport.isChecked());
+
+  // Simulate another client committing a change after the browser read the field.
+  for (const [choice, remote, local, expected] of [
+    ['Use server value', 'Shared draft', 'My draft', 'Shared draft'],
+    ['Keep mine', 'Newer shared draft', 'My final text', 'My final text'],
+  ]) {
+    const edit = await page.request.put(app + '/records/node.notes', {
+      headers: {'content-type': 'application/json'}, data: JSON.stringify(remote),
+    });
+    assert.equal(edit.status(), 204);
+    await notes.fill(local);
+    await drawer.locator('.conflict').waitFor();
+    const comparison = await drawer.locator('.conflict').innerText();
+    assert.ok(comparison.includes(remote) && comparison.includes(local), comparison);
+    assert.equal((await records())['node.notes'], remote);
+    await button(choice).click();
+    await drawer.waitFor({state: 'hidden'});
+    assert.equal(await notes.inputValue(), expected);
+    assert.equal((await records())['node.notes'], expected);
+  }
+
+  // Use a validated JSON patch to add a selection action without contacting a model.
+  const {job_id} = await api(app + '/revise', {
+    request_id: 'add-selection', expected_version: 1, patch: [
+      {op: 'replace', path: '/title', value: 'Packing v2'},
+      {op: 'add', path: '/actions/-', value: {
+        id: 'copy', label: 'Copy selection', steps: [{op: 'selected'}, {op: 'set_field', field: 'notes'}],
+      }},
+      {op: 'add', path: '/root/children/-', value: {id: 'extras', type: 'List', props: {items: ['Umbrella', 'Scarf']}}},
+      {op: 'add', path: '/root/children/-', value: {id: 'copy-button', type: 'Button', props: {label: 'Copy selection', action: 'copy'}}},
+    ],
+  });
+  let result;
+  for (let attempt = 0; attempt < 80; attempt++) {
+    result = await api('/api/jobs/' + job_id);
+    if (['done', 'failed', 'interrupted'].includes(result.status)) break;
+    await delay(100);
+  }
+  assert.equal(result.status, 'done', result.error);
+  await page.reload();
+  await button('Copy selection').waitFor();
+  assert.equal(await notes.inputValue(), 'My final text');
+  for (const expected of ['Passport', 'Scarf']) {
+    if (expected === 'Scarf') await button('Scarf').click();
+    await button('Copy selection').click();
+    await page.locator('#reply p').getByText(expected, {exact: true}).waitFor();
+    assert.equal(await notes.inputValue(), expected);
+    assert.equal((await records())['node.notes'], expected);
+  }
+
+  await manage('Schedules');
+  const form = drawer.locator('.schedule-form');
+  await form.waitFor();
+  assert.deepEqual(await form.locator('select').first().locator('option').allTextContents(), ['Save unpacked items']);
+  await form.locator('select').last().selectOption('3600000');
+  await confirm(page, button('Add schedule'), /Save unpacked items[\s\S]*Hourly/);
+  await button('Pause').click();
+  await button('Resume').waitFor();
+  const schedules = () => api(app + '/schedules');
+  const paused = await schedules();
+  assert.equal(paused.length, 1);
+  assert.equal(paused[0].enabled, false);
+  assert.equal(paused[0].interval_ms, 3600000);
+  await button('Resume').click();
+  await button('Pause').waitFor();
+  assert.equal((await schedules())[0].enabled, true);
+  await close();
+
+  const before = await records();
+  await manage('Versions');
+  const old = drawer.locator('article').filter({hasText: 'Trip Packing'});
+  await old.getByRole('button', {name: 'Preview'}).click();
+  await old.locator('.version-preview').waitFor();
+  assert.equal((await api(app)).version, 2);
+  await confirm(page, old.getByRole('button', {name: 'Restore'}), /v1/);
+  await page.locator('#stage-title').getByText('Trip Packing', {exact: true}).waitFor();
+  assert.equal((await api(app)).version, 3);
+  assert.deepEqual(await records(), before);
+  assert.ok(await passport.isChecked());
+  assert.equal(await notes.inputValue(), 'Scarf');
+  assert.equal(await button('Copy selection').count(), 0);
+  const [stale] = await schedules();
+  assert.ok(stale.stale && !stale.enabled);
+  await manage('Schedules');
+  await confirm(page, button('Delete'), /Delete this schedule/);
+  await drawer.locator('article').waitFor({state: 'detached'});
+  assert.deepEqual(await schedules(), []);
+  assert.deepEqual(errors, []);
+});

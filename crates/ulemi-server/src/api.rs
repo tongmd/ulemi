@@ -12,6 +12,11 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 mod actions;
 mod agent;
+#[cfg(test)]
+mod run_tests;
+mod schedules;
+mod versions;
+mod workflow;
 use agent::{Model, app_ai};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -34,6 +39,7 @@ type Api<T> = Result<T, Fault>;
 pub struct State {
     pub store: Store,
     model: Model,
+    runs: agent::Runs,
     canon: Canon,
     streams: Arc<Mutex<HashMap<String, broadcast::Sender<Value>>>>,
     workers: Arc<Semaphore>,
@@ -41,10 +47,18 @@ pub struct State {
 }
 impl State {
     pub fn new(store: Store, token: Option<String>) -> Self {
+        let canon = Canon::default();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let handshake_client = canon.clone();
+            handle.spawn(async move {
+                let _ = handshake_client.handshake().await;
+            });
+        }
         Self {
             store,
             model: Model::new(),
-            canon: Canon::default(),
+            runs: agent::Runs::default(),
+            canon,
             streams: Arc::default(),
             workers: Arc::new(Semaphore::new(32)),
             token: token.map(Into::into),
@@ -85,6 +99,12 @@ impl IntoResponse for Fault {
         }
         response
     }
+}
+
+pub async fn startup(state: &State) -> Result<(), Error> {
+    agent::recover(state).await?;
+    schedules::spawn(state.clone());
+    Ok(())
 }
 
 pub fn router(state: State) -> Router {
@@ -161,13 +181,31 @@ pub fn router(state: State) -> Router {
         .route("/api/apps/{id}/notes", get(notes))
         .route(
             "/api/apps/{id}/records/{key}",
-            get(get_record).put(put_record).delete(del_record),
+            get(get_record)
+                .put(put_record)
+                .patch(edit_record)
+                .delete(del_record),
         )
         .route(
             "/api/apps/{id}/notes/{key}",
             get(get_note).put(put_note).delete(del_note),
         )
         .route("/api/apps/{id}/ai", post(app_ai))
+        .route("/api/apps/{id}/runs", post(agent::launch))
+        .route("/api/apps/{id}/runs/{run}", get(agent::read))
+        .route("/api/apps/{id}/runs/{run}/stop", post(agent::stop))
+        .route("/api/runs/events", get(agent::events))
+        .route(
+            "/api/apps/{id}/schedules",
+            get(schedules::list).post(schedules::create),
+        )
+        .route(
+            "/api/apps/{id}/schedules/{schedule_id}",
+            axum::routing::put(schedules::update).delete(schedules::remove),
+        )
+        .route("/api/apps/{id}/versions", get(versions::history))
+        .route("/api/apps/{id}/versions/{version}", get(versions::read))
+        .route("/api/apps/{id}/rollback", post(versions::rollback))
         .route("/api/apps/{id}/activity", get(activity))
         .route("/api/jobs/{id}", get(job))
         .route("/api/jobs/{id}/events", get(events))
@@ -516,8 +554,21 @@ async fn generate(
     if !enabled {
         preferences = Value::Null;
     }
-    let preferences: Vec<_> = preferences.as_array().into_iter().flatten().filter(|r| r["scope"].is_null() || r["scope"] == "project").take(20)
-        .map(|rule| json!({"text":rule["text"].as_str().unwrap_or_default().chars().take(600).collect::<String>(),"condition":rule["condition"]}))
+    let preferences: Vec<_> = preferences
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| {
+            r["scope"].is_null()
+                || matches!(r["scope"].as_str(), Some("project" | "ulemi" | "global"))
+        })
+        .take(20)
+        .map(|rule| {
+            json!({
+                "text": rule["text"].as_str().unwrap_or_default().chars().take(600).collect::<String>(),
+                "condition": rule["condition"]
+            })
+        })
         .collect();
     let preferences = json!(preferences);
     let mut prompt = format!(
@@ -551,7 +602,7 @@ async fn generate(
 async fn execute(state: State, task: Generation, stream: broadcast::Sender<Value>) {
     let started = Instant::now();
     let mut job = task.job.clone();
-    let result = generate(&state, &task, &stream).await;
+    let result = versions::candidate(&state, &task, &stream, &mut job).await;
     let total = ms(started);
     job["total_ms"] = json!(total);
     if !task.input.prompt.is_empty() {
@@ -563,15 +614,19 @@ async fn execute(state: State, task: Generation, stream: broadcast::Sender<Value
         Ok(spec) => {
             let key = account_key(&task.id);
             let version = task.version + 1;
-            let app = json!({"id":task.id,"spec":spec,"version":version,"updated":now()});
+            let app = json!({"id":task.id,"spec":spec,"version":version,"updated":now(),
+                "validation":job["validation"]});
             job["status"] = json!("done");
             job["version"] = json!(version);
             let mutation = Mutation {
-                guards: vec![if task.version == 0 {
-                    Guard::Missing(Table::Apps, key.clone())
-                } else {
-                    Guard::Version(key.clone(), task.version)
-                }],
+                guards: vec![
+                    if task.version == 0 {
+                        Guard::Missing(Table::Apps, key.clone())
+                    } else {
+                        Guard::Version(key.clone(), task.version)
+                    },
+                    Guard::Missing(Table::AppVersions, format!("{key}/{version:016}")),
+                ],
                 changes: vec![
                     Change(Table::Apps, key.clone(), Some(app.clone())),
                     Change(
@@ -720,6 +775,49 @@ fn read_record(store: &Store, id: &str, key: &str) -> Api<Json<Value>> {
         .map(Json)
         .ok_or_else(Fault::missing)
 }
+// Editors compare against the last acknowledged value, including absence.
+// This also protects edits made from another open tab.
+#[derive(Deserialize)]
+struct Edit {
+    expected_version: u64,
+    missing: bool,
+    #[serde(default)]
+    expected: Value,
+    #[serde(default)]
+    value: Value,
+    #[serde(default)]
+    remove: bool,
+}
+async fn edit_record(
+    Extract(state): Extract<State>,
+    Path((id, key)): Path<(String, String)>,
+    Json(edit): Json<Edit>,
+) -> Api<StatusCode> {
+    if !identifier(&id) || !identifier(&key) || edit.value.to_string().len() > 262_144 {
+        return Err(Fault::bad("Invalid record"));
+    }
+    let path = format!("{}{key}", app_prefix(&id));
+    state
+        .store
+        .write(Mutation {
+            guards: vec![
+                Guard::Version(account_key(&id), edit.expected_version),
+                Guard::Expected(
+                    Table::Records,
+                    path.clone(),
+                    (!edit.missing).then_some(edit.expected),
+                ),
+            ],
+            changes: vec![Change(
+                Table::Records,
+                path,
+                (!edit.remove).then_some(edit.value),
+            )],
+            ..Mutation::default()
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
 async fn put_record(
     Extract(state): Extract<State>,
     Path((id, key)): Path<(String, String)>,
@@ -844,6 +942,12 @@ fn merged_preferences(
     (json!(rules.into_values().collect::<Vec<_>>()), learning)
 }
 async fn memory(Extract(state): Extract<State>) -> Json<Value> {
+    if !state.canon.is_handshaked() {
+        let handshake_client = state.canon.clone();
+        tokio::spawn(async move {
+            let _ = handshake_client.handshake().await;
+        });
+    }
     let (canon, saved) = tokio::join!(state.canon.recall(""), async {
         local_preferences(&state.store)
     });
@@ -900,11 +1004,30 @@ async fn edit_memory(
     Ok(memory(Extract(state)).await)
 }
 
-async fn runtime(Extract(state): Extract<State>, Path(id): Path<String>) -> Api<Response> {
+#[derive(Deserialize)]
+struct RuntimeQuery {
+    preview: Option<u64>,
+    v: Option<u64>,
+}
+
+async fn runtime(
+    Extract(state): Extract<State>,
+    Path(id): Path<String>,
+    Query(query): Query<RuntimeQuery>,
+) -> Api<Response> {
     let snapshot = state.store.snapshot();
     let app = snapshot
         .get(Table::Apps, &account_key(&id))
         .ok_or_else(Fault::missing)?;
+    let app = match query.preview.or(query.v.filter(|v| app["version"] != *v)) {
+        Some(version) => snapshot
+            .get(
+                Table::AppVersions,
+                &format!("{}{version:016}", app_prefix(&id)),
+            )
+            .ok_or_else(Fault::missing)?,
+        None => app,
+    };
     let html = app["spec"]["html"].as_str().ok_or_else(Fault::missing)?;
     let prefix = format!("{}html.", app_prefix(&id));
     let records: serde_json::Map<String, Value> = snapshot
