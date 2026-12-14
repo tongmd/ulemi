@@ -16,8 +16,6 @@ final class BrowserModel: ObservableObject {
     @Published var mediaPermissionIssue: MediaPermissionIssue?
     @Published var loading = true
     @Published var workspaceReady = false
-    @Published var hasNativeMenu = false
-    @Published var showNativeMenu = false
     @Published var authenticated = false
     @Published var workspaceError: String?
     @Published var canGoBack = false
@@ -30,15 +28,7 @@ final class BrowserModel: ObservableObject {
 
     func goBack() {
         guard let webView else { return }
-        let closeApp = """
-        (() => {
-            const buttons = [...document.querySelectorAll('.app-sheet button.sheet-close')];
-            const button = buttons.reverse().find(el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
-            if (!button) return false;
-            button.click(); return true;
-        })()
-        """
-        webView.evaluateJavaScript(closeApp) { result, _ in
+        webView.evaluateJavaScript("workspaceBack()") { result, _ in
             if result as? Bool != true, webView.canGoBack { webView.goBack() }
         }
     }
@@ -63,8 +53,6 @@ final class BrowserModel: ObservableObject {
         authenticated = false
         webView = nil
         workspaceReady = false
-        hasNativeMenu = false
-        showNativeMenu = false
         workspaceError = nil
         loading = true
         self.message = message
@@ -81,8 +69,6 @@ final class BrowserModel: ObservableObject {
         guard candidate.isAppConnection else { throw LoginVerifier.LoginError.invalidAddress }
         try CredentialStore.save(candidate)
         workspaceReady = false
-        hasNativeMenu = false
-        showNativeMenu = false
         workspaceError = nil
         loading = true
         connection = candidate
@@ -162,6 +148,8 @@ struct PrimaryButtonStyle: ButtonStyle {
 @MainActor
 struct RootView: View {
     @EnvironmentObject private var browser: BrowserModel
+    @Environment(\.scenePhase) private var phase
+    @State private var language = RegionalLanguage.current
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("liveui.onboarding.completed.v1") private var completedGuide = false
     @State private var starting = true
@@ -176,7 +164,7 @@ struct RootView: View {
             NavigationStack {
                 Group {
                     if browser.clearing {
-                        VStack(spacing: 28) { BrandMotion(); Text("Signing out…").font(.callout).foregroundStyle(.secondary) }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                        VStack(spacing: 28) { BrandMotion(); Text(localText("Signing out…", "正在退出…")).font(.callout).foregroundStyle(.secondary) }.frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else if let connection = browser.connection {
                         workspace(connection)
                     } else { ConnectionView() }
@@ -184,29 +172,29 @@ struct RootView: View {
                 .background(AppStyle.background)
                 .navigationTitle(browser.connection == nil ? "" : "Ulemi")
                 .navigationBarTitleDisplayMode(.inline)
-                .toolbar(browser.connection == nil || !browser.workspaceReady || browser.workspaceError != nil || browser.hasNativeMenu ? .hidden : .visible, for: .navigationBar)
+                .toolbar(browser.connection == nil || !browser.workspaceReady || browser.workspaceError != nil ? .hidden : .visible, for: .navigationBar)
                 .toolbar {
                     if browser.connection != nil {
                         ToolbarItem(placement: .navigationBarLeading) {
                             Button { browser.goBack() } label: { Image(systemName: "chevron.left") }
-                                .accessibilityLabel("Back")
+                                .accessibilityLabel(localText("Back", "返回"))
                         }
                         ToolbarItem(placement: .navigationBarTrailing) {
                             Menu {
                                 Text(browser.connection?.username ?? "")
-                                Button { devices = true } label: { Label("Devices & sensors", systemImage: "sensor") }
-                                Button { browser.imageTools = true } label: { Label("View images", systemImage: "photo") }
-                                Button("Permissions") { MediaAccess.openSettings() }
-                                Button { showGuide = true } label: { Label("Quick tour", systemImage: "sparkles") }
-                                Button { browser.reload() } label: { Label("Reload", systemImage: "arrow.clockwise") }
+                                Button { devices = true } label: { Label(localText("Devices & sensors", "设备与传感器"), systemImage: "sensor") }
+                                Button { browser.imageTools = true } label: { Label(localText("View images", "查看图片"), systemImage: "photo") }
+                                Button(localText("Permissions", "权限设置")) { MediaAccess.openSettings() }
+                                Button { showGuide = true } label: { Label(localText("Quick tour", "快速上手"), systemImage: "sparkles") }
+                                Button { browser.reload() } label: { Label(localText("Reload", "重新加载"), systemImage: "arrow.clockwise") }
                                 if !browser.activeDownloads.isEmpty {
-                                    Button("Cancel download", role: .destructive) { browser.cancelDownloads() }
+                                    Button(localText("Cancel download", "取消下载"), role: .destructive) { browser.cancelDownloads() }
                                 }
                                 Button(role: .destructive) { confirmLogout = true } label: {
-                                    Label("Sign out", systemImage: "rectangle.portrait.and.arrow.right")
+                                    Label(localText("Sign out", "退出登录"), systemImage: "rectangle.portrait.and.arrow.right")
                                 }
                             } label: { Image(systemName: "person.crop.circle") }
-                            .accessibilityLabel("Account")
+                            .accessibilityLabel(localText("Account", "账户"))
                         }
                     }
                 }
@@ -215,7 +203,7 @@ struct RootView: View {
                         HStack {
                             Text(message).font(.callout)
                             Spacer()
-                            Button("Dismiss") { browser.message = nil }.frame(minWidth: 44, minHeight: 44)
+                            Button(localText("Dismiss", "关闭")) { browser.message = nil }.frame(minWidth: 44, minHeight: 44)
                         }.padding(.horizontal, 16).background(.regularMaterial)
                     }
                 }
@@ -235,15 +223,15 @@ struct RootView: View {
                 .transition(.opacity)
                 .onTapGesture { finishLaunch() }
                 .accessibilityAddTraits(.isButton)
-                .accessibilityHint("Tap to continue")
+                .accessibilityHint(localText("Tap to continue", "轻点继续"))
             }
         }
         .tint(AppStyle.ink)
         .fullScreenCover(isPresented: $browser.imageTools) { ImageToolsView() }
         .alert(item: $browser.mediaPermissionIssue) { issue in
-            Alert(title: Text("Media access"), message: Text(issue.message),
-                  primaryButton: .default(Text("Open Settings"), action: MediaAccess.openSettings),
-                  secondaryButton: .cancel(Text("Not now")))
+            Alert(title: Text(localText("Media access", "媒体权限")), message: Text(issue.message),
+                  primaryButton: .default(Text(localText("Open Settings", "打开设置")), action: MediaAccess.openSettings),
+                  secondaryButton: .cancel(Text(localText("Not now", "暂不"))))
         }
         .sheet(isPresented: $devices) { DeviceAccessView(workspaceSink: browser.deviceWorkspaceSink()) }
         .sheet(item: $browser.share) { item in ShareSheet(url: item.url) }
@@ -253,20 +241,11 @@ struct RootView: View {
                 showGuide = false
             }
         }
-        .confirmationDialog("Ulemi", isPresented: $browser.showNativeMenu, titleVisibility: .visible) {
-            Button("Devices & sensors") { devices = true }
-            Button("View images") { browser.imageTools = true }
-            Button("Permissions") { MediaAccess.openSettings() }
-            Button("Back") { browser.goBack() }
-            Button("Quick tour") { showGuide = true }
-            Button("Reload") { browser.reload() }
-            if !browser.activeDownloads.isEmpty { Button("Cancel download", role: .destructive) { browser.cancelDownloads() } }
-            Button("Sign out", role: .destructive) { confirmLogout = true }
-            Button("Cancel", role: .cancel) { }
-        }
-        .confirmationDialog("Sign out?", isPresented: $confirmLogout, titleVisibility: .visible) {
-            Button("Sign out", role: .destructive) { browser.disconnect() }
-        } message: { Text("Your apps are saved. Sign in again to pick up where you left off.") }
+        .onChange(of: phase) { if $0 == .active { language = .current } }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in language = .current }
+        .confirmationDialog(localText("Sign out?", "退出登录？"), isPresented: $confirmLogout, titleVisibility: .visible) {
+            Button(localText("Sign out", "退出登录"), role: .destructive) { browser.disconnect() }
+        } message: { Text(localText("Your apps are saved. Sign in again to pick up where you left off.", "应用已经保存，重新登录后即可继续。")) }
         .onChange(of: browser.connection) { connection in
             if connection == nil { showGuide = false; devices = false }
             else if !starting && OnboardingPolicy.shouldPresent(signedIn: browser.authenticated, completed: completedGuide) { showGuide = true }
@@ -296,7 +275,7 @@ struct RootView: View {
 
     private func workspace(_ connection: Connection) -> some View {
         ZStack {
-            BrowserView(connection: connection, model: browser).id(connection.address + connection.username)
+            BrowserView(connection: connection, model: browser, language: language).id(language)
                 .opacity(browser.workspaceReady && browser.workspaceError == nil ? 1 : 0)
                 .accessibilityHidden(!browser.workspaceReady || browser.workspaceError != nil)
             if !browser.workspaceReady || browser.workspaceError != nil {
@@ -304,12 +283,12 @@ struct RootView: View {
                     if let error = browser.workspaceError {
                         BrandMark(size: 58)
                         Text(error).font(.body).multilineTextAlignment(.center)
-                        Button("Try again") { browser.reload() }.buttonStyle(PrimaryButtonStyle())
-                        Button("Back to sign in") { browser.disconnect() }.buttonStyle(SecondaryButtonStyle())
+                        Button(localText("Try again", "重试")) { browser.reload() }.buttonStyle(PrimaryButtonStyle())
+                        Button(localText("Back to sign in", "返回登录")) { browser.disconnect() }.buttonStyle(SecondaryButtonStyle())
                     } else {
                         VStack(spacing: 16) {
                             BrandMotion(size: 90, active: !showGuide)
-                            Text("Opening workspace")
+                            Text(localText("Opening workspace", "正在打开工作区"))
                                 .font(.system(size: 13, design: .monospaced))
                                 .foregroundStyle(.secondary)
                         }
@@ -325,34 +304,26 @@ struct RootView: View {
 @MainActor
 struct ConnectionView: View {
     @EnvironmentObject private var browser: BrowserModel
-    @State private var username = ""
     @State private var password = ""
     @State private var busy = false
     @State private var error: String?
     @State private var loginTask: Task<Void, Never>?
     @State private var attempt = LoginAttempt()
     @State private var devices = false
-    @FocusState private var focusedField: Field?
-    private enum Field { case username, password }
+    @FocusState private var focused: Bool
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 28) {
                 VStack(alignment: .leading, spacing: 20) {
                     HStack(spacing: 13) { BrandMark(size: 37); Text("Ulemi").font(.system(size: 21, weight: .semibold, design: .rounded)).tracking(-0.5) }.padding(.bottom, 28)
-                    Text("Make it yours.").font(.system(size: 38, weight: .semibold)).tracking(-1.5)
-                    Text("Turn an idea into something you can use.")
+                    Text(localText("Your workspace", "你的工作区")).font(.system(size: 38, weight: .semibold)).tracking(-1.5)
+                    Text(localText("Enter your workspace password to continue.", "输入工作区密码即可继续。"))
                         .font(.body).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }.padding(.bottom, 8)
                 VStack(alignment: .leading, spacing: 14) {
-                    TextField("Username", text: $username).textContentType(.username)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                        .focused($focusedField, equals: .username).submitLabel(.next)
-                        .onSubmit { focusedField = .password }
-                        .accessibilityIdentifier("login-account")
-                        .padding(18).background(.white, in: RoundedRectangle(cornerRadius: 18)).overlay(RoundedRectangle(cornerRadius: 18).stroke(AppStyle.ink.opacity(0.07), lineWidth: 1))
-                    SecureField("Password", text: $password).textContentType(.password)
-                        .focused($focusedField, equals: .password).submitLabel(.go)
+                    SecureField(localText("Password", "工作区密码"), text: $password).textContentType(.password)
+                        .focused($focused).submitLabel(.go)
                         .onSubmit { signIn() }
                         .accessibilityIdentifier("login-password")
                         .padding(18).background(.white, in: RoundedRectangle(cornerRadius: 18)).overlay(RoundedRectangle(cornerRadius: 18).stroke(AppStyle.ink.opacity(0.07), lineWidth: 1))
@@ -365,18 +336,14 @@ struct ConnectionView: View {
                     Button { signIn() } label: {
                         HStack(spacing: 10) {
                             if busy { ProgressView().tint(.white) }
-                            Text(busy ? "Signing in…" : "Sign in")
+                            Text(busy ? localText("Signing in…", "正在登录…") : localText("Sign in", "登录"))
                         }
                     }.buttonStyle(PrimaryButtonStyle())
-                        .disabled(busy || username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty)
+                        .disabled(busy || password.isEmpty)
                         .accessibilityIdentifier("login-submit")
-                    Button("Devices & sensors") { devices = true }.frame(minHeight: 44)
-                    Button("View images") { browser.imageTools = true }.frame(minHeight: 44)
-                    if busy { Button("Cancel") { cancelLogin() }.frame(minHeight: 44) }
-                    else {
-                        Link("Join the waitlist", destination: URL(string: "https://docs.google.com/forms/d/e/1FAIpQLSckrULbwm5t1j0UiV7KwVIUwq2-qsMnI4pkikL7Ii1J6K55QA/viewform")!)
-                            .font(.callout).frame(minHeight: 44)
-                    }
+                    Button(localText("Devices & sensors", "设备与传感器")) { devices = true }.frame(minHeight: 44)
+                    Button(localText("View images", "查看图片")) { browser.imageTools = true }.frame(minHeight: 44)
+                    if busy { Button(localText("Cancel", "取消")) { cancelLogin() }.frame(minHeight: 44) }
                 }
             }.padding(.horizontal, 28).padding(.top, 48).padding(.bottom, 28)
                 .frame(maxWidth: 440).frame(maxWidth: .infinity)
@@ -394,13 +361,11 @@ struct ConnectionView: View {
         busy = false
     }
     private func signIn() {
-        guard !busy, !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !password.isEmpty else { return }
-        focusedField = nil
+        guard !busy, !password.isEmpty else { return }
+        focused = false
         busy = true; error = nil; browser.message = nil
         let ticket = attempt.begin()
-        let candidate = Connection(address: Connection.defaultAddress,
-                                   username: username.trimmingCharacters(in: .whitespacesAndNewlines),
-                                   password: password, realm: "LiveUIAgent")
+        let candidate = Connection.personal(password: password)
         loginTask = Task {
             do {
                 try await LoginVerifier(connection: candidate).verify()
@@ -411,7 +376,7 @@ struct ConnectionView: View {
             } catch {
                 guard !Task.isCancelled, attempt.isCurrent(ticket) else { return }
                 if error is CredentialStore.StoreError {
-                    self.error = "Your sign-in could not be saved securely. Unlock your device and try again."
+                    self.error = localText("Your sign-in could not be saved securely. Unlock your device and try again.", "无法安全保存登录信息。请解锁设备后重试。")
                 } else { self.error = LoginFeedback.message(for: error) }
             }
             guard attempt.isCurrent(ticket) else { return }
@@ -461,16 +426,16 @@ struct OnboardingView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var page = 0
     private let pages: [(icon: String, title: String, body: String)] = [
-        ("text.bubble", "Start with an idea.", "Describe what you need. Plan a trip, organize your day, or explore your data."),
-        ("slider.horizontal.3", "Shape it as you go.", "Keep the conversation going. Change the content, tools, and layout as your needs evolve."),
-        ("square.grid.2x2", "Pick up where you left off.", "Your apps stay in your workspace. Open one whenever you want to continue.")
+        ("text.bubble", localText("Start with an idea.", "从一个想法开始。"), localText("Describe what you need. Plan a trip, organize your day, or explore your data.", "说说你想做什么，比如规划旅程、安排一天的日程，或分析数据。")),
+        ("slider.horizontal.3", localText("Shape it as you go.", "边用边调整。"), localText("Keep the conversation going. Change the content, tools, and layout as your needs evolve.", "继续对话，随时调整内容、工具和布局。")),
+        ("square.grid.2x2", localText("Pick up where you left off.", "随时回来继续。"), localText("Your apps stay in your workspace. Open one whenever you want to continue.", "应用会保存在工作区，打开就能继续使用。"))
     ]
     var body: some View {
         VStack(spacing: 0) {
             HStack {
                 Text("Ulemi").font(.headline)
                 Spacer()
-                Button("Skip") { finish() }.frame(minWidth: 44, minHeight: 44)
+                Button(localText("Skip", "跳过")) { finish() }.frame(minWidth: 44, minHeight: 44)
                     .accessibilityIdentifier("guide-skip")
             }.padding(.horizontal, 24)
             TabView(selection: $page) {
@@ -492,12 +457,12 @@ struct OnboardingView: View {
                         Capsule().fill(index == page ? AppStyle.ink : Color.gray.opacity(0.25))
                             .frame(width: index == page ? 24 : 7, height: 7)
                     }
-                }.accessibilityElement(children: .ignore).accessibilityLabel("Step \(page + 1) of 3")
+                }.accessibilityElement(children: .ignore).accessibilityLabel(localText("Step \(page + 1) of 3", "共 3 步，第 \(page + 1) 步"))
                     .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: page)
                 Button {
                     if page == pages.count - 1 { finish() }
                     else { withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) { page += 1 } }
-                } label: { Text(page == pages.count - 1 ? "Get started" : "Continue") }
+                } label: { Text(page == pages.count - 1 ? localText("Get started", "开始使用") : localText("Continue", "继续")) }
                     .buttonStyle(PrimaryButtonStyle()).accessibilityIdentifier("guide-next")
             }.padding(.horizontal, 28).padding(.vertical, 24).frame(maxWidth: 440)
         }

@@ -6,16 +6,17 @@ import AVFoundation
 struct BrowserView: UIViewRepresentable {
     let connection: Connection
     @ObservedObject var model: BrowserModel
+    let language: RegionalLanguage
     func makeCoordinator() -> Coordinator { Coordinator(connection: connection, model: model) }
-    func makeUIView(context: Context) -> WKWebView {
+    static func configuration(language: RegionalLanguage) -> WKWebViewConfiguration {
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = .default()
-        config.processPool = WKProcessPool()
         config.allowsInlineMediaPlayback = true
-        config.applicationNameForUserAgent = "UlemiMobile/1"
-        config.userContentController.addUserScript(WKUserScript(source: "document.addEventListener('DOMContentLoaded',()=>{document.documentElement.dataset.ulemiShell='true'})", injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        config.mediaTypesRequiringUserActionForPlayback = [.audio]
-        let webView = WKWebView(frame: .zero, configuration: config)
+        config.applicationNameForUserAgent = language.userAgent
+        config.mediaTypesRequiringUserActionForPlayback = []
+        return config
+    }
+    func makeUIView(context: Context) -> WKWebView {
+        let webView = WKWebView(frame: .zero, configuration: Self.configuration(language: language))
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = true
@@ -54,7 +55,7 @@ struct BrowserView: UIViewRepresentable {
                 if challenge.previousFailureCount > 0, connection.accepts(host: space.host, port: space.port,
                     protocolName: space.protocol, realm: space.realm, method: space.authenticationMethod, failures: 0),
                    model.connection == connection, model.webView === activeWebView {
-                    model.disconnect(message: "Your session has expired. Please sign in again.")
+                    model.disconnect(message: localText("Your session has expired. Please sign in again.", "登录已过期，请重新登录。"))
                 }
             }
         }
@@ -88,7 +89,7 @@ struct BrowserView: UIViewRepresentable {
             decisionHandler(.cancel)
             if action.navigationType == .linkActivated, ["https", "http", "mailto", "tel"].contains(url.scheme ?? "") {
                 UIApplication.shared.open(url)
-            } else { model.message = "This page could not be opened. Go back and try again." }
+            } else { model.message = localText("This page could not be opened. Go back and try again.", "无法打开页面，请返回后重试。") }
         }
         func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
                      decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
@@ -96,10 +97,10 @@ struct BrowserView: UIViewRepresentable {
                 decisionHandler(.cancel)
                 guard model.connection == connection, model.webView === webView else { return }
                 if http.statusCode == 401 || http.statusCode == 403 {
-                    model.disconnect(message: "Your session has expired. Please sign in again.")
+                    model.disconnect(message: localText("Your session has expired. Please sign in again.", "登录已过期，请重新登录。"))
                 } else {
                     model.loading = false
-                    model.workspaceError = "Your workspace could not be opened. Please try again."
+                    model.workspaceError = localText("Your workspace could not be opened. Please try again.", "无法打开工作区，请重试。")
                 }
                 return
             }
@@ -119,15 +120,15 @@ struct BrowserView: UIViewRepresentable {
         private func awaitWorkspace(_ webView: WKWebView, ticket: Int, attempt: Int) {
             guard model.connection == connection, model.webView === webView,
                   ticket == navigationTicket, model.workspaceError == nil else { return }
-            webView.evaluateJavaScript("({ready:[...document.querySelectorAll('textarea')].some(e=>e.getClientRects().length),menu:[...document.querySelectorAll('[data-ulemi-native-menu=\"true\"]')].some(e=>e.getClientRects().length&&getComputedStyle(e).visibility!=='hidden'&&getComputedStyle(e).pointerEvents!=='none')})") { [weak self, weak webView] result, _ in
+            let probe = "document.querySelector('#goal') instanceof HTMLTextAreaElement && typeof askDesk === 'function' && typeof workspaceBack === 'function'"
+            webView.evaluateJavaScript(probe) { [weak self, weak webView] result, _ in
                 guard let self, let webView, self.model.connection == self.connection,
                       self.model.webView === webView, ticket == self.navigationTicket,
                       self.model.workspaceError == nil else { return }
-                if let state = result as? [String: Bool], state["ready"] == true {
-                    self.model.hasNativeMenu = state["menu"] == true
+                if result as? Bool == true {
                     self.model.loading = false; self.model.workspaceReady = true; self.model.authenticated = true
                 } else if attempt >= 60 {
-                    self.model.loading = false; self.model.workspaceError = "This is taking longer than expected. Please try again."
+                    self.model.loading = false; self.model.workspaceError = localText("This is taking longer than expected. Please try again.", "加载时间过长，请重试。")
                 } else {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self, weak webView] in
                         if let webView { self?.awaitWorkspace(webView, ticket: ticket, attempt: attempt + 1) }
@@ -140,11 +141,11 @@ struct BrowserView: UIViewRepresentable {
         private func failed(_ error: Error, _ webView: WKWebView) {
             guard model.connection == connection, model.webView === webView, (error as NSError).code != NSURLErrorCancelled else { return }
             model.loading = false
-            model.workspaceError = "Connection lost. Check your network and try again."
+            model.workspaceError = localText("Connection lost. Check your network and try again.", "连接已断开。请检查网络后重试。")
         }
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
             guard model.connection == connection, model.webView === webView else { return }
-            model.loading = false; model.workspaceError = "This page stopped responding. Please reload."
+            model.loading = false; model.workspaceError = localText("This page stopped responding. Please reload.", "页面已停止响应，请重新加载。")
         }
         func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) { download.delegate = self; model.activeDownloads[ObjectIdentifier(download)] = download }
         func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) { download.delegate = self; model.activeDownloads[ObjectIdentifier(download)] = download }
@@ -152,7 +153,7 @@ struct BrowserView: UIViewRepresentable {
                       completionHandler: @escaping (URL?) -> Void) {
             guard response.expectedContentLength <= 32 * 1024 * 1024 else {
                 model.activeDownloads.removeValue(forKey: ObjectIdentifier(download))
-                model.message = "This file is over 32 MB. Download it in your browser."
+                model.message = localText("This file is over 32 MB. Download it in your browser.", "文件超过 32 MB，请在浏览器中下载。")
                 completionHandler(nil)
                 return
             }
@@ -164,7 +165,7 @@ struct BrowserView: UIViewRepresentable {
                 let target = directory.appendingPathComponent(name.isEmpty || name == "." || name == ".." ? "download" : name)
                 model.downloads[ObjectIdentifier(download)] = target
                 completionHandler(target)
-            } catch { model.message = "The file could not be saved."; completionHandler(nil) }
+            } catch { model.message = localText("The file could not be saved.", "文件保存失败。"); completionHandler(nil) }
         }
         func downloadDidFinish(_ download: WKDownload) {
             model.activeDownloads.removeValue(forKey: ObjectIdentifier(download))
@@ -175,7 +176,7 @@ struct BrowserView: UIViewRepresentable {
             model.activeDownloads.removeValue(forKey: ObjectIdentifier(download))
             guard model.connection == connection else { return }
             if let url = model.downloads.removeValue(forKey: ObjectIdentifier(download)) { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-            model.message = "The download did not finish. Please try again."
+            model.message = localText("The download did not finish. Please try again.", "下载未完成，请重试。")
         }
         func download(_ download: WKDownload, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                       decisionHandler: @escaping (WKDownload.RedirectPolicy) -> Void) {
@@ -200,7 +201,7 @@ struct BrowserView: UIViewRepresentable {
             }
             guard isCurrent() else {
                 if model.connection == connection, model.webView === webView {
-                    model.message = "Camera and microphone require the signed-in workspace. External or isolated pages cannot use its permissions."
+                    model.message = localText("Camera and microphone require the signed-in workspace. External or isolated pages cannot use its permissions.", "请在已登录的工作区使用相机和麦克风。外部或隔离页面没有这些权限。")
                 }
                 decisionHandler(.deny); return
             }
@@ -224,7 +225,7 @@ struct BrowserView: UIViewRepresentable {
                     // signed-in origin can now capture without a second site popup.
                     decisionHandler(.grant)
                 } else {
-                    model.mediaPermissionIssue = .init(message: "Camera or microphone access is off. Allow the requested access in Settings, then try the action again.")
+                    model.mediaPermissionIssue = .init(message: localText("Camera or microphone access is off. Allow the requested access in Settings, then try the action again.", "相机或麦克风权限已关闭。请在设置中允许访问后重试。"))
                     decisionHandler(.deny)
                 }
             }
@@ -238,29 +239,22 @@ struct BrowserView: UIViewRepresentable {
         func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
                      initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
             let alert = UIAlertController(title: "Ulemi", message: message, preferredStyle: .alert)
-            alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler() })
+            alert.addAction(UIAlertAction(title: localText("OK", "确定"), style: .default) { _ in completionHandler() })
             present(alert, fallback: completionHandler)
         }
         func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
                      initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
             let alert = UIAlertController(title: "Ulemi", message: message, preferredStyle: .alert)
-            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in completionHandler(false) })
-            alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler(true) })
+            alert.addAction(UIAlertAction(title: localText("Cancel", "取消"), style: .cancel) { _ in completionHandler(false) })
+            alert.addAction(UIAlertAction(title: localText("OK", "确定"), style: .default) { _ in completionHandler(true) })
             present(alert) { completionHandler(false) }
         }
         func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?,
                      initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (String?) -> Void) {
-            if prompt == "__ulemi_menu_v1__" {
-                if frame.isMainFrame, let url = frame.request.url, connection.contains(url),
-                   model.connection == connection, model.webView === webView {
-                    model.showNativeMenu = true
-                }
-                completionHandler(nil); return
-            }
             let alert = UIAlertController(title: "Ulemi", message: prompt, preferredStyle: .alert)
             alert.addTextField { $0.text = defaultText }
-            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in completionHandler(nil) })
-            alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler(alert.textFields?.first?.text) })
+            alert.addAction(UIAlertAction(title: localText("Cancel", "取消"), style: .cancel) { _ in completionHandler(nil) })
+            alert.addAction(UIAlertAction(title: localText("OK", "确定"), style: .default) { _ in completionHandler(alert.textFields?.first?.text) })
             present(alert) { completionHandler(nil) }
         }
     }

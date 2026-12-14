@@ -3,7 +3,7 @@ import WebKit
 @testable import LiveUI
 
 final class ConnectionPolicyTests: XCTestCase {
-    private let connection = Connection(address: "https://liveui.example/liveui/", username: "user", password: "secret", realm: "LiveUIAgent")
+    private let connection = Connection(address: "https://liveui.example/liveui/", username: "user", password: "secret", realm: "Ulemi")
     func testRejectsCleartextAndURLCredentials() {
         for address in ["http://liveui.example/liveui/", "https://" + "user:secret" + "@liveui.example/", "https://liveui.example/?token=secret", "https://liveui.example/#secret", "file:///tmp/index.html"] {
             XCTAssertNil(Connection.validURL(address))
@@ -17,7 +17,7 @@ final class ConnectionPolicyTests: XCTestCase {
         }
     }
     func testExactAuthenticationScopeAndSingleAttempt() {
-        func accepts(_ host: String = "liveui.example", _ port: Int = 443, _ scheme: String = "https", _ realm: String = "LiveUIAgent", _ method: String = NSURLAuthenticationMethodHTTPBasic, _ failures: Int = 0) -> Bool {
+        func accepts(_ host: String = "liveui.example", _ port: Int = 443, _ scheme: String = "https", _ realm: String = "Ulemi", _ method: String = NSURLAuthenticationMethodHTTPBasic, _ failures: Int = 0) -> Bool {
             connection.accepts(host: host, port: port, protocolName: scheme, realm: realm, method: method, failures: failures)
         }
         XCTAssertTrue(accepts())
@@ -25,8 +25,8 @@ final class ConnectionPolicyTests: XCTestCase {
         XCTAssertFalse(accepts("liveui.example", 8443))
         XCTAssertFalse(accepts("liveui.example", 443, "http"))
         XCTAssertFalse(accepts("liveui.example", 443, "https", "other"))
-        XCTAssertFalse(accepts("liveui.example", 443, "https", "LiveUIAgent", NSURLAuthenticationMethodServerTrust))
-        XCTAssertFalse(accepts("liveui.example", 443, "https", "LiveUIAgent", NSURLAuthenticationMethodHTTPBasic, 1))
+        XCTAssertFalse(accepts("liveui.example", 443, "https", "Ulemi", NSURLAuthenticationMethodServerTrust))
+        XCTAssertFalse(accepts("liveui.example", 443, "https", "Ulemi", NSURLAuthenticationMethodHTTPBasic, 1))
     }
 }
 
@@ -57,46 +57,99 @@ final class OnboardingPolicyTests: XCTestCase {
         attempt.cancel()
         XCTAssertFalse(attempt.isCurrent(next))
     }
-    func testRejectsSavedCustomEndpointRatherThanMovingCredentials() {
-        XCTAssertTrue(Connection(address: Connection.defaultAddress, username: "u", password: "p", realm: "LiveUIAgent").isAppConnection)
-        for address in ["https://other.example/liveui/", "https://liveui.stonezhang.com:8443/liveui/", "https://liveui.stonezhang.com/intern/"] {
-            XCTAssertFalse(Connection(address: address, username: "u", password: "p", realm: "LiveUIAgent").isAppConnection)
+    func testPrivateWorkspaceOnly() {
+        let connection = Connection.personal(password: "fixture")
+        XCTAssertTrue(connection.isAppConnection)
+        XCTAssertEqual(connection.url?.absoluteString, "https://ulemi.pages.dev/")
+        XCTAssertTrue(connection.accepts(host: "ulemi.pages.dev", port: 443, protocolName: "https",
+                                         realm: "Ulemi", method: NSURLAuthenticationMethodHTTPBasic, failures: 0))
+        XCTAssertFalse(connection.contains(URL(string: "https://app.ulemi.stonezhang.com/")!))
+        XCTAssertFalse(Connection(address: Connection.defaultAddress, username: "other", password: "fixture", realm: "Ulemi").isAppConnection)
+    }
+    func testLanguageUsesPhoneRegionOrTimeZone() {
+        for tag in ["yue", "zh-Hant", "en-HK", "en-CN"] {
+            XCTAssertEqual(RegionalLanguage.resolve(preferred: tag, region: "US", zone: "UTC"), .zh)
         }
+        for zone in ["Asia/Shanghai", "Asia/Urumqi", "Asia/Hong_Kong", "Asia/Taipei"] {
+            XCTAssertEqual(RegionalLanguage.resolve(preferred: "en-US", region: "US", zone: zone), .zh)
+        }
+        XCTAssertEqual(RegionalLanguage.resolve(preferred: "en-US", region: "MO", zone: "UTC"), .zh)
+        XCTAssertEqual(RegionalLanguage.resolve(preferred: "ja-JP", region: "JP", zone: "Asia/Tokyo"), .en)
     }
     func testFriendlyErrorsDistinguishCredentialsFromNetwork() {
-        XCTAssertEqual(LoginFeedback.message(for: AppLoginFailure.credentials), "Check your username and password, then try again.")
-        XCTAssertEqual(LoginFeedback.message(for: URLError(.notConnectedToInternet)), "Check your connection and try again.")
-        XCTAssertEqual(LoginFeedback.message(for: URLError(.timedOut)), "Check your connection and try again.")
-        XCTAssertEqual(LoginFeedback.message(for: NSError(domain: "private-backend-url", code: 503)), "Unable to sign in right now. Please try again.")
+        XCTAssertTrue(LoginFeedback.message(for: AppLoginFailure.credentials).contains(localText("workspace password", "工作区密码")))
+        let offline = LoginFeedback.message(for: URLError(.notConnectedToInternet))
+        XCTAssertTrue(offline.contains(localText("connection", "网络")))
+        XCTAssertEqual(LoginFeedback.message(for: URLError(.timedOut)), offline)
+        XCTAssertFalse(LoginFeedback.message(for: NSError(domain: "private-backend-url", code: 503)).contains("private-backend-url"))
     }
 }
 
 @MainActor
 final class WorkspacePresentationTests: XCTestCase {
-    func testRenderedWorkspaceOwnsTheOnlyHeader() async throws {
-        let connection = Connection(address: "https://liveui.example/liveui/", username: "fixture", password: "fixture", realm: "LiveUIAgent")
-        let model = BrowserModel()
-        model.connection = connection
-        let page = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 640))
-        let coordinator = BrowserView.Coordinator(connection: connection, model: model)
-        model.webView = page; coordinator.activeWebView = page; page.navigationDelegate = coordinator
-        page.loadHTMLString("<meta name='viewport' content='width=device-width'><button data-ulemi-native-menu='true'>Account</button><textarea>Saved draft</textarea>", baseURL: connection.url)
-        for _ in 0..<100 { if model.workspaceReady { break }; try await Task.sleep(nanoseconds: 100_000_000) }
-        XCTAssertTrue(model.workspaceReady)
-        XCTAssertTrue(model.hasNativeMenu)
-        XCTAssertFalse(model.loading)
-        XCTAssertNil(model.workspaceError)
-        page.stopLoading(); page.navigationDelegate = nil
+    private func loadShell() throws -> String {
+        func asset(_ name: String, _ type: String) throws -> String {
+            let path = try XCTUnwrap(Bundle(for: WorkspacePresentationTests.self).url(forResource: name, withExtension: type))
+            return try String(contentsOf: path, encoding: .utf8)
+        }
+        let shell = try asset("index", "html").components(separatedBy: "\n").filter {
+            !$0.contains("<link ") && !$0.contains("<script ")
+        }.joined(separator: "\n")
+        let scripts = try ["studio", "hub", "app"].map { "<script>" + (try asset($0, "js")) + "</script>" }
+        // The real client runs in an isolated web store with no server or user account.
+        let services = """
+        <script>
+        window.EventSource = class { close() {} };
+        window.fetch = async url => {
+          const result = url.startsWith('/api/apps?') ? {apps:[]} : [];
+          return new Response(JSON.stringify(result), {headers:{'Content-Type':'application/json'}});
+        };
+        </script>
+        """
+        return shell.replacingOccurrences(of: "</body>", with: services + scripts.joined() + "</body>")
     }
-    func testLegacyWorkspaceRetainsNativeAccountAccess() async throws {
-        let connection = Connection(address: "https://liveui.example/liveui/", username: "fixture", password: "fixture", realm: "LiveUIAgent")
-        let model = BrowserModel(); model.connection = connection
-        let page = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 700))
-        let coordinator = BrowserView.Coordinator(connection: connection, model: model)
-        model.webView = page; coordinator.activeWebView = page; page.navigationDelegate = coordinator
-        page.loadHTMLString("<button data-ulemi-native-menu='true' style='display:none'>Hidden account</button><textarea>Legacy workspace</textarea>", baseURL: connection.url)
-        for _ in 0..<100 { if model.workspaceReady { break }; try await Task.sleep(nanoseconds: 100_000_000) }
-        XCTAssertTrue(model.workspaceReady); XCTAssertFalse(model.hasNativeMenu)
-        page.stopLoading(); page.navigationDelegate = nil
+
+    private func evaluate(_ expression: String, in page: WKWebView) async throws -> Any {
+        try await withCheckedThrowingContinuation { continuation in
+            page.evaluateJavaScript(expression) { result, error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume(returning: result ?? NSNull()) }
+            }
+        }
+    }
+
+    func testWorkspaceBootsWithDeviceLanguageAndUsesRealBackAction() async throws {
+        let shell = try loadShell()
+        for language in [RegionalLanguage.zh, .en] {
+            let connection = Connection(address: "https://fixture.invalid/", username: "fixture", password: "fixture", realm: "Ulemi")
+            let model = BrowserModel()
+            model.connection = connection
+            let config = BrowserView.configuration(language: language)
+            config.websiteDataStore = .nonPersistent()
+            XCTAssertTrue(config.allowsInlineMediaPlayback)
+            XCTAssertTrue(config.mediaTypesRequiringUserActionForPlayback.isEmpty)
+            let page = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 700), configuration: config)
+            let coordinator = BrowserView.Coordinator(connection: connection, model: model)
+            model.webView = page; coordinator.activeWebView = page; page.navigationDelegate = coordinator
+            defer { page.stopLoading(); page.navigationDelegate = nil }
+            page.loadHTMLString(shell, baseURL: connection.url)
+            for _ in 0..<450 {
+                if model.workspaceReady || model.workspaceError != nil { break }
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+            XCTAssertNil(model.workspaceError)
+            XCTAssertTrue(model.workspaceReady)
+            let result = try await evaluate("""
+            (() => {
+              document.querySelector('#menu').click();
+              return [document.documentElement.lang, navigator.userAgent.includes('\(language.userAgent)') ? 'native' : 'missing',
+                      document.querySelector('#menu-panel').hidden ? 'hidden' : 'open'];
+            })()
+            """, in: page)
+            XCTAssertEqual(result as? [String], [language == .zh ? "zh-CN" : "en", "native", "open"])
+            model.goBack()
+            let hidden = try await evaluate("document.querySelector('#menu-panel').hidden", in: page)
+            XCTAssertEqual(hidden as? Bool, true)
+        }
     }
 }

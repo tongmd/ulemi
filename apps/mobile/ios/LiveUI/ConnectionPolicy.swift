@@ -1,7 +1,11 @@
 import Foundation
 
 struct Connection: Codable, Equatable {
-    static let defaultAddress = "https://liveui.stonezhang.com/liveui/"
+    static let defaultAddress = "https://ulemi.pages.dev/"
+    static func personal(password: String) -> Connection {
+        Connection(address: defaultAddress, username: "stone", password: password, realm: "Ulemi")
+    }
+
     let address: String
     let username: String
     let password: String
@@ -34,10 +38,36 @@ struct Connection: Codable, Equatable {
     var credential: URLCredential { URLCredential(user: username, password: password, persistence: .none) }
 }
 
-// A saved custom endpoint must never silently receive a new app login or migrate
-// credentials to a different host. The distributed app has one fixed entry point.
 extension Connection {
-    var isAppConnection: Bool { address == Self.defaultAddress && realm == "LiveUIAgent" }
+    var isAppConnection: Bool { self == .personal(password: password) }
+}
+
+enum RegionalLanguage: String {
+    case zh, en
+
+    static var current: Self {
+        resolve(preferred: Locale.preferredLanguages.first ?? "en",
+                region: Locale.autoupdatingCurrent.region?.identifier,
+                zone: TimeZone.autoupdatingCurrent.identifier)
+    }
+
+    static func resolve(preferred: String, region: String?, zone: String) -> Self {
+        let language = Locale(identifier: preferred)
+        let chineseRegions = ["CN", "HK", "MO", "TW"]
+        let chineseZones = ["Asia/Shanghai", "Asia/Chongqing", "Asia/Urumqi", "Asia/Harbin",
+                            "Asia/Hong_Kong", "Asia/Macau", "Asia/Taipei"]
+        if ["zh", "yue"].contains(language.language.languageCode?.identifier ?? "")
+            || chineseRegions.contains(region ?? "")
+            || chineseRegions.contains(language.region?.identifier ?? "")
+            || chineseZones.contains(zone) { return .zh }
+        return .en
+    }
+
+    var userAgent: String { "UlemiMobile/1 UlemiLocale/\(rawValue)" }
+}
+
+func localText(_ english: String, _ chinese: String) -> String {
+    RegionalLanguage.current == .zh ? chinese : english
 }
 
 enum OnboardingPolicy {
@@ -58,20 +88,20 @@ enum LoginFeedback {
     static func message(for error: Error) -> String {
         if let failure = error as? AppLoginFailure {
             switch failure {
-            case .credentials: return "Check your username and password, then try again."
-            case .unavailable: return "Unable to sign in right now. Please try again."
+            case .credentials: return localText("Check your workspace password, then try again.", "请检查工作区密码后重试。")
+            case .unavailable: return localText("Unable to sign in right now. Please try again.", "暂时无法登录，请稍后重试。")
             }
         }
         let code = (error as NSError).code
         if (error as NSError).domain == NSURLErrorDomain {
             if code == NSURLErrorUserAuthenticationRequired || code == NSURLErrorUserCancelledAuthentication {
-                return "Check your username and password, then try again."
+                return localText("Check your workspace password, then try again.", "请检查工作区密码后重试。")
             }
             if [NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost, NSURLErrorCannotConnectToHost,
                 NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed, NSURLErrorTimedOut].contains(code) {
-                return "Check your connection and try again."
+                return localText("Check your connection and try again.", "请检查网络连接后重试。")
             }
         }
-        return "Unable to sign in right now. Please try again."
+        return localText("Unable to sign in right now. Please try again.", "暂时无法登录，请稍后重试。")
     }
 }

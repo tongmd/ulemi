@@ -84,11 +84,8 @@ enum DeviceWorkspaceTransfer {
           const receipts = window.__ulemiDeviceObservationReceipts ||= Object.create(null);
           if (receipts[requestID]?.ok || receipts[requestID]?.pending) return receipts[requestID];
           const visible = node => node && node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden' && getComputedStyle(node).display !== 'none';
-          const sheet = [...document.querySelectorAll('.app-sheet')].reverse().find(visible);
-          const scope = sheet || document;
-          const selectors = sheet ? '.ulemi-native-compose textarea, .rich-workspace-request textarea, .complete-app-edit textarea' : '.liveui-composer textarea';
-          const input = [...scope.querySelectorAll(selectors)].find(node => visible(node) && !node.disabled && !node.readOnly);
-          if (!input) return {ok:false, requestID, message:'Open the instruction field in your current app, then try again.'};
+          const input = document.querySelector('textarea#goal');
+          if (!visible(input) || input.disabled || input.readOnly || document.querySelector('dialog[open]')) return {ok:false, requestID, message:document.documentElement.lang.startsWith('zh')?'请打开当前应用的输入框后重试。':'Open the instruction field in your current app, then try again.'};
           if (receipts[requestID]?.ok === false && input.value.includes(text)) {
             const receipt = {ok:true, requestID, appendedCharacters:text.length, draftCharacters:input.value.length};
             receipts[requestID] = receipt;
@@ -96,13 +93,13 @@ enum DeviceWorkspaceTransfer {
           }
           const old = input.value;
           const next = old + (old ? '\\n\\n' : '') + text;
-          if (input.maxLength >= 0 && next.length > input.maxLength) return {ok:false, requestID, message:'Your draft is too long for these observations. Shorten it and try again.'};
+          if (input.maxLength >= 0 && next.length > input.maxLength) return {ok:false, requestID, message:document.documentElement.lang.startsWith('zh')?'草稿过长，请缩短内容后重新添加读数。':'Your draft is too long for these observations. Shorten it and try again.'};
           const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
           setter.call(input, next);
           input.dispatchEvent(new Event('input', {bubbles:true}));
           receipts[requestID] = {pending:true, requestID};
           requestAnimationFrame(() => requestAnimationFrame(() => {
-            if (!input.isConnected || !input.value.startsWith(next)) { receipts[requestID] = {ok:false, requestID, message:'The instruction field changed before it accepted the observations. Please try again.'}; return; }
+            if (!input.isConnected || !input.value.startsWith(next)) { receipts[requestID] = {ok:false, requestID, message:document.documentElement.lang.startsWith('zh')?'输入框已切换，请重新添加读数。':'The instruction field changed before it accepted the observations. Please try again.'}; return; }
             const receipt = {ok:true, requestID, appendedCharacters:text.length, draftCharacters:input.value.length};
             receipts[requestID] = receipt;
             const keys = Object.keys(receipts); if (keys.length > 50) delete receipts[keys[0]];

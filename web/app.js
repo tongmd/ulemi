@@ -2,6 +2,7 @@
 const $ = selector => document.querySelector(selector);
 const strings = {
   zh: {
+    language:'语言',automatic:'跟随地区',menu:'菜单',close:'关闭',
     welcome:'你的应用从这里开始', intro:'提个问题、开始任务，或创建一个应用。', apps:'我的应用', archiveTitle:'已归档', expand:'放大', shrink:'还原', library:'已归档', gallery:'桌面', memory:'记忆', search:'搜索应用', manage:'管理', activity:'记录', send:'发送',
     placeholder:'问问题、交代任务，或创建应用',closeDesk:'关闭问答',followup:'继续追问', none:'没有找到应用',
     agent:'助手', ask:'让助手操作当前应用', revise:'修改', change:'描述你想修改的界面或功能',
@@ -15,6 +16,7 @@ const strings = {
     unsaved:'无法保存修改', saved:'已保存', requestFailed:'请求失败', proseError:'应用生成失败。'
   },
   en: {
+    language:'Language',automatic:'Automatic',menu:'Menu',close:'Close',
     welcome:'Your apps start here', intro:'Ask a question, start a task, or build an app.', apps:'My apps', archiveTitle:'Archive', expand:'Expand', shrink:'Restore size', library:'Archive', gallery:'Desktop', memory:'Memory', search:'Search apps', manage:'Manage', activity:'Activity', send:'Send',
     placeholder:'Ask a question, start a task, or build an app',closeDesk:'Close conversation',followup:'Continue conversation', none:'No apps found',
     agent:'Agent', ask:'Ask a question or give your agent a task', revise:'Edit', change:'Describe what you want to change',
@@ -32,7 +34,7 @@ Object.assign(strings.zh,{
   copy:'复制',copied:'已复制',copyFailed:'复制失败',
   read_app:'读取应用',search_records:'搜索记录',list_schedules:'查看定时任务',list_versions:'查看版本历史',
   create_app:'创建应用',open_app:'打开应用',modify_app:'修改应用',operate_app:'操作应用',remove_app:'删除应用',
-  search_sources:'检索来源',read_article:'读取正文',web_search:'搜索网页',get_weather:'查询天气',github_repo:'查询 GitHub 仓库',exchange_rate:'查询汇率',search_papers:'检索论文',
+  inputs:'读取表单',search_sources:'检索来源',read_article:'读取正文',web_search:'搜索网页',get_weather:'查询天气',github_repo:'查询 GitHub 仓库',exchange_rate:'查询汇率',search_papers:'检索论文',
   calculate:'计算',statistics:'统计分析',convert_units:'单位换算',format_json:'格式化 JSON',encode_text:'文本编解码',
   open:'已打开',minimize:'最小化',stop:'停止',running:'正在执行',thinking:'思考中',queued:'等待中',commit:'正在保存',run_action:'执行动作',
   conflicts:'解决编辑冲突',compare:'本地修改已保留。选择要使用的内容。',localValue:'本地',serverValue:'服务端',mine:'保留我的',remote:'使用服务端',changed:'应用版本已变更，请重新确认。',
@@ -44,7 +46,7 @@ Object.assign(strings.en,{
   copy:'Copy',copied:'Copied',copyFailed:'Copy failed',
   read_app:'Read app',search_records:'Search records',list_schedules:'List schedules',list_versions:'List versions',
   create_app:'Create app',open_app:'Open app',modify_app:'Edit app',operate_app:'Operate app',remove_app:'Delete app',
-  search_sources:'Find sources',read_article:'Read article',web_search:'Search the web',get_weather:'Check weather',github_repo:'Look up GitHub repository',exchange_rate:'Check exchange rate',search_papers:'Search papers',
+  inputs:'Read fields',search_sources:'Find sources',read_article:'Read article',web_search:'Search the web',get_weather:'Check weather',github_repo:'Look up GitHub repository',exchange_rate:'Check exchange rate',search_papers:'Search papers',
   calculate:'Calculate',statistics:'Statistics',convert_units:'Convert units',format_json:'Format JSON',encode_text:'Encode or decode text',
   open:'Open',minimize:'Minimize',stop:'Stop',running:'Running',thinking:'Thinking',queued:'Queued',commit:'Saving',run_action:'Run action',
   conflicts:'Review edits',compare:'Your draft is safe. Choose which value to keep.',localValue:'Local',serverValue:'Server',mine:'Keep mine',remote:'Use server value',changed:'The app has changed. Confirm the new version first.',
@@ -52,8 +54,19 @@ Object.assign(strings.en,{
   schedules:'Schedules',frequency:'Frequency',first:'First run',next:'Next',last:'Last',paused:'Paused',pause:'Pause',resume:'Resume',minute:'Every minute',hour:'Hourly',day:'Daily',week:'Weekly',schedule:'Add schedule',confirmSchedule:'Allow these recurring actions?',future:'Choose a future time',removeSchedule:'Delete this schedule? In-progress tasks will continue.',noActions:'No eligible actions. Use Edit to add an action that can run without a live selection.',
   action:'App actions',unknown:'Unknown action',permissions:'Tools',selected:'Read selection',input:'Read field',checked:'Checked',unchecked:'Unchecked',dedup:'Deduplicate',filter:'Filter',map:'Format',count:'Count',sum:'Sum',analyze:'Analyze'
 });
-let locale = localStorage.getItem('ulemi.language');
-if (!Object.hasOwn(strings,locale)) locale = navigator.language.startsWith('zh') ? 'zh' : 'en';
+function regionalLanguage() {
+  const native = navigator.userAgent.match(/ UlemiLocale\/(zh|en)\b/);
+  if (native) return native[1];
+  const tag = navigator.language || 'en';
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  return /^(zh|yue)(-|$)|^[a-z]{2,3}(-[a-z]{4})?-(CN|HK|MO|TW)(-|$)/i.test(tag) ||
+    /^Asia\/(Shanghai|Chongqing|Urumqi|Harbin|Hong_Kong|Macau|Taipei)$/.test(zone) ? 'zh' : 'en';
+}
+function preferredLanguage() {
+  const choice = localStorage.getItem('ulemi.language');
+  return choice === 'zh' || choice === 'en' ? choice : regionalLanguage();
+}
+let locale = preferredLanguage();
 // Service names, operation labels and the exact fields shown before a write.
 const connectionLabels = {
   analyze_table:['表格统计','Analyze table'],
@@ -369,7 +382,11 @@ function language() {
   document.documentElement.lang = locale === 'zh' ? 'zh-CN' : 'en';
   document.title = current?.spec.title || 'Ulemi';
   for (const node of document.querySelectorAll('[data-text]')) node.textContent = t(node.dataset.text);
-  $('#language').textContent = locale === 'zh' ? 'EN' : '中文';
+  $('#language').textContent = t('language');
+  for (const [id,key] of Object.entries({language:'language',menu:'menu',search:'search',cards:'apps',goal:'placeholder',
+    'close-app':'close','close-drawer':'close',expand:document.body.classList.contains('expanded')?'shrink':'expand'})) {
+    $('#'+id).setAttribute('aria-label',t(key));
+  }
   $('#examples').setAttribute('aria-label',t('appHub'));
   $('#desk-close').setAttribute('aria-label',t('closeDesk'));
   $('#logout').textContent = locale === 'zh' ? '退出登录' : 'Sign out';
@@ -1000,12 +1017,12 @@ function confirmAction(prompt,context) {
   return ask(prompt,context);
 }
 function describe(action) {
-  return action.steps.map(step=>[t(step.op),step.field,step.title,step.url,step.prompt,step.contains].filter(Boolean).join(' ')).join(' → ');
+  return action.steps.map(step=>[step.op==='search_papers'?bilingual('发送主题关键词到 Crossref 检索论文','Send topic keywords to Crossref'):t(step.op),step.field,step.fields?.join(", "),step.title,step.url,step.prompt,step.contains].filter(Boolean).join(' ')).join(' → ');
 }
 function runAction(name,context,fromFrame=false) {
   const action=current.spec.actions?.find(a=>a.id===name);
   if (!action) throw new Error(t('unknown'));
-  if ((fromFrame || action.steps.some(s=>['fetch_page','analyze'].includes(s.op))) &&
+  if ((fromFrame || action.steps.some(s=>['fetch_page','analyze','search_papers'].includes(s.op))) &&
        !confirm(action.label+'\n\n'+describe(action))) throw new Error(t('canceled'));
   return ask(action.label,context,name);
 }
@@ -1663,11 +1680,32 @@ goal.onkeydown = event => {
 $('#app-hub').onclick = $('#examples').onclick = safe(miniHub);
 $('#extensions').onclick = safe(extensions);
 $('#mode').onclick = () => { revision = !revision; controls(); goal.focus(); };
-$('#language').onclick = () => {
-  locale = locale === 'zh' ? 'en' : 'zh';
-  localStorage.setItem('ulemi.language',locale);
+function followRegion() {
+  const next = preferredLanguage();
+  if (locale === next) return;
+  locale = next;
   language();
   if (current?.spec.mode === 'a2ui') renderStage();
+}
+window.addEventListener('languagechange',followRegion);
+window.addEventListener('pageshow',followRegion);
+window.addEventListener('storage',event=>{if (event.key === 'ulemi.language') followRegion();});
+document.addEventListener('visibilitychange',()=>{if (!document.hidden) followRegion();});
+$('#language').onclick = () => {
+  const selected = localStorage.getItem('ulemi.language') || 'auto';
+  const choices = {auto:t('automatic'),zh:'中文',en:'English'};
+  drawer('language').append(actionGroup(...Object.entries(choices).map(([value,label]) => {
+    const active = value === selected;
+    const option = button(label,active?'primary':'quiet',()=>{
+      if (value === 'auto') localStorage.removeItem('ulemi.language');
+      else localStorage.setItem('ulemi.language',value);
+      $('#drawer').close();
+      followRegion();
+    });
+    option.dataset.locale = value;
+    option.setAttribute('aria-pressed',String(active));
+    return option;
+  })));
 };
 function expand(on) {
   document.body.classList.toggle('expanded',on);

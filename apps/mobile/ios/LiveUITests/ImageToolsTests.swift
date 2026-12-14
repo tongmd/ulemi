@@ -5,7 +5,7 @@ import WebKit
 @testable import LiveUI
 
 final class ImageToolsTests: XCTestCase {
-    let connection = Connection(address: "https://workspace.example/liveui/", username: "user", password: "fixture", realm: "LiveUIAgent")
+    let connection = Connection(address: "https://workspace.example/", username: "user", password: "fixture", realm: "Ulemi")
 
     func testMediaRequiresCurrentAuthenticatedSameOriginFrame() {
         func allows(_ scheme: String = "https", _ host: String = "workspace.example", _ port: Int = 0,
@@ -115,7 +115,7 @@ final class ImageConsumptionTests: XCTestCase {
         var completed: (() -> Void)?
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { completed?() }
     }
-    final class ConsumedImage: NSObject, WKScriptMessageHandler {
+    final class ConsumedFile: NSObject, WKScriptMessageHandler {
         var completed: (([String: Any]) -> Void)?
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
             if let value = message.body as? [String: Any] { completed?(value) }
@@ -130,10 +130,11 @@ final class ImageConsumptionTests: XCTestCase {
         let loaded = expectation(description: "Local image-consuming page loaded")
         let delegate = LoadedPage(); delegate.completed = { loaded.fulfill() }
         let consumed = expectation(description: "Web page consumed image bytes")
-        let consumer = ConsumedImage()
+        let consumer = ConsumedFile()
         var received: [String: Any]?
         consumer.completed = { value in received = value; consumed.fulfill() }
-        let config = WKWebViewConfiguration()
+        let config = BrowserView.configuration(language: .zh)
+        config.websiteDataStore = .nonPersistent()
         config.userContentController.add(consumer, name: "imageFixture")
         let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 600), configuration: config)
         web.navigationDelegate = delegate
@@ -185,5 +186,50 @@ final class ImageConsumptionTests: XCTestCase {
         XCTAssertEqual(value["data"] as? String, "data:image/png;base64," + data.base64EncodedString())
         XCTAssertEqual(value["width"] as? Int, 32)
         XCTAssertEqual(value["height"] as? Int, 24)
+    }
+
+    func testAudioFileStartsPlayingInWorkspaceWebView() async throws {
+        let started = expectation(description: "Local WAV playback")
+        let consumer = ConsumedFile()
+        var received: [String: Any]?
+        consumer.completed = { value in received = value; started.fulfill() }
+        let config = BrowserView.configuration(language: .en)
+        config.websiteDataStore = .nonPersistent()
+        config.userContentController.add(consumer, name: "audioFixture")
+        let page = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 600), configuration: config)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        window.rootViewController?.view.addSubview(page)
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            page.stopLoading()
+            config.userContentController.removeScriptMessageHandler(forName: "audioFixture")
+        }
+        page.loadHTMLString("""
+        <input id="pick" type="file" accept="audio/*"><audio controls></audio>
+        <script>
+        (async () => {
+          const input = document.getElementById('pick');
+          const player = document.querySelector('audio');
+          // A quarter second of silent 8 kHz mono PCM.
+          const bytes = new Uint8Array(2044).fill(128);
+          bytes.set(Uint8Array.from(atob('UklGRvQHAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YdAHAAA='), c=>c.charCodeAt(0)));
+          const selected = new DataTransfer();
+          selected.items.add(new File([bytes], 'silent.wav', {type:'audio/wav'}));
+          input.files = selected.files;
+          player.src = URL.createObjectURL(input.files[0]);
+          await player.play();
+          window.webkit.messageHandlers.audioFixture.postMessage({name:input.files[0].name, duration:player.duration});
+          player.pause(); URL.revokeObjectURL(player.src);
+        })().catch(error => window.webkit.messageHandlers.audioFixture.postMessage({error:String(error)}));
+        </script>
+        """, baseURL: URL(string: "https://audio-fixture.invalid/"))
+        await fulfillment(of: [started], timeout: 45)
+        let value = try XCTUnwrap(received)
+        XCTAssertNil(value["error"])
+        XCTAssertEqual(value["name"] as? String, "silent.wav")
+        XCTAssertEqual(try XCTUnwrap(value["duration"] as? Double), 0.25, accuracy: 0.01)
     }
 }

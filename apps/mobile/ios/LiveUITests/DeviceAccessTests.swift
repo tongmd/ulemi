@@ -115,10 +115,9 @@ final class DeviceObservationTransferTests: XCTestCase {
         web.configuration.userContentController.add(navigation, name: "fixtureReady"); web.navigationDelegate = navigation
         web.loadHTMLString("""
         <html><body>
-        <form class="liveui-composer"><textarea>Global draft</textarea></form>
-        <section class="app-sheet" data-app-id="fixture-app">
-        <form class="rich-workspace-request"><textarea>Keep this task</textarea><button>Send</button></form>
-        </section>
+        <textarea id="other">Global draft</textarea>
+        <section id="stage" data-app-id="fixture-app"></section>
+        <form id="composer"><textarea id="goal">Keep this task</textarea><button>Send</button></form>
         <script>window.sent=0;window.inputs=0;document.addEventListener('submit',e=>{e.preventDefault();window.sent++});document.addEventListener('input',e=>{window.inputs++;window.received=e.target.value});</script>
         <script>window.webkit.messageHandlers.fixtureReady.postMessage(document.readyState);</script></body></html>
         """, baseURL: nil)
@@ -133,7 +132,7 @@ final class DeviceObservationTransferTests: XCTestCase {
         XCTAssertEqual(receipt?["ok"] as? Bool, true)
         let retried = try await transfer(text, requestID: requestID, web: web) as? [String: Any]
         XCTAssertEqual(retried?["requestID"] as? String, requestID.uuidString)
-        let state = try await execute("return {draft:document.querySelector('.rich-workspace-request textarea').value,global:document.querySelector('.liveui-composer textarea').value,sent:window.sent,inputs:window.inputs,received:window.received,pwned:!!window.pwned,app:document.querySelector('.app-sheet').dataset.appId}", web: web) as? [String: Any]
+        let state = try await execute("return {draft:document.querySelector('#goal').value,global:document.querySelector('#other').value,sent:window.sent,inputs:window.inputs,received:window.received,pwned:!!window.pwned,app:document.querySelector('#stage').dataset.appId}", web: web) as? [String: Any]
         XCTAssertEqual(state?["draft"] as? String, "Keep this task\n\n" + text)
         XCTAssertEqual(state?["received"] as? String, "Keep this task\n\n" + text)
         XCTAssertEqual(state?["global"] as? String, "Global draft")
@@ -150,7 +149,7 @@ final class DeviceObservationTransferTests: XCTestCase {
         let ready = expectation(description: "Loaded concurrent typing fixture")
         let navigation = DeviceTestNavigation(ready); web.configuration.userContentController.add(navigation, name: "fixtureReady"); web.navigationDelegate = navigation
         web.loadHTMLString("""
-        <form class="liveui-composer"><textarea>Original draft</textarea></form>
+        <form id="composer"><textarea id="goal">Original draft</textarea></form>
         <script>
         window.inputs=0;window.sent=0;
         document.addEventListener('submit',e=>{e.preventDefault();window.sent++});
@@ -172,12 +171,12 @@ final class DeviceObservationTransferTests: XCTestCase {
         XCTAssertEqual(state?["sent"] as? Int, 0)
     }
 
-    func testMissingCurrentAppComposerDoesNotFallBackOrClaimSuccess() async throws {
+    func testDisabledComposerDoesNotFallBackOrClaimSuccess() async throws {
         let web = makeFixtureWebView(); web.frame = CGRect(x: 0, y: 0, width: 390, height: 800)
         let window = present(web); defer { window.isHidden = true; web.stopLoading(); web.navigationDelegate = nil; web.configuration.userContentController.removeScriptMessageHandler(forName: "fixtureReady") }
         let ready = expectation(description: "Loaded missing composer fixture")
         let navigation = DeviceTestNavigation(ready); web.configuration.userContentController.add(navigation, name: "fixtureReady"); web.navigationDelegate = navigation
-        web.loadHTMLString("<form class='liveui-composer'><textarea>Keep global</textarea></form><section class='app-sheet'>An app without an instruction field</section><script>window.webkit.messageHandlers.fixtureReady.postMessage(document.readyState);</script>", baseURL: nil)
+        web.loadHTMLString("<textarea>Keep global</textarea><form id='composer'><textarea id='goal' disabled></textarea></form><script>window.webkit.messageHandlers.fixtureReady.postMessage(document.readyState);</script>", baseURL: nil)
         guard await waitForFixture(navigation) else { return }
         let result = try await transfer("Actual reading", requestID: UUID(), web: web) as? [String: Any]
         XCTAssertEqual(result?["ok"] as? Bool, false)
@@ -194,7 +193,7 @@ final class DeviceObservationTransferTests: XCTestCase {
     }
 
     private func makeFixtureWebView() -> WKWebView {
-        let configuration = WKWebViewConfiguration()
+        let configuration = BrowserView.configuration(language: .en)
         configuration.websiteDataStore = .nonPersistent()
         return WKWebView(frame: .zero, configuration: configuration)
     }

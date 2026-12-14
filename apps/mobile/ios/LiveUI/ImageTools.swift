@@ -40,8 +40,8 @@ enum ImagePreviewError: LocalizedError {
     case tooLarge, unreadable
     var errorDescription: String? {
         switch self {
-        case .tooLarge: return "Choose an image smaller than 32 MB."
-        case .unreadable: return "This image could not be opened. Choose another image or try again."
+        case .tooLarge: return localText("Choose an image smaller than 32 MB.", "请选择小于 32 MB 的图片。")
+        case .unreadable: return localText("This image could not be opened. Choose another image or try again.", "无法打开图片，请选择其他图片或重试。")
         }
     }
 }
@@ -106,27 +106,27 @@ struct ImageToolsView: View {
                 } else {
                     VStack(spacing: 20) {
                         Image(systemName: "photo").font(.system(size: 48)).accessibilityHidden(true)
-                        Text("View an image").font(.title2.bold())
-                        Text("Choose a photo or file, or take a picture. It stays on this device.")
+                        Text(localText("View an image", "查看图片")).font(.title2.bold())
+                        Text(localText("Choose a photo or file, or take a picture. It stays on this device.", "选取照片或文件，也可以直接拍照。图片仅保存在本机。"))
                             .font(.body).multilineTextAlignment(.center).foregroundStyle(.white.opacity(0.75))
-                        Button("Choose photo") { choosePhoto() }.buttonStyle(.borderedProminent)
-                        Button("Open image file") { chooseFile() }.buttonStyle(.bordered)
-                        Button("Take photo") { takePhoto() }.buttonStyle(.bordered)
+                        Button(localText("Choose photo", "选取照片")) { choosePhoto() }.buttonStyle(.borderedProminent)
+                        Button(localText("Open image file", "打开图片文件")) { chooseFile() }.buttonStyle(.bordered)
+                        Button(localText("Take photo", "拍照")) { takePhoto() }.buttonStyle(.bordered)
                     }.padding(32).foregroundStyle(.white).disabled(busy)
                 }
-                if busy { ProgressView("Opening image…").padding(20).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16)) }
+                if busy { ProgressView(localText("Opening image…", "正在打开图片…")).padding(20).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16)) }
             }
-            .navigationTitle("Images").navigationBarTitleDisplayMode(.inline)
+            .navigationTitle(localText("Images", "图片")).navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(.visible, for: .navigationBar)
             .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) { Button("Close") { request.cancel(); dismiss() } }
+                ToolbarItem(placement: .navigationBarLeading) { Button(localText("Close", "关闭")) { request.cancel(); dismiss() } }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Menu {
-                        Button("Choose photo") { choosePhoto() }
-                        Button("Open image file") { chooseFile() }
-                        Button("Take photo") { takePhoto() }
-                        Button("Permissions") { MediaAccess.openSettings() }
-                    } label: { Image(systemName: "plus").accessibilityLabel("Open another image") }
+                        Button(localText("Choose photo", "选取照片")) { choosePhoto() }
+                        Button(localText("Open image file", "打开图片文件")) { chooseFile() }
+                        Button(localText("Take photo", "拍照")) { takePhoto() }
+                        Button(localText("Permissions", "权限设置")) { MediaAccess.openSettings() }
+                    } label: { Image(systemName: "plus").accessibilityLabel(localText("Open another image", "打开其他图片")) }
                     .disabled(busy)
                 }
             }
@@ -177,27 +177,27 @@ struct ImageToolsView: View {
                 }
             }
         }
-        .alert("Cannot open image", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
-            Button("OK") { message = nil }
+        .alert(localText("Cannot open image", "无法打开图片"), isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
+            Button(localText("OK", "确定")) { message = nil }
         } message: { Text(message ?? "") }
         .alert(item: $permission) { issue in
-            Alert(title: Text("Camera access"), message: Text(issue.message),
-                  primaryButton: .default(Text("Open Settings"), action: MediaAccess.openSettings),
-                  secondaryButton: .cancel(Text("Not now")))
+            Alert(title: Text(localText("Camera access", "相机权限")), message: Text(issue.message),
+                  primaryButton: .default(Text(localText("Open Settings", "打开设置")), action: MediaAccess.openSettings),
+                  secondaryButton: .cancel(Text(localText("Not now", "暂不"))))
         }
     }
     private func choosePhoto() { selectionTicket = request.begin(); photos = true }
     private func chooseFile() { selectionTicket = request.begin(); files = true }
     private func takePhoto() {
         guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
-            message = "This device does not have an available camera. You can still choose a photo or image file."; return
+            message = localText("This device does not have an available camera. You can still choose a photo or image file.", "此设备没有可用相机，仍可选择照片或图片文件。"); return
         }
         let ticket = request.begin(); selectionTicket = ticket
         Task {
             let granted = await MediaAccess.request(.video)
             guard request.accepts(ticket) else { return }
             if granted { camera = true }
-            else { permission = .init(message: "Allow Camera in Settings to take a picture. You can still choose an existing photo.") }
+            else { permission = .init(message: localText("Allow Camera in Settings to take a picture. You can still choose an existing photo.", "如需拍照，请在设置中允许使用相机。你也可以选择已有照片。")) }
         }
     }
 }
@@ -260,7 +260,7 @@ struct ZoomableImageView: UIViewRepresentable {
         let view = context.coordinator.imageView
         scroll.imageView = view
         view.contentMode = .scaleAspectFit
-        view.accessibilityLabel = "Selected image. Pinch to zoom and drag to pan."
+        view.accessibilityLabel = localText("Selected image. Pinch to zoom and drag to pan.", "已选中图片。双指缩放，拖动平移。")
         view.isAccessibilityElement = true
         view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         scroll.addSubview(view)

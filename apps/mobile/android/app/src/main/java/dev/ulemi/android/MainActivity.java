@@ -3,7 +3,10 @@ package dev.ulemi.android;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
+import android.content.Context;
 import android.content.Intent;
+import android.content.res.Configuration;
+import android.content.res.Resources;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -14,6 +17,8 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.*;
 import android.widget.*;
+import java.util.Locale;
+import java.util.TimeZone;
 import org.json.JSONObject;
 
 public final class MainActivity extends Activity {
@@ -28,7 +33,29 @@ public final class MainActivity extends Activity {
     private TextView message;
     private String secret;
     private boolean ready;
+    private Locale language;
     private final Runnable timeout = () -> failure(R.string.network_error);
+
+    private static Locale regionalLanguage() {
+        Locale primary = Resources.getSystem().getConfiguration().getLocales().get(0);
+        if (primary.getLanguage().matches("zh|yue") || primary.getCountry().matches("CN|HK|MO|TW")
+                || TimeZone.getDefault().getID().matches("Asia/(Shanghai|Chongqing|Urumqi|Harbin|Hong_Kong|Macau|Taipei)"))
+            return Locale.CHINESE;
+        return Locale.ENGLISH;
+    }
+
+    @Override protected void attachBaseContext(Context base) {
+        super.attachBaseContext(base);
+        language = regionalLanguage();
+        Configuration override = new Configuration();
+        override.setLocale(language);
+        applyOverrideConfiguration(override);
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (!language.equals(regionalLanguage())) recreate();
+    }
 
     @Override
     protected void onCreate(Bundle state) {
@@ -47,7 +74,7 @@ public final class MainActivity extends Activity {
         configure(findViewById(R.id.root));
         credentials = new Credentials(this);
         WebSettings settings = web.getSettings();
-        settings.setUserAgentString(settings.getUserAgentString() + " UlemiAndroid/3");
+        settings.setUserAgentString(settings.getUserAgentString() + " UlemiAndroid/3 UlemiLocale/" + language.getLanguage());
         web.setWebViewClient(new Workspace());
         submit.setOnClickListener(view -> connect());
         password.setOnEditorActionListener((view, action, event) -> {

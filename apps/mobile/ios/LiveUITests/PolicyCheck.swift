@@ -3,7 +3,7 @@ import Foundation
 @main
 struct PolicyCheck {
     static func main() {
-        let c = Connection(address: "https://liveui.example/liveui/", username: "user", password: "secret", realm: "LiveUIAgent")
+        let c = Connection(address: "https://liveui.example/liveui/", username: "user", password: "secret", realm: "Ulemi")
         for bad in ["http://liveui.example/", "https://" + "u:p" + "@liveui.example/", "https://liveui.example/?key=secret", "https://liveui.example/#x", "file:///tmp/a", "https://liveui.example:0/"] {
             precondition(Connection.validURL(bad) == nil)
         }
@@ -11,7 +11,7 @@ struct PolicyCheck {
         for bad in ["http://liveui.example/", "https://liveui.example:444/", "https://liveui.example.attacker.test/", "https://" + "injected:credential" + "@liveui.example/"] {
             precondition(!c.contains(URL(string: bad)!))
         }
-        func accepts(host: String = "liveui.example", port: Int = 443, scheme: String = "https", realm: String = "LiveUIAgent", method: String = NSURLAuthenticationMethodHTTPBasic, failures: Int = 0) -> Bool {
+        func accepts(host: String = "liveui.example", port: Int = 443, scheme: String = "https", realm: String = "Ulemi", method: String = NSURLAuthenticationMethodHTTPBasic, failures: Int = 0) -> Bool {
             c.accepts(host: host, port: port, protocolName: scheme, realm: realm, method: method, failures: failures)
         }
         precondition(accepts())
@@ -34,10 +34,21 @@ struct PolicyCheck {
         let current = attempts.begin()
         precondition(!attempts.isCurrent(old) && attempts.isCurrent(current))
         precondition(!c.isAppConnection)
-        precondition(Connection(address: Connection.defaultAddress, username: "u", password: "p", realm: "LiveUIAgent").isAppConnection)
-        precondition(LoginFeedback.message(for: AppLoginFailure.credentials).contains("username and password"))
-        precondition(LoginFeedback.message(for: URLError(.notConnectedToInternet)).contains("connection"))
+        let privateSite = Connection.personal(password: "p")
+        precondition(privateSite.isAppConnection && privateSite.url?.host == "ulemi.pages.dev")
+        precondition(privateSite.accepts(host:"ulemi.pages.dev", port:443, protocolName:"https", realm:"Ulemi", method:NSURLAuthenticationMethodHTTPBasic, failures:0))
+        precondition(!privateSite.contains(URL(string:"https://app.ulemi.stonezhang.com/")!))
+        for (tag, region, zone, expected) in [
+            ("en-US", "US", "Asia/Shanghai", RegionalLanguage.zh),
+            ("fr", "TW", "Europe/Paris", .zh),
+            ("zh-Hans", "US", "America/New_York", .zh),
+            ("en-HK", "US", "UTC", .zh),
+            ("yue", "CA", "America/Toronto", .zh),
+            ("ko-KR", "KR", "Asia/Seoul", .en)
+        ] { precondition(RegionalLanguage.resolve(preferred: tag, region: region, zone: zone) == expected) }
+        precondition(LoginFeedback.message(for: AppLoginFailure.credentials).contains(localText("workspace password","工作区密码")))
+        precondition(LoginFeedback.message(for: URLError(.notConnectedToInternet)).contains(localText("connection","网络")))
         precondition(!LoginFeedback.message(for: NSError(domain: "secret-url", code: 500)).contains("secret-url"))
-        print("31 connection/authentication and first-use policy checks passed")
+        print("Connection, language, authentication and first-use policy checks passed")
     }
 }
