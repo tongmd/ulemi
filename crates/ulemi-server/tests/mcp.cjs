@@ -29,14 +29,15 @@ test('MCP discovery, approval and revocation across both HTTP protocol generatio
         return res.writeHead(204).end();
       }
       const input=JSON.parse(raw);
-      if(req.url==='/v1/chat/completions'){
-        const prompt=input.messages.at(-1).content;
+      if(req.url==='/v1/responses'){
+        assert.equal(input.store,false);
+        const prompt=input.input.at(-1).content;
         const name=names[prompt]||names.remote;
         const args=prompt==='local'?{start:'2024-02-28',end:'2024-03-04'}:{text:'ready'};
-        if(prompt!=='off')assert.ok(input.tools.some(t=>t.function.name===name));
-        else assert.ok(input.tools.every(t=>!t.function.name.startsWith('mcp_')));
-        const message={role:'assistant',content:null,tool_calls:[{id:'call',type:'function',function:{name,arguments:JSON.stringify(args)}}]};
-        return res.end(JSON.stringify({choices:[{message}]}));
+        if(prompt!=='off')assert.ok(input.tools.some(t=>t.name===name));
+        else assert.ok(input.tools.every(t=>!t.name.startsWith('mcp_')));
+        const call={type:'function_call',call_id:'call',name,arguments:JSON.stringify(args)};
+        return res.end(JSON.stringify({output:[call]}));
       }
       assert.match(req.headers.accept,/text\/event-stream/);
       assert.equal(req.headers.authorization,'Bearer '+secret);

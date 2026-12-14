@@ -12,9 +12,7 @@ const {setTimeout: delay} = require('node:timers/promises');
 
 const skill = {id: 'brief', name: 'Brief', description: 'Brief a reader',
   body: 'Use the red-pencil style.', reference: 'Private example 53471', enabled: true};
-const lookup = tools => tools.find(t => t.function.name === 'use_skill')?.function;
-const reply = (res, content) => res.end(JSON.stringify({choices: [{message: {role: 'assistant',
-  ...(typeof content === 'string' ? {content} : content)}}]}));
+const reply = (res, content) => res.end(JSON.stringify({choices: [{message: {role: 'assistant', content}}]}));
 
 async function until(check) {
   for (let i = 0; i < 200; ++i) {
@@ -31,10 +29,11 @@ async function start(t, handle) {
     res.setHeader('content-type', 'application/json');
     if (req.url === '/v1/handshake') return res.end('{}');
     try {
-      assert.equal(req.url, '/v1/chat/completions');
       let body = '';
       for await (const chunk of req) body += chunk;
-      handle(JSON.parse(body), res);
+      const data = JSON.parse(body);
+      assert.equal(req.url, data.tools ? '/v1/responses' : '/v1/chat/completions');
+      handle(data, res);
     } catch (error) {
       errors.push(error);
       res.writeHead(500).end();
@@ -75,20 +74,26 @@ async function start(t, handle) {
 test('studio, model calls and trace receipts', {timeout: 30000}, async t => {
   const held = [], consultations = [];
   let merges = 0;
-  const base = await start(t, ({messages, tools, model}, res) => {
-    assert.equal(model, 'fixture-model');
+  const base = await start(t, (request, res) => {
+    assert.equal(request.model, 'fixture-model');
+    const {tools} = request;
+    const messages = tools ? request.input : request.messages;
     assert.ok(messages.some(m => m.role === 'system' && m.content.includes('Saved style')));
     const users = messages.filter(m => m.role === 'user');
     const prompt = users[0].content;
     const visible = JSON.stringify(messages);
-    if (prompt === 'automatic' && !messages.some(m => m.role === 'tool')) {
-      assert.deepEqual(lookup(tools).parameters.properties.id.enum, [skill.id]);
+    if (prompt === 'automatic' && !messages.some(m => m.type === 'function_call_output')) {
+      assert.deepEqual(tools.find(t => t.name === 'use_skill').parameters.properties.id.enum, [skill.id]);
       assert.ok(!visible.includes(skill.body));
-      return reply(res, {content: null, tool_calls: [{id: 'one', type: 'function',
-        function: {name: 'use_skill', arguments: JSON.stringify({id: skill.id})}}]});
+      return res.end(JSON.stringify({output: [{type: 'function_call', call_id: 'one',
+        name: 'use_skill', arguments: JSON.stringify({id: skill.id})}]}));
     }
     assert.ok(visible.includes(skill.body) && visible.includes(skill.reference));
-    if (prompt === 'automatic' || prompt === 'explicit') return reply(res, 'Brief ready');
+    if (prompt === 'automatic' || prompt === 'explicit') {
+      assert.equal(request.store, false);
+      return res.end(JSON.stringify({output: [{type: 'message', role: 'assistant',
+        content: [{type: 'output_text', text: 'Brief ready'}]}]}));
+    }
     assert.ok(!tools?.length);
     if (users.length > 1) {
       ++merges;
@@ -181,7 +186,7 @@ test('studio, model calls and trace receipts', {timeout: 30000}, async t => {
 
   const disabled = await save({...saved, skills: [{...skill, enabled: false}]});
   assert.equal(disabled.status, 200);
-  assert.equal(lookup((await get('studio')).tools), undefined);
+  assert.ok(!(await get('studio')).tools.some(t => t.function.name === 'use_skill'));
   await submit('disabled', {skill: skill.id});
   assert.equal((await completed('disabled')).status, 'failed');
   assert.equal((await save({...await disabled.json(), skills: []})).status, 200);
@@ -194,7 +199,7 @@ test('home shortcuts reopen the same workspace app, including from another tab',
   const base = await start(t, () => assert.fail('unexpected model access'));
   const origin = new URL(base).origin;
   const entries = await (await fetch(base + 'library')).json();
-  assert.equal(entries.length, 30);
+  assert.equal(entries.length, 32);
   assert.equal(new Set(entries.map(item => item.id)).size, entries.length);
   assert.equal((await fetch(base + 'library/daily-draw/download/zh')).status, 404);
 

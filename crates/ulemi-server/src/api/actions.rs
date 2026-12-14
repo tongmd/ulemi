@@ -1,12 +1,18 @@
 use super::*;
 use ulemi_store::StoreSnapshot;
 
-// Existing apps without an agent or actions keep their original tool set.
+// Explicit app permissions always take precedence over the default tools.
 pub(super) fn allowed(spec: &Value, name: &str) -> bool {
     if spec.get("agent").is_none() && spec.get("actions").is_none() {
         return matches!(
             name,
-            "get_app_state" | "set_field" | "list_notes" | "read_note" | "save_note" | "fetch_page"
+            "get_app_state"
+                | "set_field"
+                | "list_notes"
+                | "read_note"
+                | "save_note"
+                | "fetch_page"
+                | "get_weather"
         );
     }
     spec["agent"]["tools"]

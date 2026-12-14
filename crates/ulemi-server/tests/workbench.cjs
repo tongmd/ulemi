@@ -61,7 +61,7 @@ test('packing workbench with local actions, conflicts, schedules and version res
 
   const origin = await ready;
   browser = await chromium.launch().catch(() => chromium.launch({channel: 'chrome'}));
-  const page = await browser.newPage({locale: 'en-US', baseURL: origin});
+  const page = await browser.newPage({locale: 'en-US', timezoneId: 'America/New_York', baseURL: origin});
   page.setDefaultTimeout(18000);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));

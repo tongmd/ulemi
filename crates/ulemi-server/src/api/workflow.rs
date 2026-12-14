@@ -99,11 +99,30 @@ pub(super) async fn run(
         ))
     };
 
+    let required = |field: &str| {
+        let (path, _, value) = input(field)?;
+        if value.trim().is_empty() {
+            let label = fields
+                .iter()
+                .find(|f| f["id"] == field)
+                .and_then(|f| f["label"].as_str())
+                .unwrap_or(field);
+            return Err(if label.is_ascii() {
+                format!("Enter {label} first")
+            } else {
+                format!("请先填写{label}")
+            });
+        }
+        Ok((path, value.trim()))
+    };
+
     // Stage effects in memory. Guard the source records too, so an edit during
     // analysis cannot leave stale derived fields or a partially written note.
     let mut update = Mutation::default();
     update.guards.push(Guard::Version(account_key(id), version));
     let mut changes = Vec::new();
+    let mut sources = Vec::new();
+    let watch = format!("paper-watch/{prefix}{}", action.id);
     let mut rows: Vec<String> = Vec::new();
     for step in &action.steps {
         progress(step.name())?;
@@ -112,6 +131,68 @@ pub(super) async fn run(
                 let (path, _, value) = input(field)?;
                 expect(&snapshot, &mut update, &path);
                 rows = lines(value);
+            }
+            Step::Inputs { fields } => {
+                let mut data = serde_json::Map::new();
+                required(&fields[0])?;
+                for field in fields {
+                    let (path, _, value) = input(field)?;
+                    expect(&snapshot, &mut update, &path);
+                    data.insert(field.clone(), json!(value.trim()));
+                }
+                rows.push(Value::Object(data).to_string());
+            }
+            Step::SearchPapers { field, empty } => {
+                let (path, query) = required(field)?;
+                expect(&snapshot, &mut update, &path);
+                let papers = public_tools::papers(&json!({"query":query}), true).await?;
+                let current = state.store.snapshot();
+                for item in papers["works"].as_array().ok_or("Missing papers")? {
+                    let doi = item["doi"]
+                        .as_str()
+                        .ok_or("Missing DOI")?
+                        .to_ascii_lowercase();
+                    let key = format!("paper/{prefix}{doi}");
+                    if current.get(Table::Idempotency, &key).is_some() {
+                        continue;
+                    }
+                    // Claim each DOI in the same transaction that saves the note.
+                    if matches!(action.steps.last(), Some(Step::SaveNote { .. })) {
+                        update
+                            .guards
+                            .push(Guard::Missing(Table::Idempotency, key.clone()));
+                        update
+                            .changes
+                            .push(Change(Table::Idempotency, key, Some(json!(true))));
+                    }
+                    let text = |k: &str| item[k].as_str().unwrap_or_default();
+                    sources.push(json!({"title":text("title"),"url":text("url")}));
+                    rows.push(format!(
+                        "{}   {}\n{}\n{}",
+                        text("date"),
+                        text("venue"),
+                        text("title"),
+                        text("url")
+                    ));
+                }
+                if rows.is_empty() {
+                    return Ok(json!({"text":empty,"changes":[]}));
+                }
+                // Concurrent searches can return different subsets of the same topic.
+                // Publish one coherent digest per snapshot, leaving unseen DOIs eligible.
+                if matches!(action.steps.last(), Some(Step::SaveNote { .. })) {
+                    update.guards.push(Guard::Expected(
+                        Table::Idempotency,
+                        watch.clone(),
+                        snapshot.get(Table::Idempotency, &watch).cloned(),
+                    ));
+                    update.changes.push(Change(
+                        Table::Idempotency,
+                        watch.clone(),
+                        Some(json!(new_id())),
+                    ));
+                }
+                rows.insert(0, query.to_owned());
             }
             Step::Checked { field } | Step::Unchecked { field } => {
                 let wanted = matches!(step, Step::Checked { .. });
@@ -212,13 +293,32 @@ pub(super) async fn run(
             return Err("Action result exceeds 1000 items or 24 KB".into());
         }
     }
-    let result = json!({"text":rows.join("\n"),"changes":changes});
+    let mut result = json!({"text":rows.join("\n"),"changes":changes});
+    if !sources.is_empty() {
+        result["sources"] = Value::Array(sources);
+    }
     if result.to_string().len() > 48_000 {
         return Err("Action receipt too large".into());
     }
     if !update.changes.is_empty() {
         progress("commit")?;
-        state.store.write(update).await.map_err(|e| e.to_string())?;
+        if let Err(error) = state.store.write(update).await {
+            // A manual refresh and the scheduler may have started from the same form.
+            if matches!(error, Error::Conflict)
+                && let Some(Step::SearchPapers { field, empty }) = action.steps.first()
+            {
+                let live = state.store.snapshot();
+                let (path, _, _) = input(field)?;
+                if live.get(Table::Records, &path) == snapshot.get(Table::Records, &path)
+                    && live.get(Table::Apps, &account_key(id)) == Some(app)
+                    && live.get(Table::Idempotency, &watch)
+                        != snapshot.get(Table::Idempotency, &watch)
+                {
+                    return Ok(json!({"text":empty,"changes":[]}));
+                }
+            }
+            return Err(error.to_string());
+        }
     }
     Ok(result)
 }
@@ -243,6 +343,52 @@ mod tests {
             .await
             .unwrap();
         (dir, State::new(store, None))
+    }
+
+    #[tokio::test]
+    async fn planners_require_visible_inputs_and_permissions_before_dispatch() {
+        for zh in [true, false] {
+            for (template, action, field) in [
+                ("travel-plan", "plan", "destination"),
+                ("paper-watch", "watch", "topic"),
+            ] {
+                let mut spec = library::app(template, zh).unwrap();
+                resolve(&spec, action).unwrap();
+                let (_dir, state) = setup(spec.clone()).await;
+                let result = run(
+                    &state,
+                    "test",
+                    1,
+                    action,
+                    &json!({"topic":"private"}),
+                    |_| Ok(()),
+                )
+                .await;
+                let error = result.unwrap_err();
+                assert!(error.contains(if zh { "请先填写" } else { "Enter" }));
+                assert_eq!(
+                    state
+                        .store
+                        .snapshot()
+                        .prefix(Table::Records, &app_prefix("test"))
+                        .count(),
+                    0
+                );
+                let tools = spec["agent"]["tools"].as_array_mut().unwrap();
+                let permission = tools.pop().unwrap();
+                assert!(resolve(&spec, action).is_err());
+                spec["agent"]["tools"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(permission);
+                if field == "topic" {
+                    spec["actions"][0]["steps"][0]["field"] = json!("private");
+                } else {
+                    spec["actions"][0]["steps"][0]["fields"] = json!([field, field]);
+                }
+                assert!(resolve(&spec, action).is_err());
+            }
+        }
     }
 
     #[tokio::test]

@@ -20,6 +20,7 @@ const slow = 'How many hours are in a week?';
 const fast = 'How many minutes are in an hour?';
 const failure = 'What is the current weather in Tokyo?';
 const create = 'Create a reusable app for my weekly groceries.';
+const checked = 'Which groceries have I checked?';
 const read = 'Check Weekly groceries for Rice, its current version and any scheduled actions.';
 const math = 'What is 6 times 7, and how many meters are in 2.5 km?';
 const search = 'Look up the latest public market bulletin.';
@@ -38,6 +39,7 @@ const replies = new Map([
   [follow, 'Honshu.'],
   [slow, 'There are 168 hours in a week.'],
   [fast, 'There are 60 minutes in an hour.'],
+  [checked, 'Rice is checked.'],
   [read, 'Rice is checked. Version 1 has no schedules.'],
   [math, 'The product is 42 and the distance is 2500 m.'],
   [search, 'The market bulletin is available.'],
@@ -47,7 +49,7 @@ const spec = {mode: 'a2ui', title: 'Weekly groceries',
   root: {id: 'groceries', type: 'Checklist', props: {items: ['Rice', 'Milk']}}};
 
 function toolCall(name, args) {
-  return {id: 'call_' + name, type: 'function', function: {name, arguments: JSON.stringify(args)}};
+  return {type: 'function_call', id: 'fc_' + name, call_id: 'call_' + name, name, arguments: JSON.stringify(args)};
 }
 
 async function start(t, mock) {
@@ -82,6 +84,11 @@ async function start(t, mock) {
 
 test('homepage answers, concurrent tasks, history and explicit creation', {timeout: 60000}, async t => {
   const errors = [], calls = [];
+  const calculation = [
+    {type: 'reasoning', id: 'rs_math', summary: [], encrypted_content: 'opaque-fixture'},
+    toolCall('calculate', {expression: '6 * 7'}),
+    toolCall('convert_units', {value: 2.5, from: 'km', to: 'm'}),
+  ];
   let release;
   const held = new Promise(done => { release = done; });
   const mock = createServer(async (req, res) => {
@@ -92,10 +99,19 @@ test('homepage answers, concurrent tasks, history and explicit creation', {timeo
       for await (const chunk of req) body += chunk;
       const data = JSON.parse(body);
       assert.equal(data.model, model);
-      if (req.url === '/v1/responses') {
+      if (req.url === '/v1/chat/completions') {
+        assert.equal(data.tools, undefined);
+        assert.equal(data.response_format.type, 'json_object');
+        assert.ok(data.messages.at(-1).content.includes(create), 'Only explicit creation should generate an AppSpec');
+        calls.push('generate');
+        return res.end(JSON.stringify({choices: [{message: {role: 'assistant', content: JSON.stringify(spec)}}]}));
+      }
+      assert.equal(req.url, '/v1/responses');
+      assert.equal(data.store, false);
+      assert.equal(data.messages, undefined);
+      if (typeof data.input === 'string') {
         calls.push('web_search');
         assert.equal(data.input, query);
-        assert.equal(data.store, false);
         assert.deepEqual(data.tools, [{type: 'web_search'}]);
         assert.ok(!body.includes(spec.title) && !body.includes(replies.get(read)));
         const citation = {type: 'url_citation', ...source};
@@ -106,91 +122,92 @@ test('homepage answers, concurrent tasks, history and explicit creation', {timeo
           ]}]},
         ]}));
       }
-      assert.equal(req.url, '/v1/chat/completions');
-      const {messages, tools, response_format} = data;
-      const message = {role: 'assistant'};
+      const {input, tools} = data;
+      assert.equal(data.reasoning.effort, 'low');
+      assert.ok(tools.every(t => t.type === 'function' && t.name && t.parameters && t.strict === false && !t.function));
+      const output = [];
       function call(name, args) {
-        assert.ok(tools.some(tool => tool.function.name === name));
-        message.content = null;
-        (message.tool_calls ??= []).push(toolCall(name, args));
+        assert.ok(tools.some(t => t.name === name));
+        output.push(toolCall(name, args));
       }
-      const input = messages.filter(m => m.role === 'user').at(-1).content;
-      if (response_format) {
-        assert.equal(response_format.type, 'json_object');
-        assert.ok(input.includes(create), 'Only explicit creation should generate an AppSpec');
-        calls.push('generate');
-        message.content = JSON.stringify(spec);
-      } else {
-        const prompt = [...replies.keys(), ...blocked.keys(), failure, create].find(q => input.includes(q));
-        assert.ok(prompt, 'Unexpected desk prompt');
-        calls.push(prompt);
-        const results = messages.filter(m => m.role === 'tool');
-        const byId = new Map(results.map(m => [m.tool_call_id, JSON.parse(m.content)]));
-        if (prompt === follow) {
-          assert.ok(JSON.stringify(messages).includes(first));
-          assert.ok(JSON.stringify(messages).includes(replies.get(first)));
-        }
-        if (prompt === failure) {
-          res.writeHead(503);
-          return res.end(JSON.stringify({error: {message: 'Fixture unavailable'}}));
-        }
-        if (prompt === slow) await held;
-        if (prompt === create) call('create_app', {});
-        else if (prompt === search) call('web_search', {query});
-        else if (prompt === math && !results.length) {
-          call('calculate', {expression: '6 * 7'});
-          call('convert_units', {value: 2.5, from: 'km', to: 'm'});
-        } else if (prompt === math) {
-          assert.equal(results.length, 2);
-          assert.equal(byId.get('call_calculate').result, 42);
-          assert.equal(byId.get('call_convert_units').result, 2500);
-          assert.equal(byId.get('call_convert_units').unit, 'm');
-          message.content = replies.get(math);
-        } else if (prompt === past && !results.length) {
-          call('search_conversations', {query:'Japan'});
-        } else if (prompt === past) {
-          const hits = byId.get('call_search_conversations').matches;
-          assert.equal(hits.length, 1);
-          assert.equal(hits[0].prompt, first);
-          assert.equal(hits[0].answer, replies.get(first));
-          assert.deepEqual(new Set(tools.map(tool => tool.function.name)), privateTools);
-          message.content = replies.get(past);
-        } else if ((prompt === read || blocked.has(prompt)) && !results.length) {
-          const reader = tools.find(tool => tool.function.name === 'read_app');
-          const [app_id] = reader.function.parameters.properties.app_id.enum;
-          call('read_app', {app_id});
-        } else if (prompt === read || blocked.has(prompt)) {
-          const {id, fields} = byId.get('call_read_app');
-          assert.ok(id);
-          assert.deepEqual(fields.filter(field => field.checked).map(field => field.label), ['Rice']);
-          assert.deepEqual(new Set(tools.map(tool => tool.function.name)), privateTools);
-          if (blocked.has(prompt)) {
-            // A model can still return an unoffered call. The server must reject it before dispatch.
-            const name = blocked.get(prompt);
-            const args = name === 'web_search' ? {query: 'Private list: Rice'} : name === 'operate_app' ? {app_id: id} : {};
-            message.content = null;
-            message.tool_calls = [toolCall(name, args)];
-          } else if (results.length === 1) {
-            call('search_records', {query: 'Rice'});
-            call('list_versions', {app_id: id});
-            call('list_schedules', {app_id: id});
-          } else {
-            assert.equal(results.length, 4);
-            const hits = byId.get('call_search_records').apps;
-            assert.deepEqual(hits.map(app => app.id), [id]);
-            assert.deepEqual(hits[0].fields.map(f => [f.label, f.checked]), [['Rice', true]]);
-            const versions = byId.get('call_list_versions');
-            assert.equal(versions.app_id, id);
-            assert.equal(versions.current_version, 1);
-            assert.equal(versions.versions.length, 1);
-            const schedules = byId.get('call_list_schedules');
-            assert.equal(schedules.app_id, id);
-            assert.deepEqual(schedules.schedules, []);
-            message.content = replies.get(read);
-          }
-        } else message.content = replies.get(prompt);
+      const answer = text => output.push({type: 'message', role: 'assistant', content: [{type: 'output_text', text}]});
+      const question = input.filter(m => m.role === 'user').at(-1).content;
+      const prompt = [...replies.keys(), ...blocked.keys(), failure, create].find(q => question.includes(q));
+      assert.ok(prompt, 'Unexpected desk prompt');
+      calls.push(prompt);
+      const results = input.filter(m => m.type === 'function_call_output');
+      const byId = new Map(results.map(m => [m.call_id, JSON.parse(m.output)]));
+      if (prompt === follow) {
+        assert.ok(JSON.stringify(input).includes(first));
+        assert.ok(JSON.stringify(input).includes(replies.get(first)));
       }
-      res.end(JSON.stringify({model, choices: [{index: 0, message, finish_reason: message.tool_calls ? 'tool_calls' : 'stop'}]}));
+      if (prompt === failure) {
+        res.writeHead(503);
+        return res.end(JSON.stringify({error: {message: 'Fixture unavailable'}}));
+      }
+      if (prompt === slow) await held;
+      if (prompt === create) call('create_app', {});
+      else if (prompt === checked && !results.length) {
+        assert.ok(tools.some(t => t.name === 'get_weather'));
+        call('get_app_state', {});
+      } else if (prompt === checked) {
+        const {fields} = byId.get('call_get_app_state');
+        assert.deepEqual(fields.filter(field => field.checked).map(field => field.label), ['Rice']);
+        answer(replies.get(checked));
+      } else if (prompt === search) call('web_search', {query});
+      else if (prompt === math && !results.length) {
+        for (const item of calculation.slice(1)) assert.ok(tools.some(t => t.name === item.name));
+        output.push(...calculation);
+      } else if (prompt === math) {
+        assert.equal(results.length, 2);
+        assert.deepEqual(input.slice(-5), [...calculation, ...results]);
+        assert.equal(byId.get('call_calculate').result, 42);
+        assert.equal(byId.get('call_convert_units').result, 2500);
+        assert.equal(byId.get('call_convert_units').unit, 'm');
+        answer(replies.get(math));
+      } else if (prompt === past && !results.length) {
+        call('search_conversations', {query:'Japan'});
+      } else if (prompt === past) {
+        const hits = byId.get('call_search_conversations').matches;
+        assert.equal(hits.length, 1);
+        assert.equal(hits[0].prompt, first);
+        assert.equal(hits[0].answer, replies.get(first));
+        assert.deepEqual(new Set(tools.map(tool => tool.name)), privateTools);
+        answer(replies.get(past));
+      } else if ((prompt === read || blocked.has(prompt)) && !results.length) {
+        const reader = tools.find(tool => tool.name === 'read_app');
+        const [app_id] = reader.parameters.properties.app_id.enum;
+        call('read_app', {app_id});
+      } else if (prompt === read || blocked.has(prompt)) {
+        const {id, fields} = byId.get('call_read_app');
+        assert.ok(id);
+        assert.deepEqual(fields.filter(field => field.checked).map(field => field.label), ['Rice']);
+        assert.deepEqual(new Set(tools.map(tool => tool.name)), privateTools);
+        if (blocked.has(prompt)) {
+          // A model can still return an unoffered call. The server must reject it before dispatch.
+          const name = blocked.get(prompt);
+          const args = name === 'web_search' ? {query: 'Private list: Rice'} : name === 'operate_app' ? {app_id: id} : {};
+          output.push(toolCall(name, args));
+        } else if (results.length === 1) {
+          call('search_records', {query: 'Rice'});
+          call('list_versions', {app_id: id});
+          call('list_schedules', {app_id: id});
+        } else {
+          assert.equal(results.length, 4);
+          const hits = byId.get('call_search_records').apps;
+          assert.deepEqual(hits.map(app => app.id), [id]);
+          assert.deepEqual(hits[0].fields.map(f => [f.label, f.checked]), [['Rice', true]]);
+          const versions = byId.get('call_list_versions');
+          assert.equal(versions.app_id, id);
+          assert.equal(versions.current_version, 1);
+          assert.equal(versions.versions.length, 1);
+          const schedules = byId.get('call_list_schedules');
+          assert.equal(schedules.app_id, id);
+          assert.deepEqual(schedules.schedules, []);
+          answer(replies.get(read));
+        }
+      } else answer(replies.get(prompt));
+      res.end(JSON.stringify({model, output}));
     } catch (error) {
       errors.push(error.message);
       res.writeHead(500);
@@ -203,7 +220,7 @@ test('homepage answers, concurrent tasks, history and explicit creation', {timeo
   const origin = await start(t, 'http://127.0.0.1:' + mock.address().port);
   const browser = await chromium.launch().catch(() => chromium.launch({channel: 'chrome'}));
   t.after(() => browser.close());
-  const page = await browser.newPage({locale: 'en-US', baseURL: origin});
+  const page = await browser.newPage({locale: 'en-US', timezoneId: 'America/New_York', baseURL: origin});
   const headers = {'sec-fetch-site':'cross-site','sec-fetch-mode':'navigate','sec-fetch-dest':'document'};
   const home = await page.request.get('/', {headers});
   assert.equal(home.status(), 200);
@@ -290,7 +307,7 @@ test('homepage answers, concurrent tasks, history and explicit creation', {timeo
   await history(first).locator('.desk-resume').click();
   await visibleReply(first);
   // Restore an existing receipt in the Android transport, without submitting it again.
-  const mobile = await browser.newPage({baseURL:origin, locale:'en-US', userAgent:'Test UlemiAndroid/1',
+  const mobile = await browser.newPage({baseURL:origin, locale:'en-US', timezoneId:'America/New_York', userAgent:'Test UlemiAndroid/1',
     viewport:{width:360,height:760}});
   await mobile.addInitScript(id=>{
     sessionStorage.setItem('ulemi.desk',JSON.stringify([id]));
@@ -347,6 +364,13 @@ test('homepage answers, concurrent tasks, history and explicit creation', {timeo
     page.getByRole('checkbox', {name: 'Rice'}).check(),
   ]);
   assert.ok(write.ok());
+  const run = await page.request.post('/api/apps/' + built.app_id + '/ai', {
+    data: {request_id: 'check-groceries', prompt: checked, expected_version: 1},
+  });
+  assert.ok(run.ok());
+  const receipt = await run.json();
+  assert.equal(receipt.answer, replies.get(checked));
+  assert.deepEqual(receipt.tools, [{name: 'get_app_state', ok: true}]);
   await page.locator('#minimize').click();
   await page.locator('#stage').waitFor({state: 'hidden'});
   const before = await get(records);
@@ -365,6 +389,7 @@ test('homepage answers, concurrent tasks, history and explicit creation', {timeo
   assert.match(labels[1], /^✓ .*unit/i);
   const expectedTools = [{name: 'calculate', ok: true}, {name: 'convert_units', ok: true}];
   assert.deepEqual(calculated.tools, expectedTools);
+  assert.ok(!JSON.stringify(calculated).includes('opaque-fixture'));
   const answers = await get('/api/desk');
   assert.deepEqual(answers.find(row => row.id === calculated.id).tools, expectedTools);
   await page.locator('#menu').click();
@@ -381,7 +406,38 @@ test('homepage answers, concurrent tasks, history and explicit creation', {timeo
   assert.deepEqual((await get('/api/apps')).apps.map(app => app.title), [spec.title]);
   const denied = [...blocked.keys()];
   assert.deepEqual(submissions, [first, follow, slow, fast, failure, create, read, search, math, ...denied, past]);
-  assert.deepEqual(calls, [first, follow, slow, fast, failure, create, 'generate', read, read, read, search, 'web_search',
+  assert.deepEqual(calls, [first, follow, slow, fast, failure, create, 'generate', checked, checked, read, read, read, search, 'web_search',
     math, math, ...denied.flatMap(prompt => [prompt, prompt]), past, past]);
   assert.deepEqual(errors, []);
+});
+
+test('regional language follows the device unless the user picks a language', {timeout: 30000}, async t => {
+  const origin = await start(t, 'http://127.0.0.1:1');
+  const browser = await chromium.launch().catch(() => chromium.launch({channel: 'chrome'}));
+  t.after(() => browser.close());
+  const page = await browser.newPage({locale: 'en-US', timezoneId: 'Asia/Shanghai'});
+  page.setDefaultTimeout(5000);
+  const select = async locale => {
+    await page.click('#menu');
+    await page.click('#language');
+    await page.click('#drawer-body button[data-locale="' + locale + '"]');
+  };
+  const state = () => page.evaluate(() => [document.documentElement.lang, localStorage.getItem('ulemi.language')]);
+  await page.goto(origin);
+  assert.deepEqual(await state(), ['zh-CN', null]);
+  await select('en');
+  assert.deepEqual(await state(), ['en', 'en']);
+  await page.reload();
+  assert.deepEqual(await state(), ['en', 'en']);
+  await select('auto');
+  assert.deepEqual(await state(), ['zh-CN', null]);
+  for (const [locale, native, expected] of [
+    ['en-US', '', 'en'], ['en-HK', '', 'zh-CN'], ['zh-CN', 'en', 'en'], ['en-US', 'zh', 'zh-CN'],
+  ]) {
+    const userAgent = native ? 'Test UlemiAndroid/3 UlemiLocale/' + native : undefined;
+    const tab = await browser.newPage({locale, userAgent, timezoneId: 'America/New_York'});
+    await tab.goto(origin);
+    assert.equal(await tab.locator('html').getAttribute('lang'), expected);
+    await tab.close();
+  }
 });

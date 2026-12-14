@@ -120,6 +120,9 @@ pub(super) async fn external(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or("Missing search query")?;
+            if model.protocol == provider::Protocol::Chat {
+                return web_sources::search(query).await;
+            }
             search(model, query, locale).await.map_err(|e| e.1)
         }
         _ => Err("Unknown lookup".into()),
@@ -203,7 +206,7 @@ mod tests {
         for name in &names {
             assert_eq!(
                 old_tools.iter().any(|t| t["function"]["name"] == *name),
-                name == "fetch_page"
+                matches!(name.as_str(), Some("fetch_page" | "get_weather"))
             );
         }
         let mut spec = legacy;

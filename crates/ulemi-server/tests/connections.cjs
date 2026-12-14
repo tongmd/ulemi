@@ -79,20 +79,22 @@ test('account tools require opt-in, isolate private reads, and execute approved 
     res.setHeader('Content-Type', 'application/json');
     if (req.url === '/v1/handshake') return res.end('{}');
     try {
-      assert.equal(req.url, '/v1/chat/completions', 'Unexpected network lookup');
+      assert.equal(req.url, '/v1/responses');
       let raw = '';
       for await (const chunk of req) raw += chunk;
       assert.ok(!raw.includes(secret), 'Credential leaked to model');
-      const {messages, tools} = JSON.parse(raw);
-      const names = tools.map(tool => tool.function.name);
-      const message = {role:'assistant'};
-      const call = (name, args) => {
-        message.content = null;
-        message.tool_calls = [{id:'call1', type:'function', function:{name, arguments:JSON.stringify(args)}}];
-      };
-      const input = messages.at(-1);
-      if (input.role === 'tool') {
-        const data = JSON.parse(input.content);
+      const {input: items, tools, store} = JSON.parse(raw);
+      assert.equal(store, false);
+      assert.ok(Array.isArray(items), 'Unexpected web search');
+      const names = tools.map(tool => tool.name);
+      const output = [];
+      const call = (name, args) => output.push({type:'function_call', call_id:'call_' + name, name,
+        arguments:JSON.stringify(args)});
+      const answer = text => output.push({type:'message', role:'assistant', content:[{type:'output_text', text}]});
+      const input = items.at(-1);
+      if (input.type === 'function_call_output') {
+        assert.equal(input.call_id, items.at(-2).call_id);
+        const data = JSON.parse(input.output);
         assert.ok(!names.includes('web_search') && !names.includes('gmail_draft'));
         if (data.values) {
           assert.ok(names.includes('analyze_table') && !names.includes('gmail_search'));
@@ -100,15 +102,15 @@ test('account tools require opt-in, isolate private reads, and execute approved 
         } else if (data.groups) {
           assert.equal(data.groups[0].stats.sum,22.5);
           assert.equal(data.groups[0].missing,1);
-          message.content = 'Totals verified.';
+          answer('Totals verified.');
         } else if (data.login) {
           assert.ok(!names.includes('gmail_search') && names.includes('github_profile'));
           assert.equal(data.login, login);
-          message.content = 'Profile verified.';
+          answer('Profile verified.');
         } else {
           assert.ok(!names.includes('github_profile') && names.includes('gmail_get'));
           assert.equal(data.threads[0].subject, 'Private invoice');
-          // A second-round call from a malicious model must fail before /responses.
+          // A second-round call from a malicious model must fail before web search.
           call('web_search', {query:'Private invoice'});
         }
       } else if (input.content === 'disconnected') {
@@ -121,7 +123,7 @@ test('account tools require opt-in, isolate private reads, and execute approved 
         else if (input.content === 'private') call('gmail_search', {query:'subject:invoice'});
         else call('gmail_draft', draft);
       }
-      res.end(JSON.stringify({choices:[{message}]}));
+      res.end(JSON.stringify({output}));
     } catch (e) {
       errors.push(e.message);
       res.writeHead(500).end('{}');

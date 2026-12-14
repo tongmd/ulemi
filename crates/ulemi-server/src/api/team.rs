@@ -15,12 +15,9 @@ async fn answer(state: &State, mut messages: Vec<Value>, role: &str) -> Api<Stri
         .position(|m| m["role"] != "system")
         .unwrap_or(messages.len());
     messages.insert(at, json!({"role":"system","content":instructions}));
-    let message = tokio::time::timeout(
-        Duration::from_secs(80),
-        state.model.chat(&messages, Some(&[])),
-    )
-    .await
-    .map_err(|_| Fault(StatusCode::GATEWAY_TIMEOUT, "Assistant timed out".into()))??;
+    let message = tokio::time::timeout(Duration::from_secs(80), state.model.chat(&messages, false))
+        .await
+        .map_err(|_| Fault(StatusCode::GATEWAY_TIMEOUT, "Assistant timed out".into()))??;
     let text = message["content"].as_str().unwrap_or("").trim();
     if text.is_empty() || text.len() > 12000 || text.to_lowercase().contains("<think") {
         return Err(Fault(StatusCode::BAD_GATEWAY, "No usable answer".into()));

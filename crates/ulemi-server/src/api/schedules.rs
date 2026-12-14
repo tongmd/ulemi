@@ -288,7 +288,7 @@ async fn dispatch(state: State, key: String, at: u64) -> Api<()> {
         action: Some(s.action.clone()),
         expected_version: Some(s.expected_version),
     };
-    if let Err(err) = agent::start(state.clone(), s.app_id.clone(), turn).await {
+    if let Err(err) = agent::start(state.active(), s.app_id.clone(), turn).await {
         if err.0 != StatusCode::SERVICE_UNAVAILABLE {
             let claimed = json!(s);
             s.retry_unless_present = None;

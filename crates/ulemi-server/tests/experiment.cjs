@@ -16,10 +16,11 @@ async function isolated(t,respond) {
     res.setHeader('content-type','application/json');
     if(req.url==='/v1/handshake')return res.end('{}');
     try {
-      assert.equal(req.url,'/v1/chat/completions');
       let body='';
       for await(const chunk of req)body+=chunk;
       const message=await respond(JSON.parse(body));
+      assert.equal(req.url,message.output?'/v1/responses':'/v1/chat/completions');
+      if(message.output)return res.end(JSON.stringify(message));
       res.end(JSON.stringify({choices:[{message:{role:'assistant',...message}}]}));
     } catch(e) {errors.push(e);res.writeHead(500).end();}
   });
@@ -147,9 +148,9 @@ test('show_widget produces an interactive checklist in desktop history without c
   let calls=0;
   const {host,api,done}=await isolated(t,({tools})=>{
     calls++;
-    assert.ok(tools.some(v=>v.function.name==='show_widget'));
-    return {content:null,tool_calls:[{id:'card',type:'function',function:{name:'show_widget',
-      arguments:JSON.stringify({...widget,answer:'Pack these.'})}}]};
+    assert.ok(tools.some(v=>v.name==='show_widget'));
+    return {output:[{call_id:'card',type:'function_call',name:'show_widget',
+      arguments:JSON.stringify({...widget,answer:'Pack these.'})}]};
   });
   await api('desk',{request_id:'trip',prompt:'Show a packing checklist'},202);
   const reply=await done('desk/trip');

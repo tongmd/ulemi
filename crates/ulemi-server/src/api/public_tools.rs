@@ -13,7 +13,7 @@ pub(super) fn definitions() -> Vec<Value> {
     vec![
         tool(
             "get_weather",
-            "Current weather and three days of forecasts from Open-Meteo. Use the city name only, preferably in English. Check the returned place.",
+            "Current weather and three days of forecasts from Open-Meteo. Copy the city name exactly from the current request in its original language. Check the returned place.",
             &["city"],
         ),
         tool(
@@ -132,34 +132,94 @@ async fn github(owner: &str, repo: &str) -> Result<Value, String> {
     )
 }
 
-async fn papers(query: &str) -> Result<Value, String> {
+fn publication_date(item: &Value) -> Option<chrono::NaiveDate> {
+    let date = &item["published"]["date-parts"][0];
+    chrono::NaiveDate::from_ymd_opt(
+        date[0].as_u64()?.try_into().ok()?,
+        date[1].as_u64()?.try_into().ok()?,
+        date[2].as_u64()?.try_into().ok()?,
+    )
+}
+
+// Preserve relevance-based searches for chat. Watch actions narrow the fixed
+// endpoint to recent papers, and verify exact dates again in the response.
+pub(super) async fn papers(args: &Value, recent: bool) -> Result<Value, String> {
+    static SLOTS: Semaphore = Semaphore::const_new(4);
+    let _slot = SLOTS.try_acquire().map_err(|_| "Paper searches are busy")?;
+    let query = arg(args, "query")?;
     let mut url = reqwest::Url::parse(
-        "https://api.crossref.org/works?rows=4&select=title,DOI,published,container-title",
+        "https://api.crossref.org/works?select=title,DOI,published,container-title",
     )
     .unwrap();
-    url.query_pairs_mut()
-        .append_pair("query.bibliographic", query);
+    let end = chrono::DateTime::from_timestamp_millis(now() as i64)
+        .unwrap()
+        .date_naive();
+    let start = end - chrono::Days::new(29);
+    if recent {
+        url.query_pairs_mut().append_pair("rows","12")
+            .append_pair("query.title", query)
+            .append_pair("filter", &format!("from-pub-date:{start},until-pub-date:{end},type:journal-article,type:proceedings-article,type:posted-content"));
+    } else {
+        url.query_pairs_mut()
+            .append_pair("rows", "4")
+            .append_pair("query.bibliographic", query);
+    }
     let v = get(url.as_str()).await?;
     let items = v["message"]["items"]
         .as_array()
         .ok_or("Missing publication results")?;
-    let mut sources = vec![json!({"title":"Crossref","url":url.as_str()})];
+    let words: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
     let mut works = Vec::new();
-    for item in items.iter().take(4) {
-        let Some(title) = item["title"][0].as_str() else {
+    let mut seen = std::collections::HashSet::new();
+    for item in items.iter().take(if recent { 12 } else { 4 }) {
+        let Some(title) = item["title"][0]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && v.len() <= 720)
+        else {
             continue;
         };
         let Some(doi) = item["DOI"].as_str().filter(|s| {
             s.starts_with("10.")
                 && s.len() <= 240
+                && s.split_once('/').is_some_and(|(prefix, suffix)| {
+                    prefix.len() >= 7
+                        && prefix[3..].bytes().all(|b| b.is_ascii_digit())
+                        && !suffix.is_empty()
+                })
+                && !s.split('/').any(|p| matches!(p, "." | ".."))
                 && s.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"./-_():;".contains(&b))
         }) else {
             continue;
         };
-        works.push(json!({"title":title,"doi":doi,"year":item["published"]["date-parts"][0][0],"venue":item["container-title"][0]}));
-        sources.push(json!({"title":title,"url":format!("https://doi.org/{doi}")}));
+        let date = publication_date(item);
+        if recent && !date.is_some_and(|d| (start..=end).contains(&d)) {
+            continue;
+        }
+        let lower = title.to_lowercase();
+        if recent && words.iter().all(|word| !lower.contains(word)) {
+            continue;
+        }
+        if !seen.insert(doi.to_ascii_lowercase()) || !seen.insert(lower) {
+            continue;
+        }
+        let link = format!("https://doi.org/{doi}");
+        works.push(
+            json!({"title":title,"doi":doi,"url":link,"date":date.map(|d|d.to_string()),
+            "year":item["published"]["date-parts"][0][0],"venue":item["container-title"][0]}),
+        );
     }
+    if recent {
+        works.sort_by(|a, b| b["date"].as_str().cmp(&a["date"].as_str()));
+        works.truncate(6);
+    }
+    let mut sources = vec![json!({"title":"Crossref","url":url.as_str()})];
+    sources.extend(
+        works
+            .iter()
+            .map(|w| json!({"title":w["title"],"url":w["url"]})),
+    );
     Ok(json!({"works":works,"sources":sources}))
 }
 
@@ -181,7 +241,7 @@ pub(super) async fn run(name: &str, args: &Value) -> Option<Result<Value, String
             "get_weather" => weather(arg(args, "city")?).await?,
             "exchange_rate" => rate(arg(args, "from")?, arg(args, "to")?).await?,
             "github_repo" => github(arg(args, "owner")?, arg(args, "repo")?).await?,
-            _ => papers(arg(args, "query")?).await?,
+            _ => papers(args, false).await?,
         };
         if result.to_string().len() > 12_000 {
             return Err("Public result too large".to_owned());

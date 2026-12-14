@@ -1017,7 +1017,19 @@ function confirmAction(prompt,context) {
   return ask(prompt,context);
 }
 function describe(action) {
-  return action.steps.map(step=>[step.op==='search_papers'?bilingual('发送主题关键词到 Crossref 检索论文','Send topic keywords to Crossref'):t(step.op),step.field,step.fields?.join(", "),step.title,step.url,step.prompt,step.contains].filter(Boolean).join(' ')).join(' → ');
+  const labels = new Map();
+  function collect(node) {
+    if (node?.props?.label) labels.set(node.id,node.props.label);
+    node?.children?.forEach(collect);
+  }
+  collect(current.spec.root);
+  const label = id => labels.get(id) || id;
+  return action.steps.map(step=>{
+    if (step.op==='search_papers') return bilingual('将检索关键词发送到 Crossref','Send search keywords to Crossref');
+    if (step.op==='inputs') return step.fields.map(label).join(locale==='zh'?'、':', ');
+    if (step.op==='analyze') return bilingual('交给当前模型分析','Analyze with the selected model');
+    return [t(step.op),label(step.field),step.title,step.url,step.contains].filter(Boolean).join(' ');
+  }).join(' → ');
 }
 function runAction(name,context,fromFrame=false) {
   const action=current.spec.actions?.find(a=>a.id===name);

@@ -12,6 +12,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 mod actions;
 mod agent;
+mod chat_tools;
 mod connections;
 mod desk;
 mod desk_tools;
@@ -25,6 +26,7 @@ mod lookup;
 mod mail;
 mod mcp;
 mod overview;
+mod provider;
 mod public_tools;
 #[cfg(test)]
 mod run_tests;
@@ -58,7 +60,8 @@ type Api<T> = Result<T, Fault>;
 #[derive(Clone)]
 pub struct State {
     pub store: Store,
-    model: Model,
+    model: Arc<Model>,
+    providers: Arc<provider::Providers>,
     runs: agent::Runs,
     canon: Canon,
     streams: Arc<Mutex<HashMap<String, broadcast::Sender<Value>>>>,
@@ -74,9 +77,11 @@ impl State {
                 let _ = handshake_client.handshake().await;
             });
         }
+        let providers = Arc::new(provider::Providers::new());
         Self {
             store,
-            model: Model::new(),
+            model: providers.live.load_full(),
+            providers,
             runs: agent::Runs::default(),
             canon,
             streams: Arc::default(),
@@ -129,7 +134,8 @@ pub async fn startup(state: &State) -> Result<(), Error> {
 }
 
 pub fn router(state: State) -> Router {
-    Router::new()
+    Router::<provider::Workspace>::new()
+        .route("/api/provider", get(provider::read).put(provider::set))
         .route(
             "/",
             get(|| async { Html(include_str!("../../../web/index.html")) }),
@@ -298,7 +304,7 @@ pub fn router(state: State) -> Router {
         .route("/api/jobs/{id}/events", get(events))
         .route("/api/memory", get(memory).put(edit_memory))
         .layer(middleware::from_fn_with_state(state.clone(), protect))
-        .with_state(state)
+        .with_state(provider::Workspace(state))
 }
 
 async fn protect(Extract(state): Extract<State>, request: Request, next: Next) -> Response {

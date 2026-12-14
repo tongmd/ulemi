@@ -8,7 +8,7 @@ function initStudio() {
   const labels = {
     studio:['高级设置','Advanced'], collaborate:['协作','Collaborate'], appHub:['应用中心','Mini apps'], extensionHub:['扩展','Extensions'],
     source:['查看源码','Source'], draft:['起草','Draft'], review:['独立核查','Independent review'],
-    prompts:['指令','Prompts'], skills:['技能','Skills'], toolList:['工具','Tools'],
+    provider:['模型服务','Model service'], prompts:['指令','Prompts'], skills:['技能','Skills'], toolList:['工具','Tools'],
     desktop:['桌面对话','Desktop chat'], generator:['创建应用','App creation'], appPrompt:['应用内助手','App assistant'],
     saveSettings:['保存更改','Save changes'], resetSetting:['恢复默认','Restore default'], trace:['运行详情','Run details']
   };
@@ -17,6 +17,12 @@ function initStudio() {
     strings.en[key]=en;
   }
   $('#studio').onclick=safe(studioDrawer);
+  function clearKey() {
+    const key=$('#provider-key');
+    if (key) key.value='';
+  }
+  $('#drawer').addEventListener('close',clearKey);
+  window.addEventListener('pagehide',clearKey);
   const team=$('#collaborate');
   team.onclick=()=>{
     const enabled=team.getAttribute('aria-pressed')!=='true';
@@ -181,6 +187,109 @@ async function studioDrawer() {
     message.textContent=unchanged ? bilingual('已保存','Saved') : bilingual('仍有未保存的修改','There are unsaved edits');
     return unchanged;
   }
+  async function provider() {
+    const url='/api/provider', section=element('section');
+    panel.append(section);
+    let saved=await api(url);
+    if (!section.isConnected) return;
+    const services={
+      ulemi:[bilingual('Ulemi 默认服务','Ulemi default'),'',saved.default_model],
+      openai:['OpenAI','https://api.openai.com/v1','gpt-6.3-astra','responses'],
+      deepseek:['DeepSeek','https://api.deepseek.com','deepseek-flash','chat'],
+      qwen:['Qwen','https://dashscope.aliyuncs.com/compatible-mode/v1','qwen-plus','chat'],
+      gemini:['Gemini','https://generativelanguage.googleapis.com/v1beta/openai','gemini-4-hydrogen','chat'],
+      custom:[bilingual('自定义兼容 API','Custom compatible API'),'','','chat']
+    };
+    function active() {
+      if (!saved.custom) return 'ulemi';
+      return Object.keys(services).find(id=>services[id][1]===saved.endpoint && services[id][3]===saved.protocol) || 'custom';
+    }
+    function display(id,draft=id===active()?saved:null) {
+      data.model=saved.model;
+      section.replaceChildren();
+      message.textContent='';
+      function control(text,tag='input') {
+        const label=element('label','',text), node=element(tag);
+        label.append(node); section.append(label);
+        return node;
+      }
+      section.append(note(bilingual('当前模型 ','Current model ')+saved.model+bilingual('。所有设备共用此设置。','. All devices share this setting.')));
+      const choice=control(bilingual('服务商','Provider'),'select');
+      for (const [key,[name]] of Object.entries(services)) choice.add(new Option(name,key));
+      choice.value=id;
+      choice.onchange=()=>display(choice.value);
+      const [,base,modelName,protocol]=services[id];
+      const custom=id!=='ulemi';
+      const saveButton=action(custom?bilingual('测试并保存','Test and save'):t('resetSetting'),apply,'primary');
+      const pricing=bilingual('自带 API 时 Ulemi 免费，测试和使用费用由服务商收取。','Ulemi is free with your own API key. Your provider may charge for tests and usage.');
+      if (!custom) {
+        if (saved.custom) section.append(note(bilingual('恢复后将使用 ','Switch back to ')+modelName),toolbar(saveButton));
+        else section.append(note(pricing));
+        return;
+      }
+      const endpoint=control(bilingual('服务地址','API base URL'));
+      endpoint.type='url';
+      endpoint.placeholder='https://api.example.com/v1';
+      endpoint.readOnly=id!=='custom';
+      endpoint.value=draft?.endpoint??base;
+      const model=control(bilingual('模型名','Model name'));
+      model.value=draft?.model??modelName;
+      const method=control(bilingual('协议','Protocol'),'select');
+      method.add(new Option('Chat Completions','chat'));
+      method.add(new Option('Responses','responses'));
+      method.value=draft?.protocol??protocol;
+      method.parentElement.hidden=id!=='custom';
+      const key=control(bilingual('API 密钥','API key'));
+      key.id='provider-key'; key.type='password';
+      for (const field of [key,endpoint,model]) {
+        field.autocomplete='off'; field.spellcheck=false; field.autocapitalize='none';
+        field.setAttribute('autocorrect','off');
+      }
+      section.append(note(pricing));
+      const row=element('div','studio-row'), consent=element('label'), allow=element('input'), target=element('span');
+      allow.type='checkbox';consent.append(allow,target);row.append(consent);
+      section.append(row,toolbar(saveButton));
+      function validate() {
+        let host;
+        try {
+          const address=new URL(endpoint.value.trim());
+          if (address.protocol==='https:' && !address.username && !address.password && !address.search && !address.hash) host=address.host;
+        } catch {}
+        target.textContent=host?bilingual('我同意将密钥、对话、工作区上下文和工具结果发送至 '+host+'。','I agree to send my key, conversations, workspace context and tool results to '+host+'.'):bilingual('请输入有效的 HTTPS 服务地址。','Enter a valid HTTPS base URL.');
+        allow.disabled=!host;
+        saveButton.disabled=!host || !allow.checked || !key.value.trim() || !model.value.trim();
+      }
+      endpoint.oninput=()=>{key.value='';allow.checked=false;validate();};
+      model.oninput=key.oninput=allow.onchange=validate;
+      validate();
+      async function apply() {
+        const config={revision:saved.revision,custom};
+        if (custom) Object.assign(config,{protocol:method.value,endpoint:endpoint.value.trim(),model:model.value.trim()});
+        const pending=api(url,'PUT',custom?{...config,key:key.value.trim()}:config);
+        if (custom) key.value='';
+        message.textContent=t('working');
+        for (const field of section.querySelectorAll('select,input')) field.disabled=true;
+        try {
+          saved=await pending;
+          if (!section.isConnected) return;
+          display(active());
+          message.textContent=bilingual('已保存。之后的请求将使用 ','Saved. Future requests will use ')+saved.model;
+        } catch (error) {
+          if (!section.isConnected) return;
+          if (error.status===409) {
+            saved=await api(url);
+            if (!section.isConnected) return;
+            display(active());
+            message.textContent=bilingual('其他设备已更新设置，请确认后重试。','Settings changed on another device. Check them before trying again.');
+          } else {
+            display(id,config);
+            message.textContent=bilingual('未保存。请检查服务地址、模型和密钥。','Not saved. Check the URL, model and key.');
+          }
+        }
+      }
+    }
+    display(active());
+  }
   function prompts() {
     const section=element('section');
     section.append(chooser(bilingual('系统指令','System prompt'),[['desktop',t('desktop')],['app',t('appPrompt')],['generator',t('generator')]],prompt,id=>prompt=id),
@@ -280,7 +389,7 @@ async function studioDrawer() {
       panel.append(section);
     }
   }
-  const pages={prompts,skills,toolList:tools,MCP:mcp};
+  const pages={provider,prompts,skills,toolList:tools,MCP:mcp};
   function render() {
     panel.replaceChildren();
     message.textContent='';

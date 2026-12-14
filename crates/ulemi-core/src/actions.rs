@@ -55,6 +55,13 @@ pub enum Step {
     Input {
         field: String,
     },
+    Inputs {
+        fields: Vec<String>,
+    },
+    SearchPapers {
+        field: String,
+        empty: String,
+    },
     Checked {
         field: String,
     },
@@ -96,6 +103,8 @@ impl Step {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Input { .. } => "input",
+            Self::Inputs { .. } => "inputs",
+            Self::SearchPapers { .. } => "search_papers",
             Self::Checked { .. } => "checked",
             Self::Unchecked { .. } => "unchecked",
             Self::Selected {} => "selected",
@@ -183,16 +192,26 @@ pub(super) fn validate(
             use Step::*;
             let source = matches!(
                 step,
-                Input { .. } | Checked { .. } | Unchecked { .. } | Selected {} | FetchPage { .. }
+                Input { .. }
+                    | Inputs { .. }
+                    | SearchPapers { .. }
+                    | Checked { .. }
+                    | Unchecked { .. }
+                    | Selected {}
+                    | FetchPage { .. }
             );
             if source != (index == 0) {
                 return Err(
-                    "start with exactly one input, checked, unchecked, selected or fetch_page step"
+                    "start with one input, inputs, search_papers, checked, unchecked, selected or fetch_page step"
                         .into(),
                 );
             }
             let permission = match step {
-                Input { .. } | Checked { .. } | Unchecked { .. } => Some("get_app_state"),
+                Input { .. }
+                | Inputs { .. }
+                | SearchPapers { .. }
+                | Checked { .. }
+                | Unchecked { .. } => Some("get_app_state"),
                 SetField { .. } | SaveNote { .. } | FetchPage { .. } | Analyze { .. } => {
                     Some(step.name())
                 }
@@ -208,6 +227,19 @@ pub(super) fn validate(
                     identifier(field)
                         && root.is_none_or(|node| matches!(find(node, field), Some(Kind::Input)))
                         && (!matches!(step, SetField { .. }) || outputs.insert(field))
+                }
+                Inputs { fields } => {
+                    let mut unique = HashSet::new();
+                    (2..=12).contains(&fields.len())
+                        && fields.iter().all(|f| {
+                            unique.insert(f)
+                                && matches!(root.and_then(|node| find(node, f)), Some(Kind::Input))
+                        })
+                }
+                SearchPapers { field, empty } => {
+                    tools.contains("search_papers")
+                        && label(empty).is_ok()
+                        && matches!(root.and_then(|node| find(node, field)), Some(Kind::Input))
                 }
                 Checked { field } | Unchecked { field } => matches!(
                     root.and_then(|node| find(node, field)),

@@ -283,6 +283,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "chrono"
+version = "0.4.45"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "cipher"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -388,6 +397,7 @@ version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
+ "getrandom 0.4.3",
  "hybrid-array",
  "rand_core 0.10.1",
 ]
@@ -1974,11 +1984,15 @@ dependencies = [
 name = "ulemi-server"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
+ "arc-swap",
  "async-stream",
  "axum",
  "base64 0.22.1",
+ "chrono",
  "clap",
  "csv",
+ "getrandom 0.4.3",
  "reqwest",
  "rustls-rustcrypto",
  "serde",
