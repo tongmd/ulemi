@@ -1,0 +1,303 @@
+'use strict';
+
+let chosenSkill;
+const bilingual = (zh,en) => locale === 'zh' ? zh : en;
+const pretty = value => JSON.stringify(value,null,2);
+
+function initStudio() {
+  const labels = {
+    studio:['高级设置','Advanced'], collaborate:['协作','Collaborate'], localTools:['本机工具','On-device tools'],
+    offlineCopy:['下载独立版','Download standalone tools'],
+    offlineInfo:['在浏览器打开下载的 HTML 文件即可离线使用。数据留在本机，和线上应用分开保存。','Open a downloaded HTML file in a browser. Its data stays on this device, separate from the workspace.'],
+    source:['查看源码','Source'], draft:['起草','Draft'], review:['独立核查','Independent review'],
+    prompts:['指令','Prompts'], skills:['技能','Skills'], toolList:['工具','Tools'],
+    desktop:['桌面对话','Desktop chat'], generator:['创建应用','App creation'], appPrompt:['应用内助手','App assistant'],
+    saveSettings:['保存更改','Save changes'], resetSetting:['恢复默认','Restore default'], trace:['运行详情','Run details']
+  };
+  for (const [key,[zh,en]] of Object.entries(labels)) {
+    strings.zh[key]=zh;
+    strings.en[key]=en;
+  }
+  $('#studio').onclick=safe(studioDrawer);
+  const team=$('#collaborate');
+  team.onclick=()=>{
+    const enabled=team.getAttribute('aria-pressed')!=='true';
+    team.setAttribute('aria-pressed',String(enabled));
+    notice(enabled ? bilingual('下一条消息由两位助手分别起草和核查，再汇总。共调用模型三次，期间不使用工具。','Two assistants draft and check your next message, then combine their answers. Three model calls, no tools.') : '');
+    goal.focus();
+  };
+  $('#chosen-skill').onclick=()=>{ chosenSkill=null; deskModes(!!current); };
+  if (navigator.userAgent.includes(' UlemiAndroid/2')) {
+    $('#local-tools').hidden=false;
+    $('#local-tools').onclick=()=>{ $('#drawer').close(); location.href='ulemi://local'; };
+  }
+}
+
+function deskModes(opened) {
+  const team=$('#collaborate'), chosen=$('#chosen-skill');
+  if (opened) {team.setAttribute('aria-pressed','false');chosenSkill=null;}
+  team.hidden=opened;
+  chosen.hidden=!chosenSkill;
+  if (chosenSkill) {
+    chosen.textContent=chosenSkill.name.slice(0,14)+' ×';
+    chosen.title=chosenSkill.name;
+  }
+}
+function consumeDeskModes() {
+  const team=$('#collaborate');
+  const flags={team:team.getAttribute('aria-pressed')==='true',skill:chosenSkill?.id};
+  team.setAttribute('aria-pressed','false');
+  if (flags.team) notice('');
+  chosenSkill=null;
+  deskModes(false);
+  return flags;
+}
+
+function disclosure(label,cls='studio-card') {
+  const node=element('details',cls);
+  node.append(element('summary','',label));
+  return node;
+}
+
+function sourceButton(parent,load) {
+  let view;
+  return button(t('source'),'quiet',safe(async event=>{
+    const trigger=event.currentTarget;
+    if (view?.isConnected) {view.remove();return;}
+    trigger.disabled=true;
+    try {
+      const spec=await load();
+      if (!trigger.isConnected) return;
+      const raw=spec.mode==='html' ? spec.html : pretty(spec);
+      view=element('section','studio');
+      view.append(element('pre','source-code',raw),button(t('copy'),'quiet',safe(async e=>{
+        const btn=e.currentTarget;
+        await copyAnswer(raw);
+        btn.textContent=t('copied');
+      })));
+      parent.append(view);
+      view.scrollIntoView({block:'nearest'});
+    } finally {trigger.disabled=false;}
+  }));
+}
+
+const elapsed = value => value>=1000 ? (value/1000).toFixed(2)+' s' : Math.round(value)+' ms';
+function liveChildren(node,children) {
+  const snapshot=children.map(c=>c.status).join('/');
+  if (node.dataset.phase===snapshot) return;
+  const open=[...node.querySelectorAll('details')].map(d=>d.open);
+  node.dataset.phase=snapshot;
+  const running=children.some(c=>c.status==='running');
+  node.replaceChildren(element('div','step-line',running ? bilingual('并行协作','Working in parallel') : bilingual('正在汇总','Combining answers')));
+  appendChildren(node,children,open);
+}
+function appendChildren(node,children,open=[]) {
+  children.forEach((child,i)=>{
+    const label=t(child.role)+'  '+t(child.status)+(child.total_ms ? '  '+elapsed(child.total_ms) : '');
+    const detail=disclosure(label,'');
+    detail.open=!!open[i];
+    detail.append(element('pre','',child.answer || child.error || t('thinking')));
+    node.append(detail);
+  });
+}
+function runDetail(row) {
+  const detail=disclosure(t('trace')+(row.total_ms != null ? '  '+elapsed(row.total_ms) : ''),'run-detail');
+  let loaded=false;
+  detail.ontoggle=async()=>{
+    if (!detail.open || loaded) return;
+    loaded=true;
+    const status=element('div','step-line',t('working'));
+    detail.append(status);
+    try {
+      const result=await api('/api/traces/'+encodeURIComponent(row.trace_id));
+      status.textContent=[result.model,t(result.status),result.skill].filter(Boolean).join('  ');
+      if (result.children.length) {
+        detail.append(element('div','step-line',bilingual('主助手 → 起草与核查 → 汇总','Assistant → Draft and check → Synthesis')));
+        appendChildren(detail,result.children);
+      }
+      for (const step of result.steps) {
+        const inner=disclosure((step.ok?'✓ ':'× ')+t(step.name)+'  '+elapsed(step.ms),'');
+        for (const [label,value] of [[bilingual('输入','Input'),step.input],[bilingual('输出','Output'),step.output]]) {
+          const text=value?.private ?
+            [bilingual('已隐藏内容','Content hidden'),value.fields?.join(', '),value.bytes+' B'].filter(Boolean).join('  ') : pretty(value);
+          inner.append(element('div','step-line',label),element('pre','',text));
+        }
+        detail.append(inner);
+      }
+      detail.append(element('div','step-line',result.run));
+    } catch(error) {loaded=false;status.remove();detail.firstChild.textContent=t('trace')+'  '+error.message;}
+  };
+  return detail;
+}
+
+async function studioDrawer() {
+  const body=drawer('studio'), box=element('div','studio');
+  const tabs=element('nav','studio-tabs'), panel=element('div','studio-panel');
+  const message=element('div','studio-muted',t('working'));
+  message.setAttribute('role','status');
+  box.append(tabs,panel,message);
+  body.append(box);
+  const path='/api/studio';
+  let data;
+  try {data=await api(path);}
+  catch(error) {message.textContent=error.message;return;}
+  if (!box.isConnected) return;
+  let settings=data.settings;
+  let activeTab, prompt='desktop', selected=settings.skills[0]?.id;
+  const note=text=>element('p','studio-muted',text);
+  const action=(text,fn,cls='quiet')=>button(text,cls,async event=>{
+    const target=event.currentTarget;
+    target.disabled=true;
+    try {await fn();}
+    catch(error) {
+      message.textContent=error.status===409 ?
+        bilingual('其他页面已经更新了设置。请复制未保存的修改，重新打开后再编辑。','Settings changed in another window. Copy your edits and reopen this panel.') : error.message;
+      message.scrollIntoView({block:'nearest'});
+    } finally {target.disabled=false;}
+  });
+  function field(label,key,item,rows) {
+    const wrap=element('label','',label), input=element(rows?'textarea':'input');
+    input.name=key;
+    if (rows) input.rows=rows;
+    input.value=item[key];
+    input.oninput=()=>{item[key]=input.value;message.textContent='';};
+    wrap.append(input);
+    return wrap;
+  }
+  function chooser(label,choices,value,change) {
+    const wrap=element('label','',label), input=element('select');
+    for (const [key,name] of choices) input.add(new Option(name,key));
+    input.value=value;
+    input.onchange=()=>{change(input.value);render();};
+    wrap.append(input);
+    return wrap;
+  }
+  function toolbar(...items) {
+    const bar=element('div','studio-actions');
+    bar.append(...items);
+    return bar;
+  }
+  async function save() {
+    const sent=pretty(settings);
+    const saved=await api(path,'PUT',settings);
+    const unchanged=sent===pretty(settings);
+    settings.revision=saved.revision;
+    if (!settings.skills.some(s=>s.id===chosenSkill?.id && s.enabled)) {chosenSkill=null;deskModes(!!current);}
+    message.textContent=unchanged ? bilingual('已保存','Saved') : bilingual('仍有未保存的修改','There are unsaved edits');
+    return unchanged;
+  }
+  function prompts() {
+    const section=element('section');
+    section.append(chooser(bilingual('系统指令','System prompt'),[['desktop',t('desktop')],['app',t('appPrompt')],['generator',t('generator')]],prompt,id=>prompt=id),
+      field(data.model,prompt,settings,11),
+      note(bilingual('修改会应用于之后的请求。外部操作仍需确认。','Edits apply to future requests. External actions still require approval.')),
+      toolbar(action(t('saveSettings'),save,'primary'),action(t('resetSetting'),()=>{settings[prompt]=data.defaults[prompt];render();})));
+    panel.append(section);
+  }
+  function skills() {
+    const section=element('section');
+    panel.append(section);
+    const item=settings.skills.find(s=>s.id===selected);
+    if (item) section.append(chooser(bilingual('当前技能','Selected skill'),settings.skills.map(s=>[s.id,s.name]),selected,id=>selected=id));
+    const add=()=>{const skill={id:requestId(),name:bilingual('新技能','New skill'),enabled:true,description:'',body:'',reference:''};settings.skills.push(skill);selected=skill.id;render();};
+    if (item) {
+      const enabled=element('input'), line=element('div','studio-row'),label=element('label');
+      enabled.type='checkbox';
+      enabled.checked=item.enabled;
+      label.append(enabled,bilingual('启用此技能','Enable this skill'));
+      line.append(label,action(bilingual('新建','New'),add));
+      section.append(line,field(bilingual('名称','Name'),'name',item),field(bilingual('适用场景','When to use'),'description',item),
+        field(bilingual('执行指令','Instructions'),'body',item,5),field(bilingual('参考资料','References'),'reference',item,3));
+      const use=action(bilingual('用于下次提问','Use next'),async()=>{
+        if (!(await save())) return;
+        chosenSkill={...item};
+        deskModes(false);
+        $('#drawer').close();
+        goal.focus();
+      });
+      use.disabled=!item.enabled;
+      enabled.onchange=()=>{item.enabled=enabled.checked;use.disabled=!item.enabled;};
+      const remove=()=>{if (!confirm(t('remove')+' '+item.name+'?')) return;settings.skills=settings.skills.filter(s=>s!==item);selected=settings.skills[0]?.id;render();};
+      const actions=[action(t('saveSettings'),save,'primary')];
+      if (!current) actions.push(use);
+      actions.push(action(t('remove'),remove,'danger'));
+      section.append(toolbar(...actions));
+    } else section.append(toolbar(action(bilingual('新建技能','New skill'),add),action(t('saveSettings'),save,'primary')));
+    const transfer=disclosure(bilingual('导入或导出技能','Import or export a skill'));
+    const payload=element('textarea');
+    payload.setAttribute('aria-label',bilingual('技能文本','Skill JSON'));
+    payload.placeholder=bilingual('粘贴技能 JSON','Paste skill JSON');
+    const importSkill=()=>{
+      const invalid=bilingual('请检查技能名称、执行指令和 JSON 格式。','Check the skill name, instructions and JSON format.');
+      let row;
+      try { row=JSON.parse(payload.value); } catch { throw Error(invalid); }
+      const {name,description='',body,reference=''}=row||{};
+      if (![name,description,body,reference].every(v=>typeof v==='string') || !name.trim() || !body.trim()) throw Error(invalid);
+      selected=requestId();
+      settings.skills.push({name,description,body,reference,id:selected,enabled:false});
+      render();
+    };
+    transfer.ontoggle=()=>{
+      if (!item || !transfer.open) return;
+      const {name,description,body,reference}=item;
+      payload.value=pretty({name,description,body,reference});
+    };
+    transfer.append(payload,toolbar(action(bilingual('复制 JSON','Copy JSON'),async()=>{
+      await copyAnswer(payload.value);
+      message.textContent=t('copied');
+    }),action(bilingual('导入为停用的新技能','Import disabled copy'),importSkill)));
+    section.append(transfer);
+    section.append(note(bilingual('保存后生效。启用的技能可以由桌面助手自动选择。','Save to apply. The desktop assistant can select enabled skills automatically.')));
+  }
+  function toolCard(tool) {
+    const title=t(tool.name), card=disclosure(tool.title || title);
+    if (title!==tool.name || tool.title) card.append(element('code','',tool.name));
+    card.append(element('p','',tool.description),element('pre','',pretty(tool.inputSchema || tool.parameters)));
+    return card;
+  }
+  async function tools() {
+    const {tools}=await api(path);
+    if (activeTab!=='toolList') return;
+    const section=element('section'),filter=element('input');
+    filter.type='search';
+    filter.placeholder=bilingual('搜索工具','Search tools')+' ('+tools.length+')';
+    filter.setAttribute('aria-label',filter.placeholder);
+    section.append(filter,note(bilingual('可用工具会随当前应用、对话和账号连接变化。','Availability depends on your apps, conversation and connected accounts.')));
+    panel.append(section);
+    const cards=tools.map(item=>toolCard(item.function));
+    panel.append(...cards);
+    filter.oninput=()=>cards.forEach(card=>{card.hidden=!card.textContent.toLowerCase().includes(filter.value.trim().toLowerCase());});
+  }
+  async function mcp() {
+    const servers=await api('/api/mcp');
+    if (activeTab!=='MCP') return;
+    panel.append(note(bilingual('选择要启用的服务。每次调用都会先显示参数，确认后才执行。','Enable a service to use its tools. Inspect and confirm each call before it runs.')));
+    for (const server of servers) {
+      const section=element('section');
+      section.append(element('h3','',server.local ? bilingual('本地日期计算','Local date calculator') : server.label),
+        note([server.local?bilingual('本地服务','Local service'):bilingual('远程服务','Remote service'),server.protocol].join('  ')));
+      for (const tool of server.tools) section.append(toolCard(tool));
+      const change=async()=>{
+        await api('/api/mcp/'+encodeURIComponent(server.id),'PUT',{enabled:!server.enabled,expected:server.revision});
+        if (activeTab==='MCP') render();
+      };
+      section.append(toolbar(action(server.enabled?bilingual('断开','Disconnect'):bilingual('连接','Connect'),change,server.enabled?'quiet':'primary')));
+      panel.append(section);
+    }
+  }
+  const pages={prompts,skills,toolList:tools,MCP:mcp};
+  function render() {
+    panel.replaceChildren();
+    message.textContent='';
+    for (const tab of tabs.children) tab.setAttribute('aria-pressed',String(activeTab===tab.dataset.tab));
+    const id=activeTab;
+    Promise.resolve(pages[id]()).catch(error=>{if (activeTab===id) message.textContent=error.message;});
+  }
+  for (const key of Object.keys(pages)) {
+    const tab=button(t(key),'quiet',()=>{if (key!==activeTab){activeTab=key;render();}});
+    tab.dataset.tab=key;
+    tabs.append(tab);
+  }
+  activeTab='prompts';
+  render();
+}

@@ -31,12 +31,16 @@ pub(super) fn tool() -> Value {
     )
 }
 
-pub(super) async fn analyze(table: Option<&Value>, args: &Value) -> Result<Value, String> {
+pub(super) fn analyze(
+    table: Option<&Value>,
+    args: &Value,
+    guide: Option<String>,
+) -> Result<Value, String> {
     let mut result = summarize(
         table.ok_or("Provide one complete table with a header row.")?,
         args,
     )?;
-    if let Ok(guide) = library::analysis_guide().await {
+    if let Some(guide) = guide {
         result["analysis_reference"] = json!(guide);
     }
     Ok(result)

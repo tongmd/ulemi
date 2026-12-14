@@ -49,6 +49,8 @@ async function renderA2ui(page, context) {
     if (req.method() === 'GET') {
       if (name === '/') return route.fulfill({contentType:'text/html',body:input.index});
       if (name === '/app.js') return route.fulfill({contentType:'text/javascript',body:input.js});
+      if (name === '/studio.js') return route.fulfill({contentType:'text/javascript',body:input.studio});
+      if (name === '/studio.css') return route.fulfill({contentType:'text/css',body:input.studioCss});
       if (name === '/style.css') return route.fulfill({contentType:'text/css',body:input.css});
       if (name === '/api/apps') return route.fulfill({json:{apps:[{id:app.id,title:spec.title}]}});
       if (name === path) return route.fulfill({json:app});

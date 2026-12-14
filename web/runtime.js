@@ -12,7 +12,7 @@
     getItem(key) { return data.get(String(key)) ?? null; },
     setItem(key,value) {
       key = String(key); value = String(value);
-      if (key.length > 512 || value.length > 120000) throw new DOMException('Record exceeds storage quota','QuotaExceededError');
+      if (key.length > 512 || value.length > 800000 || new TextEncoder().encode(JSON.stringify({key,value})).length>800000) throw new DOMException('Record exceeds storage quota','QuotaExceededError');
       data.set(key,value);
       send('set',{key,value});
     },

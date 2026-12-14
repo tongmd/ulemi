@@ -116,7 +116,7 @@ pub(super) fn write(name: &str) -> bool {
 }
 
 // Compare actual instants even when the two offsets differ.
-fn timestamp(s: &str, date_only: bool) -> Option<i64> {
+pub(super) fn timestamp(s: &str, date_only: bool) -> Option<i64> {
     if !s.is_ascii() {
         return None;
     }

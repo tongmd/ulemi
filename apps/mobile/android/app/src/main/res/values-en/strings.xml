@@ -10,4 +10,7 @@
     <string name="network_error">Unable to connect right now, please check your network and try again</string>
     <string name="empty_password">Please enter your workspace password</string>
     <string name="no_browser">No browser app available</string>
+    <string name="local">On-device tools</string>
+    <string name="local_notice">Saved on this device</string>
+    <string name="local_error">Unable to open this tool.</string>
 </resources>

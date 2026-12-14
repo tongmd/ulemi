@@ -57,7 +57,7 @@ if (!Object.hasOwn(strings,locale)) locale = navigator.language.startsWith('zh')
 // Service names, operation labels and the exact fields shown before a write.
 const connectionLabels = {
   analyze_table:['表格统计','Analyze table'],
-  humanizer:['写作润色','Edit prose'], search_conversations:['搜索历史对话','Search past conversations'],
+  use_skill:['使用技能','Use skill'], mcp_dates_interval:['计算日期间隔','Date interval'], search_conversations:['搜索历史对话','Search past conversations'],
   connections:['连接','Connections'], connectionOff:['未连接','Disconnected'], connectionDisconnect:['断开连接','Disconnect'], connectionTools:['个工具','tools'],
   connectionWarning:[
     '连接后，此私有工作区可通过所选账号读取记录，并将相关内容发送给模型。每次更改外部数据前都需要再次确认。',
@@ -384,6 +384,7 @@ function language() {
 }
 function controls() {
   const opened = !!current;
+  deskModes(opened);
   document.body.classList.toggle('in-app',opened);
   $('#stage').hidden = $('#mode').hidden = !opened;
   $('#mode').textContent = t(revision ? 'revise' : 'agent');
@@ -720,7 +721,7 @@ async function copyAnswer(text) {
 }
 function showAnswer(turn,row) {
   renderAnswer(turn,row,true);
-  if (row.tools?.length) showResult(turn,row,true);
+  if (row.tools?.length || row.trace_id) showResult(turn,row,true);
 }
 function addTurn(id,prompt) {
   const turn = element('article','desk-turn');
@@ -739,13 +740,13 @@ function confirmTool(node,row) {
     content.dir = 'auto';
     fields.append(element('dt','',label),content);
   }
-  field(t('connectionAccount'),row.account);
+  field(row.server_id ? 'MCP' : t('connectionAccount'),row.account);
   for (const [key,value] of Object.entries(row.args)) {
     const id = key === 'to' && row.name === 'calendar_create_event' ? 'end' : key;
-    field(t('field_' + id),value);
+    field(row.server_id ? key : t('field_' + id),typeof value === 'object' ? JSON.stringify(value,null,2) : value);
   }
   const actions = element('div','tool-confirm-actions actions');
-  node.replaceChildren(element('strong','',t(row.name)),fields,actions);
+  node.replaceChildren(element('strong','',row.server_id ? row.title+' / '+row.name : t(row.name)),fields,actions);
   return new Promise(resolve => {
     function decide(confirmed) {
       approve.disabled = decline.disabled = true;
@@ -766,11 +767,12 @@ async function askDesk(prompt,restore) {
   const poll = () => api('/api/desk/' + encodeURIComponent(id));
   try {
     let row = restore ? await poll() : await api('/api/desk','POST',{
-      prompt,request_id:id,locale,local_time:new Date().toString(),parent_id:parent[parent.length-1]?.dataset.id
+      ...consumeDeskModes(),prompt,request_id:id,locale,local_time:new Date().toString(),parent_id:parent[parent.length-1]?.dataset.id
     });
     turn.firstChild.textContent = row.prompt;
     async function settled(receipt) {
       while (receipt.status === 'running' && turn.isConnected) {
+        if (receipt.children) liveChildren(pending,receipt.children);
         await new Promise(resolve => setTimeout(resolve,650));
         receipt = await poll();
       }
@@ -788,7 +790,10 @@ async function askDesk(prompt,restore) {
       row = await settled(await api('/api/desk/' + encodeURIComponent(id) + '/confirm','POST',{confirmed}));
     }
     if (!turn.isConnected) return;
-    if (row.status !== 'done') throw new Error(row.error || t('failed'));
+    if (row.status !== 'done') {
+      if (row.trace_id) turn.append(runDetail(row));
+      throw new Error(row.error || t('failed'));
+    }
     if (row.intent === 'answered') {
       turn.dataset.answered = '';
       pending.remove();
@@ -846,6 +851,7 @@ function showResult(node, result, live=false) {
     else node.append(element('p','',result.error || t(result.status)));
   }
   if (trace.childElementCount) node.append(trace);
+  if (result.trace_id) node.append(runDetail(result));
 }
 const active = new Map(), latest = new Map(), waiting = new Map();
 const runPath = row => '/api/apps/'+row.app_id+'/runs/'+row.id;
@@ -1396,7 +1402,7 @@ window.addEventListener('message',async event => {
   }
   if (message.action === 'set' || message.action === 'remove') {
     if (typeof message.key !== 'string' || message.key.length > 512) return;
-    if (message.action === 'set' && (typeof message.value !== 'string' || message.value.length > 120000)) return;
+    if (message.action === 'set' && (typeof message.value !== 'string' || message.value.length > 800000)) return;
     await save(app.id,message.key,message.action === 'set' ? message.value : undefined,true);
   } else if (['ai','run'].includes(message.action) && typeof message.id==='string') {
     try {
@@ -1490,6 +1496,7 @@ async function versionsDrawer() {
       }
       row.append(preview);
     })));
+    actions.append(sourceButton(row,async () => (await api(base+'/versions/'+v.version)).spec));
     if (v.version<app.version) actions.append(button(t('rollback'),'quiet',safe(async e=>{
       if (!confirm(t('rollback')+' v'+v.version+'?\n'+t('preserved'))) return;
       e.target.disabled=true;
@@ -1585,7 +1592,7 @@ async function manage() {
     location.hash = '';
   })));
   body.append(element('p','mono',app.spec.title + '  v' + app.version),actions,
-    actionGroup(button(t('versions'),'quiet',safe(versionsDrawer)),button(t('schedules'),'quiet',safe(schedulesDrawer))));
+    actionGroup(sourceButton(body,() => app.spec),button(t('versions'),'quiet',safe(versionsDrawer)),button(t('schedules'),'quiet',safe(schedulesDrawer))));
   if (hasConflicts(app.id)) body.append(button(t('conflicts'),'quiet',conflictsDrawer));
   if (app.spec.agent) {
     body.append(element('p','',app.spec.agent.instructions),
@@ -1637,21 +1644,18 @@ $('#examples').onclick = safe(async () => {
   const entries = await api('/api/library');
   if (!entries.length || drawerMode !== 'starters' || !$('#drawer').open) return;
   body.append(element('h3','',locale === 'zh' ? '更多应用' : 'More apps'));
-  const notices = element('details','connection-tools');
-  notices.append(element('summary','',locale === 'zh' ? '来源与许可' : 'Sources and licenses'));
-  const guides = [{id:'humanizer',zh:'写作润色',title:'Humanizer'},{id:'data-analysis',zh:'数据分析',title:'Data Analysis'}];
-  for (const item of [...entries,...guides]) {
+  const downloads = element('details','studio-card');
+  downloads.append(element('summary','',t('offlineCopy')),element('p','studio-muted',t('offlineInfo')));
+  for (const item of entries) {
     const label = locale === 'zh' ? item.zh : item.title;
-    if (!guides.includes(item)) starter(item.id,label);
-    const notice = element('details');
-    notice.append(element('summary','',label));
-    notice.ontoggle = safe(async () => {
-      if (notice.open && notice.childElementCount===1)
-        notice.append(element('div','desk-answer',await api('/api/library/'+encodeURIComponent(item.id)+'/license')));
-    });
-    notices.append(notice);
+    starter(item.id,label);
+    const link = element('a','quiet',label);
+    link.href = '/api/library/'+encodeURIComponent(item.id)+'/download/'+locale;
+    link.download = 'ulemi-'+item.id+'.html';
+    downloads.append(link);
   }
-  body.append(notices);
+  if (!android) body.append(downloads);
+  else if (!$('#local-tools').hidden) body.append(button(t('localTools'),'quiet',() => $('#local-tools').click()));
 });
 $('#mode').onclick = () => { revision = !revision; controls(); goal.focus(); };
 $('#language').onclick = () => {
@@ -1747,6 +1751,7 @@ document.addEventListener('keydown',event => {
   }
 });
 window.addEventListener('hashchange',safe(route));
+initStudio();
 followRuns();
 language();
 if (location.hash) safe(refreshGallery)();
