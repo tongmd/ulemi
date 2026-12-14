@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#EEF3F0">
+  <title>Ulemi</title>
+  <link rel="icon" href="/favicon.ico" sizes="any">
+  <link rel="stylesheet" href="/login.css">
+  <script defer src="/login.js"></script>
+</head>
+<body>
+  <header class="page-bar">
+    <button id="language" type="button" class="lang-btn" data-en="中文">EN</button>
+  </header>
+
+  <main class="auth-card">
+    <header class="brand-head">
+      <h1 id="brand-title" class="brand-title">Ulemi</h1>
+    </header>
+
+    <p id="notice" class="notice" role="status" hidden></p>
+
+    <section id="signin" class="auth-section" aria-labelledby="signin-lead">
+      <p id="signin-lead" class="section-lead" data-en="Sign in to continue">登录以继续</p>
+
+      <div class="oauth-group">
+        <button id="google" hidden type="button" class="oauth-btn">
+          <svg class="oauth-icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+            <path fill="#4285F4" d="M21.805 12.23c0-.72-.065-1.41-.185-2.075H12v3.925h5.495a4.7 4.7 0 0 1-2.04 3.085v2.56h3.3c1.93-1.78 3.05-4.4 3.05-7.495Z"/>
+            <path fill="#34A853" d="M12 22.2c2.76 0 5.075-.915 6.765-2.475l-3.3-2.56c-.915.615-2.085.98-3.465.98-2.665 0-4.92-1.8-5.725-4.22H2.86v2.645A10.22 10.22 0 0 0 12 22.2Z"/>
+            <path fill="#FBBC05" d="M6.275 13.925a6.13 6.13 0 0 1 0-3.85V7.43H2.86a10.22 10.22 0 0 0 0 9.14l3.415-2.645Z"/>
+            <path fill="#EA4335" d="M12 5.855c1.5 0 2.85.515 3.91 1.53l2.93-2.93C17.07 2.8 14.755 1.8 12 1.8a10.22 10.22 0 0 0-9.14 5.63l3.415 2.645c.805-2.42 3.06-4.22 5.725-4.22Z"/>
+          </svg>
+          <span data-en="Continue with Google">使用 Google 登录</span>
+        </button>
+
+        <button id="github" hidden type="button" class="oauth-btn">
+          <svg class="oauth-icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+            <path fill="currentColor" d="M12 2C6.475 2 2 6.588 2 12.253c0 4.53 2.862 8.372 6.838 9.727.5.095.687-.222.687-.492 0-.242-.01-.886-.014-1.74-2.782.618-3.369-1.375-3.369-1.375-.455-1.184-1.11-1.5-1.11-1.5-.908-.636.069-.623.069-.623 1.004.072 1.532 1.057 1.532 1.057.892 1.568 2.341 1.115 2.91.852.092-.662.35-1.115.636-1.371-2.22-.26-4.555-1.139-4.555-5.07 0-1.12.39-2.035 1.03-2.752-.103-.26-.446-1.303.098-2.716 0 0 .84-.276 2.75 1.051A9.38 9.38 0 0 1 12 6.957c.85.004 1.705.118 2.504.346 1.909-1.327 2.748-1.051 2.748-1.051.546 1.413.203 2.456.1 2.716.64.717 1.028 1.632 1.028 2.752 0 3.941-2.339 4.807-4.566 5.061.359.318.678.943.678 1.9 0 1.372-.012 2.478-.012 2.815 0 .273.185.592.694.491C19.142 20.62 22 16.78 22 12.253 22 6.588 17.523 2 12 2Z"/>
+          </svg>
+          <span data-en="Continue with GitHub">使用 GitHub 登录</span>
+        </button>
+      </div>
+
+      <div class="divider" hidden aria-hidden="true">
+        <span data-en="or">或</span>
+      </div>
+
+      <form method="post" id="email-form" hidden class="auth-form">
+        <div class="field-group">
+          <label class="field-label" for="email" data-en="Email">邮箱</label>
+          <input id="email" name="email" type="email" required autocomplete="email" inputmode="email" placeholder="name@example.com" spellcheck="false">
+        </div>
+        <button type="submit" class="btn-primary" data-en="Send verification code">发送验证码</button>
+      </form>
+
+      <form method="post" id="verify-form" class="auth-form" hidden>
+        <p class="verify-hint">
+          <span data-en="Verification code sent to">验证码已发送至</span>
+          <span id="sent-to" class="sent-email"></span>
+        </p>
+        <div class="field-group">
+          <label class="field-label" for="code" data-en="6-digit verification code">6 位验证码</label>
+          <input id="code" name="code" type="text" inputmode="numeric" required autocomplete="one-time-code" placeholder="000000" spellcheck="false">
+        </div>
+        <button type="submit" class="btn-primary" data-en="Verify and sign in">验证并登录</button>
+        <button id="change" type="button" class="btn-ghost" data-en="Change email">更换邮箱</button>
+      </form>
+
+      <p class="signup-note" hidden data-en="Your account is created automatically after your first verification.">首次验证后将自动创建账号</p>
+
+      <details id="private" hidden class="private-access">
+        <summary class="private-summary">
+          <span data-en="Workspace password">工作区密码登录</span>
+        </summary>
+        <form method="post" id="password-form" class="auth-form private-form">
+          <div class="field-group">
+            <label class="field-label" for="password" data-en="Workspace password">工作区密码</label>
+            <input id="password" name="password" type="password" required autocomplete="current-password">
+          </div>
+          <button type="submit" class="btn-secondary" data-en="Sign in">登录</button>
+        </form>
+      </details>
+    </section>
+
+    <section id="device" class="auth-section device-section" aria-labelledby="device-title" hidden>
+      <div class="device-head">
+        <h2 id="device-title" class="section-title" data-en="Authorize Ulemi App">授权 Ulemi 应用</h2>
+        <p class="section-lead" data-en="Issue a one-time code to sign in from the app.">生成一次性登录码以连接应用</p>
+      </div>
+
+      <button id="issue" type="button" class="btn-primary" data-en="Generate sign-in code">生成登录码</button>
+
+      <div class="pair-box">
+        <output id="pair-code" class="pair-code" aria-live="polite"></output>
+        <button id="copy" type="button" class="btn-secondary" hidden data-en="Copy code">复制登录码</button>
+      </div>
+
+      <p class="device-note" data-en="Return to the Ulemi app and paste the sign-in code into the password field. Valid for 3 minutes.">返回 Ulemi 应用，在密码栏粘贴登录码。三分钟内有效。</p>
+
+      <div class="device-footer">
+        <a class="back-link" href="/">
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <path d="M9.75 3.75 5.5 8l4.25 4.25" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span data-en="Back to workspace">返回工作区</span>
+        </a>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

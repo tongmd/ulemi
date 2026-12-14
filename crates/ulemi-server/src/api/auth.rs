@@ -1,0 +1,784 @@
+//! The public endpoint authenticates before selecting a private workspace.
+//! Only digest keys and opaque workspace IDs are persisted in the account store.
+use super::*;
+use axum::{
+    extract::DefaultBodyLimit,
+    http::{HeaderMap, Method},
+    response::Redirect,
+};
+use sha2::{Digest, Sha256};
+use std::{
+    path::{Path as FilePath, PathBuf},
+    process::Stdio,
+};
+use subtle::ConstantTimeEq;
+use tokio::{io::AsyncWriteExt, sync::OnceCell};
+use tower::ServiceExt;
+
+type StartupError = Box<dyn std::error::Error + Send + Sync>;
+type Hub = Arc<Accounts>;
+const LIFETIME: u64 = 30 * 86400;
+const OWNER: &str = "owner";
+
+#[derive(Clone)]
+pub(super) struct Authenticated;
+
+struct Accounts {
+    origin: String,
+    password: String,
+    mailer: Option<PathBuf>,
+    email_ids: Option<Vec<String>>,
+    registry: Store,
+    root: PathBuf,
+    owner: Router,
+    spaces: std::sync::RwLock<HashMap<String, Arc<OnceCell<Router>>>>,
+    pending: Mutex<Pending>,
+}
+
+#[derive(Default)]
+struct Pending {
+    challenges: HashMap<String, (u64, Challenge)>,
+    limits: HashMap<String, (u64, usize)>,
+}
+
+enum Challenge {
+    Email {
+        workspace: String,
+        proof: String,
+        remaining: u8,
+    },
+    Device(String),
+    OAuth {
+        name: String,
+        verifier: String,
+        next: String,
+    },
+}
+
+fn seconds() -> u64 {
+    (now() / 1000) as u64
+}
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        write!(text, "{b:02x}").unwrap();
+    }
+    text
+}
+fn digest(value: &str) -> String {
+    hex(&Sha256::digest(value))
+}
+fn equal(a: &str, b: &str) -> bool {
+    bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+}
+fn random() -> String {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).expect("secure randomness unavailable");
+    hex(&bytes)
+}
+fn denied() -> Fault {
+    Fault(StatusCode::UNAUTHORIZED, "Sign-in required".into())
+}
+fn busy() -> Fault {
+    Fault(StatusCode::TOO_MANY_REQUESTS, "Try again later".into())
+}
+fn unavailable() -> Fault {
+    Fault(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Sign-in unavailable".into(),
+    )
+}
+
+impl Pending {
+    fn limit(&mut self, key: String, max: usize, ttl: u64) -> Api<()> {
+        let now = seconds();
+        self.limits.retain(|_, (end, _)| *end > now);
+        if self.limits.len() >= 8192 {
+            return Err(busy());
+        }
+        let (_, count) = self.limits.entry(key).or_insert((now + ttl, 0));
+        if *count >= max {
+            return Err(busy());
+        }
+        *count += 1;
+        Ok(())
+    }
+    fn add(&mut self, key: String, challenge: Challenge, ttl: u64) -> Api<()> {
+        let now = seconds();
+        self.challenges.retain(|_, (end, _)| *end > now);
+        if self.challenges.len() >= 4096 {
+            return Err(busy());
+        }
+        self.challenges.insert(key, (now + ttl, challenge));
+        Ok(())
+    }
+    fn take(&mut self, key: &str) -> Api<Challenge> {
+        self.challenges
+            .remove(key)
+            .filter(|(end, _)| *end > seconds())
+            .map(|(_, v)| v)
+            .ok_or_else(denied)
+    }
+}
+
+impl Accounts {
+    fn cookie_name(&self, name: &str) -> String {
+        let prefix = if self.origin.starts_with("https:") {
+            "__Host-"
+        } else {
+            ""
+        };
+        format!("{prefix}ulemi-{name}")
+    }
+    fn cookie<'a>(&self, headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+        let wanted = self.cookie_name(name);
+        headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|s| s.split(';'))
+            .filter_map(|s| s.trim().split_once('='))
+            .find_map(|(k, v)| (k == wanted).then_some(v))
+    }
+    fn set(&self, mut response: Response, name: &str, value: &str, seconds: u64) -> Response {
+        let secure = if self.origin.starts_with("https:") {
+            "; Secure"
+        } else {
+            ""
+        };
+        let value = format!(
+            "{}={value}; Max-Age={seconds}; Path=/; HttpOnly; SameSite=Lax{secure}",
+            self.cookie_name(name)
+        );
+        response.headers_mut().append(
+            header::SET_COOKIE,
+            value.parse().expect("server-generated cookie"),
+        );
+        response
+    }
+    fn credential(&self, headers: &HeaderMap) -> Option<String> {
+        if let Some(header) = headers.get(header::AUTHORIZATION) {
+            let a = header.to_str().ok()?;
+            if let Some(token) = a.strip_prefix("Bearer ") {
+                return Some(token.into());
+            }
+            let pair = String::from_utf8(STANDARD.decode(a.strip_prefix("Basic ")?).ok()?).ok()?;
+            let (name, token) = pair.split_once(':')?;
+            return (!name.is_empty()).then(|| token.to_owned());
+        }
+        self.cookie(headers, "session").map(str::to_owned)
+    }
+    async fn check_owner(&self, headers: &HeaderMap, value: &str) -> Api<()> {
+        let key = ip_limit(headers, "basic");
+        let mut pending = self.pending.lock().await;
+        if pending
+            .limits
+            .get(&key)
+            .is_some_and(|(end, count)| *end > seconds() && *count >= 30)
+        {
+            return Err(busy());
+        }
+        if !equal(&digest(value), &self.password) {
+            pending.limit(key, 30, 60)?;
+            return Err(denied());
+        }
+        Ok(())
+    }
+    async fn identity(&self, headers: &HeaderMap) -> Api<String> {
+        let token = self.credential(headers).ok_or_else(denied)?;
+        if headers.contains_key(header::AUTHORIZATION)
+            && !(token.len() == 67 && token.starts_with("ua_"))
+        {
+            self.check_owner(headers, &token).await?;
+            return Ok(OWNER.into());
+        }
+        if token.len() != 67 || !token.starts_with("ua_") {
+            return Err(denied());
+        }
+        self.registry
+            .snapshot()
+            .get(Table::Accounts, &session_key(&token))
+            .filter(|v| v["expires"].as_u64().is_some_and(|exp| exp > seconds()))
+            .and_then(|v| v["id"].as_str())
+            .map(str::to_owned)
+            .ok_or_else(denied)
+    }
+    async fn issue(&self, id: &str) -> Api<String> {
+        let token = format!("ua_{}", random());
+        let key = session_key(&token);
+        self.registry
+            .write(Mutation {
+                guards: vec![Guard::Missing(Table::Accounts, key.clone())],
+                changes: vec![Change(
+                    Table::Accounts,
+                    key,
+                    Some(json!({"id":id,"expires":seconds()+LIFETIME})),
+                )],
+                ..Default::default()
+            })
+            .await?;
+        Ok(token)
+    }
+    async fn login(&self, workspace: &str, response: Response) -> Api<Response> {
+        let token = self.issue(workspace).await?;
+        Ok(self.set(response, "session", &token, LIFETIME))
+    }
+    fn cell(&self, id: &str) -> Arc<OnceCell<Router>> {
+        if let Some(cell) = self.spaces.read().unwrap().get(id) {
+            return cell.clone();
+        }
+        self.spaces
+            .write()
+            .unwrap()
+            .entry(id.to_owned())
+            .or_default()
+            .clone()
+    }
+    async fn workspace(&self, id: &str) -> Api<Router> {
+        if id == OWNER {
+            return Ok(self.owner.clone());
+        }
+        if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(denied());
+        }
+        let cell = self.cell(id);
+        cell.get_or_try_init(|| async {
+            let path = self.root.join(format!("{id}.redb"));
+            let usage = provider::GuestLimits::new(self.registry.clone(), id.to_owned());
+            let state = tokio::task::spawn_blocking(move || {
+                let store = Store::open(&path, 1024).map_err(|_| unavailable())?;
+                State::guest(store, usage)
+                    .provider_storage(path.with_added_extension("key"))
+                    .map_err(|_| unavailable())
+            })
+            .await
+            .map_err(|_| unavailable())??;
+            startup(&state).await?;
+            Ok(router(state))
+        })
+        .await
+        .cloned()
+    }
+}
+
+fn session_key(token: &str) -> String {
+    format!("session/{}", digest(token))
+}
+fn ip_limit(headers: &HeaderMap, kind: &str) -> String {
+    let ip = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<std::net::IpAddr>().ok());
+    format!("{kind}/{ip:?}")
+}
+
+pub async fn service(state: State, db: &FilePath) -> Result<Router, StartupError> {
+    let Some(raw) = std::env::var_os("ULEMI_PUBLIC_ORIGIN") else {
+        return Ok(router(state));
+    };
+    let origin = raw.into_string().map_err(|_| "Invalid public origin")?;
+    let url = reqwest::Url::parse(&origin)?;
+    if url.origin().ascii_serialization() != origin
+        || !(url.scheme() == "https"
+            || url.scheme() == "http"
+                && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
+    {
+        return Err("Public sign-in requires a canonical HTTPS origin".into());
+    }
+    let password = digest(
+        state
+            .token
+            .as_deref()
+            .ok_or("ULEMI_TOKEN required for public sign-in")?,
+    );
+    let root = db.with_added_extension("workspaces");
+    std::fs::create_dir_all(&root)?;
+    let registry = Store::open(db.with_added_extension("accounts"), 1024)?;
+    let hub = Arc::new(Accounts {
+        origin,
+        password,
+        mailer: std::env::var_os("ULEMI_MAILER").map(PathBuf::from),
+        email_ids: std::env::var_os("ULEMI_SIGNIN_EMAILS").map(|list| {
+            list.to_string_lossy()
+                .split(',')
+                .map(|s| digest(&format!("email:{}", s.trim().to_ascii_lowercase())))
+                .collect()
+        }),
+        registry,
+        root,
+        owner: router(state),
+        spaces: Default::default(),
+        pending: Default::default(),
+    });
+    // Scheduled jobs must resume even when a user has not opened a browser yet.
+    for file in std::fs::read_dir(&hub.root)? {
+        let path = file?.path();
+        if path.extension().is_some_and(|ext| ext == "redb")
+            && let Some(id) = path.file_stem().and_then(|v| v.to_str())
+            && hub.workspace(id).await.is_err()
+        {
+            eprintln!("Could not resume one workspace");
+        }
+    }
+    let registry = hub.registry.clone();
+    tokio::spawn(async move {
+        loop {
+            let now = seconds();
+            let changes = registry
+                .snapshot()
+                .prefix(Table::Accounts, "session/")
+                .filter(|(_, v)| v["expires"].as_u64().is_none_or(|exp| exp <= now))
+                .map(|(key, _)| Change(Table::Accounts, key.into(), None))
+                .collect::<Vec<_>>();
+            if !changes.is_empty() {
+                let _ = registry
+                    .write(Mutation {
+                        changes,
+                        ..Default::default()
+                    })
+                    .await;
+            }
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+    });
+    let public = Router::new()
+        .route(
+            "/health",
+            get(|| async { Json(json!({"status":"ok","service":"ulemi"})) }),
+        )
+        .route(
+            "/favicon.ico",
+            get(|| async {
+                asset(
+                    "image/x-icon",
+                    include_bytes!("../../../../assets/favicon.ico"),
+                )
+            }),
+        )
+        .route(
+            "/login",
+            get(|| async { Html(include_str!("../../../../web/login.html")) }),
+        )
+        .route(
+            "/login.css",
+            get(|| async {
+                asset(
+                    "text/css; charset=utf-8",
+                    include_bytes!("../../../../web/login.css"),
+                )
+            }),
+        )
+        .route(
+            "/login.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../../../../web/login.js"),
+                )
+            }),
+        )
+        .route("/ulemi.apk", get(android_package))
+        .route("/auth/options", get(options))
+        .route("/auth/owner", post(owner))
+        .route("/auth/logout", post(logout))
+        .route("/auth/email/start", post(email_start))
+        .route("/auth/email/verify", post(email_verify))
+        .route("/auth/device", post(pair))
+        .route("/auth/device/exchange", post(exchange))
+        .route("/auth/{provider}", get(authorize))
+        .route("/auth/{provider}/callback", get(callback))
+        .layer(DefaultBodyLimit::max(4096));
+    Ok(public
+        .fallback(dispatch)
+        .layer(middleware::from_fn_with_state(hub.clone(), boundary))
+        .with_state(hub))
+}
+
+async fn boundary(Extract(h): Extract<Hub>, req: Request, next: Next) -> Response {
+    let headers = req.headers();
+    if !matches!(*req.method(), Method::GET | Method::HEAD)
+        && (headers
+            .get(header::ORIGIN)
+            .is_some_and(|v| v != h.origin.as_str())
+            || headers
+                .get("sec-fetch-site")
+                .is_some_and(|v| v != "same-origin" && v != "none"))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.entry(header::CONTENT_SECURITY_POLICY).or_insert(HeaderValue::from_static("default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'"));
+    response
+}
+
+fn cell_link(path: &str) -> bool {
+    path.strip_prefix("/mini/")
+        .and_then(|p| p.strip_suffix('/'))
+        .is_some_and(|id| {
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+        })
+}
+
+async fn dispatch(Extract(h): Extract<Hub>, mut req: Request) -> Api<Response> {
+    let headers = req.headers();
+    let id = match h.identity(headers).await {
+        Ok(id) => id,
+        Err(fault) if fault.0 == StatusCode::TOO_MANY_REQUESTS => return Err(fault),
+        Err(_) => {
+            let path = req.uri().path();
+            let native = headers
+                .get(header::USER_AGENT)
+                .and_then(|s| s.to_str().ok())
+                .is_some_and(|s| s.contains("UlemiAndroid/") || s.contains("UlemiMobile/"));
+            if !native
+                && !headers.contains_key(header::AUTHORIZATION)
+                && req.method() == Method::GET
+            {
+                if path == "/" {
+                    return Ok(Redirect::to("/login").into_response());
+                }
+                if cell_link(path) {
+                    return Ok(Redirect::to(&format!("/login?next={path}")).into_response());
+                }
+            }
+            if native || headers.contains_key(header::AUTHORIZATION) {
+                return Ok((
+                    StatusCode::UNAUTHORIZED,
+                    [(header::WWW_AUTHENTICATE, r#"Basic realm="Ulemi""#)],
+                )
+                    .into_response());
+            }
+            return Err(denied());
+        }
+    };
+    let app = h.workspace(&id).await?;
+    req.extensions_mut().insert(Authenticated);
+    req.headers_mut().remove(header::AUTHORIZATION);
+    req.headers_mut().remove(header::COOKIE);
+    Ok(app.oneshot(req).await.unwrap())
+}
+
+async fn options(Extract(h): Extract<Hub>, headers: HeaderMap) -> Json<Value> {
+    Json(json!({
+        "signed_in": h.identity(&headers).await.is_ok(),
+        "email": h.mailer.is_some(),
+        "restricted": h.email_ids.is_some(),
+        "google": oauth::enabled("google"),
+        "github": oauth::enabled("github")
+    }))
+}
+#[derive(Deserialize)]
+struct Password {
+    password: String,
+}
+async fn owner(
+    Extract(h): Extract<Hub>,
+    headers: HeaderMap,
+    Json(input): Json<Password>,
+) -> Api<Response> {
+    h.check_owner(&headers, &input.password).await?;
+    h.login(OWNER, StatusCode::NO_CONTENT.into_response()).await
+}
+
+async fn logout(Extract(h): Extract<Hub>, headers: HeaderMap) -> Api<Response> {
+    if let Some(token) = h.credential(&headers)
+        && token.starts_with("ua_")
+        && h.registry
+            .snapshot()
+            .get(Table::Accounts, &session_key(&token))
+            .is_some()
+    {
+        h.registry
+            .write(Mutation {
+                changes: vec![Change(Table::Accounts, session_key(&token), None)],
+                ..Default::default()
+            })
+            .await?;
+    }
+    Ok(h.set(StatusCode::NO_CONTENT.into_response(), "session", "", 0))
+}
+
+#[derive(Deserialize)]
+struct Code {
+    code: String,
+}
+
+async fn pair(Extract(h): Extract<Hub>, headers: HeaderMap) -> Api<Json<Value>> {
+    let id = h.identity(&headers).await?;
+    let mut pending = h.pending.lock().await;
+    pending.limit(format!("pair/{id}"), 10, 60)?;
+    const ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+    let mut bytes = [0u8; 10];
+    getrandom::fill(&mut bytes).map_err(|_| unavailable())?;
+    let code: String = "UM-"
+        .chars()
+        .chain(bytes.map(|b| ALPHABET[usize::from(b) % ALPHABET.len()] as char))
+        .collect();
+    pending
+        .challenges
+        .retain(|_, (_, c)| !matches!(c,Challenge::Device(who) if who==&id));
+    pending.add(digest(&code), Challenge::Device(id), 180)?;
+    Ok(Json(json!({"code":code})))
+}
+
+async fn exchange(
+    Extract(h): Extract<Hub>,
+    headers: HeaderMap,
+    Json(input): Json<Code>,
+) -> Api<Json<Value>> {
+    let mut pending = h.pending.lock().await;
+    pending.limit(ip_limit(&headers, "exchange"), 30, 60)?;
+    let code = input.code.trim().to_ascii_uppercase();
+    if !code.starts_with("UM-") || code.len() != 13 {
+        return Err(denied());
+    }
+    let Challenge::Device(id) = pending.take(&digest(&code))? else {
+        return Err(denied());
+    };
+    drop(pending);
+    Ok(Json(json!({"token":h.issue(&id).await?})))
+}
+
+#[derive(Deserialize)]
+struct Address {
+    email: String,
+}
+
+fn valid_address(value: &str) -> bool {
+    let Some((local, domain)) = value.split_once('@') else {
+        return false;
+    };
+    value.len() <= 254
+        && (1..=64).contains(&local.len())
+        && !local.starts_with(['-', '.'])
+        && !local.ends_with('.')
+        && !local.contains("..")
+        && local
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_+".contains(&b))
+        && domain.contains('.')
+        && domain.split('.').all(|part| {
+            (1..=63).contains(&part.len())
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+async fn send_email(exe: &FilePath, address: &str, code: &str) -> Api<()> {
+    let mut child = tokio::process::Command::new(exe)
+        .env_clear()
+        .envs(
+            std::env::vars()
+                .filter(|(key, _)| matches!(key.as_str(), "PATH" | "HOME" | "TMPDIR" | "LANG")),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| unavailable())?;
+    let data = format!("{}\n", json!({"to":address,"code":code}));
+    child
+        .stdin
+        .take()
+        .ok_or_else(unavailable)?
+        .write_all(data.as_bytes())
+        .await
+        .map_err(|_| unavailable())?;
+    if !child.wait().await.is_ok_and(|status| status.success()) {
+        return Err(unavailable());
+    }
+    Ok(())
+}
+
+async fn email_start(
+    Extract(h): Extract<Hub>,
+    headers: HeaderMap,
+    Json(input): Json<Address>,
+) -> Api<Response> {
+    let exe = h.mailer.as_deref().ok_or_else(unavailable)?;
+    let address = input.email.trim().to_ascii_lowercase();
+    if !valid_address(&address) {
+        return Err(Fault::bad("Invalid email"));
+    }
+    let workspace = digest(&format!("email:{address}"));
+    let allowed = h
+        .email_ids
+        .as_ref()
+        .is_none_or(|ids| ids.contains(&workspace));
+    {
+        let mut pending = h.pending.lock().await;
+        pending.limit(format!("cool/{workspace}"), 1, 60)?;
+        pending.limit(format!("mail/{workspace}"), 6, 3600)?;
+        pending.limit(ip_limit(&headers, "mail"), 12, 3600)?;
+        if allowed {
+            pending.limit("mails".into(), 40, 3600)?;
+            pending.limit("daily".into(), 150, 86400)?;
+        }
+    }
+    let browser = random();
+    // Do not disclose the address list or create a redeemable challenge.
+    if !allowed {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        return Ok(h.set(
+            StatusCode::NO_CONTENT.into_response(),
+            "email",
+            &browser,
+            300,
+        ));
+    }
+    let mut digits = String::new();
+    while digits.len() < 6 {
+        let mut b = [0u8; 1];
+        getrandom::fill(&mut b).map_err(|_| unavailable())?;
+        if b[0] < 250 {
+            digits.push(char::from(b'0' + b[0] % 10))
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(15), send_email(exe, &address, &digits))
+        .await
+        .map_err(|_| unavailable())??;
+    let mut pending = h.pending.lock().await;
+    pending
+        .challenges
+        .retain(|_, (_, c)| !matches!(c,Challenge::Email{workspace:id,..} if id==&workspace));
+    pending.add(
+        digest(&browser),
+        Challenge::Email {
+            workspace,
+            proof: digest(&format!("{browser}:{digits}")),
+            remaining: 5,
+        },
+        300,
+    )?;
+    Ok(h.set(
+        StatusCode::NO_CONTENT.into_response(),
+        "email",
+        &browser,
+        300,
+    ))
+}
+
+async fn email_verify(
+    Extract(h): Extract<Hub>,
+    headers: HeaderMap,
+    Json(input): Json<Code>,
+) -> Api<Response> {
+    let browser = h.cookie(&headers, "email").ok_or_else(denied)?;
+    let key = digest(browser);
+    let mut pending = h.pending.lock().await;
+    let Some((
+        end,
+        Challenge::Email {
+            proof, remaining, ..
+        },
+    )) = pending.challenges.get_mut(&key)
+    else {
+        return Err(denied());
+    };
+    if *end <= seconds() || *remaining == 0 {
+        return Err(denied());
+    }
+    *remaining -= 1;
+    if !equal(&digest(&format!("{browser}:{}", input.code)), proof) {
+        return Err(denied());
+    }
+    let Challenge::Email { workspace, .. } = pending.take(&key)? else {
+        return Err(denied());
+    };
+    drop(pending);
+    let response = h
+        .login(&workspace, StatusCode::NO_CONTENT.into_response())
+        .await?;
+    Ok(h.set(response, "email", "", 0))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct OAuthQuery {
+    next: String,
+    state: String,
+    code: String,
+}
+
+async fn authorize(
+    Extract(h): Extract<Hub>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(params): Query<OAuthQuery>,
+) -> Api<Response> {
+    let next = if params.next == "/login?device=1" || cell_link(&params.next) {
+        params.next
+    } else {
+        "/".into()
+    };
+    let browser = random();
+    let state = random();
+    let verifier = random();
+    let url = oauth::begin(&name, &h.origin, &state, &verifier)?;
+    let mut pending = h.pending.lock().await;
+    pending.limit(ip_limit(&headers, "oauth"), 60, 60)?;
+    pending.add(
+        digest(&format!("{name}:{browser}:{state}")),
+        Challenge::OAuth {
+            name,
+            verifier,
+            next,
+        },
+        600,
+    )?;
+    Ok(h.set(Redirect::to(&url).into_response(), "oauth", &browser, 600))
+}
+
+async fn callback(
+    Extract(h): Extract<Hub>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(params): Query<OAuthQuery>,
+) -> Api<Response> {
+    let browser = h.cookie(&headers, "oauth").unwrap_or_default();
+    let key = digest(&format!("{name}:{browser}:{}", params.state));
+    let Ok(Challenge::OAuth {
+        name,
+        verifier,
+        next,
+    }) = h.pending.lock().await.take(&key)
+    else {
+        return Ok(Redirect::to("/login?error=1").into_response());
+    };
+    let result = oauth::finish(&name, &h.origin, &params.code, &verifier).await;
+    let response = match result {
+        Ok(subject) => {
+            h.login(
+                &digest(&format!("{name}:{subject}")),
+                Redirect::to(&next).into_response(),
+            )
+            .await?
+        }
+        Err(_) => Redirect::to(if next == "/login?device=1" {
+            "/login?device=1&error=1"
+        } else {
+            "/login?error=1"
+        })
+        .into_response(),
+    };
+    Ok(h.set(response, "oauth", "", 0))
+}

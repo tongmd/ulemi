@@ -1,4 +1,5 @@
 //! Public search and article extraction. Only the selected provider receives the input.
+use super::State;
 use reqwest::{Client, RequestBuilder, Url};
 use serde_json::{Value, json};
 use std::{sync::LazyLock, time::Duration};
@@ -86,7 +87,16 @@ fn build(client: &Client, input: Lookup<'_>, key: Option<&str>) -> RequestBuilde
     }
 }
 
-async fn request(input: Lookup<'_>) -> Result<Value, String> {
+pub(super) fn firecrawl(state: &State) -> Option<String> {
+    if state.guest {
+        return None;
+    }
+    std::env::var("FIRECRAWL_API_KEY")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+}
+
+async fn request(state: &State, input: Lookup<'_>) -> Result<Value, String> {
     static SLOTS: Semaphore = Semaphore::const_new(12);
     static CLIENT: LazyLock<reqwest::Result<Client>> = LazyLock::new(|| {
         Client::builder()
@@ -112,9 +122,8 @@ async fn request(input: Lookup<'_>) -> Result<Value, String> {
         }
     }
     let client = CLIENT.as_ref().map_err(|_| "Web client unavailable")?;
-    let key = std::env::var("FIRECRAWL_API_KEY").ok();
-    let key = key.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let mut response = build(client, input, key)
+    let key = firecrawl(state);
+    let mut response = build(client, input, key.as_deref().map(str::trim))
         .send()
         .await
         .map_err(|_| "Web request failed")?;
@@ -190,12 +199,12 @@ fn results(data: &Value) -> Result<Value, String> {
     Ok(json!({"results":results,"sources":sources}))
 }
 
-pub(super) async fn search(query: &str) -> Result<Value, String> {
+pub(super) async fn search(state: &State, query: &str) -> Result<Value, String> {
     let query = query.trim();
     if query.is_empty() || query.len() > 600 || query.chars().any(char::is_control) {
         return Err("Use a short public search query".into());
     }
-    results(&request(Lookup::Search(query)).await?)
+    results(&request(state, Lookup::Search(query)).await?)
 }
 
 fn article(url: &str, data: &Value) -> Result<Value, String> {
@@ -231,10 +240,10 @@ fn article(url: &str, data: &Value) -> Result<Value, String> {
     }
 }
 
-pub(super) async fn page(url: &str) -> Result<Value, String> {
+pub(super) async fn page(state: &State, url: &str) -> Result<Value, String> {
     // A fragment is local browser state and can contain credentials.
     let url = url.split('#').next().unwrap_or_default();
-    article(url, &request(Lookup::Page(url)).await?)
+    article(url, &request(state, Lookup::Page(url)).await?)
 }
 
 #[cfg(test)]

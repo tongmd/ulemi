@@ -1,10 +1,132 @@
-//! The server hosts one private workspace. Each request keeps the same model
-//! and connection pool for its entire turn, even if settings change meanwhile.
+//! Each workspace snapshots its model for a whole turn, even across settings changes.
 use super::*;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead};
 use arc_swap::ArcSwap;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::LazyLock};
+
+struct Budget {
+    daily: u64,
+    global: u64,
+    input: usize,
+    output: usize,
+    slots: Semaphore,
+}
+
+static BUDGET: LazyLock<Budget> = LazyLock::new(|| {
+    let setting = |name, default| match std::env::var(name) {
+        Ok(value) => value.trim().parse::<usize>().unwrap_or(0),
+        Err(std::env::VarError::NotPresent) => default,
+        Err(_) => 0,
+    };
+    Budget {
+        daily: setting("ULEMI_GUEST_DAILY_REQUESTS", 30) as u64,
+        global: setting("ULEMI_GUEST_GLOBAL_DAILY_REQUESTS", 300) as u64,
+        input: setting("ULEMI_GUEST_MAX_INPUT_BYTES", 65_536),
+        output: setting("ULEMI_GUEST_MAX_OUTPUT_TOKENS", 4096),
+        slots: Semaphore::new(setting("ULEMI_GUEST_CONCURRENCY", 4).min(Semaphore::MAX_PERMITS)),
+    }
+});
+
+// Only the hosted guest model has this capability. Its counters live in the
+// account database, outside workspace settings and provider revisions.
+#[derive(Clone)]
+pub(super) struct GuestLimits {
+    ledger: Store,
+    account: String,
+}
+
+impl GuestLimits {
+    pub(super) fn new(ledger: Store, id: String) -> Self {
+        Self {
+            ledger,
+            account: format!("quota/guest/{id}"),
+        }
+    }
+
+    pub(super) async fn prepare(
+        &self,
+        path: &str,
+        request: &Value,
+    ) -> Api<(Vec<u8>, tokio::sync::SemaphorePermit<'static>)> {
+        let permit = BUDGET.slots.try_acquire().map_err(|_| {
+            Fault(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Default model busy. Try again shortly.".into(),
+            )
+        })?;
+        let mut request = request.clone();
+        match path {
+            "responses" => {
+                request["max_output_tokens"] = json!(BUDGET.output);
+                if request["tools"]
+                    .as_array()
+                    .is_some_and(|tools| tools.iter().any(|tool| tool["type"] == "web_search"))
+                {
+                    request["max_tool_calls"] = json!(1);
+                }
+            }
+            "chat/completions" => request["max_completion_tokens"] = json!(BUDGET.output),
+            _ => return Err(config_error()),
+        }
+        let body = serde_json::to_vec(&request).map_err(|_| config_error())?;
+        if body.len() > BUDGET.input {
+            return Err(Fault(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Default model context too large. Shorten the request or use your own model."
+                    .into(),
+            ));
+        }
+        self.charge().await?;
+        Ok((body, permit))
+    }
+
+    // Commit both counters before dispatch. A failed or cancelled upstream
+    // request can still incur cost, so it is never refunded on client errors.
+    async fn charge(&self) -> Api<()> {
+        loop {
+            let today = (now() / 86_400_000) as u64;
+            let mut debit = Mutation::default();
+            {
+                let db = self.ledger.snapshot();
+                for (key, limit) in [
+                    (self.account.as_str(), BUDGET.daily),
+                    ("quota/all", BUDGET.global),
+                ] {
+                    let previous = db.get(Table::Accounts, key);
+                    let mut used = 0;
+                    if let Some(value) = previous {
+                        let day = value["day"].as_u64().ok_or(Error::Storage)?;
+                        if day > today {
+                            return Err(Error::Storage.into());
+                        }
+                        if day == today {
+                            used = value["count"].as_u64().ok_or(Error::Storage)?;
+                        }
+                    }
+                    if used >= limit || BUDGET.output == 0 {
+                        return Err(Fault(StatusCode::TOO_MANY_REQUESTS,
+                            "Daily default model limit reached. Try tomorrow (UTC) or use your own model.".into()));
+                    }
+                    debit.guards.push(Guard::Expected(
+                        Table::Accounts,
+                        key.into(),
+                        previous.cloned(),
+                    ));
+                    debit.changes.push(Change(
+                        Table::Accounts,
+                        key.into(),
+                        Some(json!({"day":today,"count":used+1})),
+                    ));
+                }
+            }
+            match self.ledger.write(debit).await {
+                Err(Error::Conflict) => continue,
+                result => return result.map(|_| ()).map_err(Fault::from),
+            }
+        }
+    }
+}
 
 pub(super) struct Providers {
     default: Arc<Model>,
@@ -94,6 +216,7 @@ impl Selection {
         Ok(Model {
             http,
             protocol,
+            usage: None,
             endpoint: url.as_str().trim_end_matches('/').to_owned(),
             key: self.key.clone(),
             name: self.model.clone(),
@@ -105,7 +228,10 @@ impl Selection {
 const STORAGE: &str = "provider/local";
 impl Providers {
     pub(super) fn new() -> Self {
-        let default = Arc::new(Model::new());
+        Self::with_default(Arc::new(Model::new()))
+    }
+
+    pub(super) fn with_default(default: Arc<Model>) -> Self {
         Self {
             live: ArcSwap::new(default.clone()),
             default,
@@ -255,6 +381,132 @@ pub(super) async fn set(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn hosted_guest_requests_are_bounded_across_restarts() {
+        // Real HTTP and redb, with isolated credentials, limits and processes.
+        let Ok(phase) = std::env::var("ULEMI_QUOTA_FIXTURE") else {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", socket.local_addr().unwrap());
+            let echo = Router::new().fallback(post(|body: Json<Value>| async move { body }));
+            let server = tokio::spawn(async move { axum::serve(socket, echo).await.unwrap() });
+            for phase in ["run", "restart"] {
+                let status = tokio::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "api::provider::tests::hosted_guest_requests_are_bounded_across_restarts",
+                    ])
+                    .env_clear()
+                    .current_dir(dir.path())
+                    .env("ULEMI_QUOTA_FIXTURE", phase)
+                    .env("OPENAI_BASE_URL", &url)
+                    .env("OPENAI_API_KEY", "fixture")
+                    .env("ULEMI_GUEST_DAILY_REQUESTS", "2")
+                    .env("ULEMI_GUEST_GLOBAL_DAILY_REQUESTS", "4")
+                    .env("ULEMI_GUEST_CONCURRENCY", "2")
+                    .env("ULEMI_GUEST_MAX_INPUT_BYTES", "512")
+                    .env("ULEMI_GUEST_MAX_OUTPUT_TOKENS", "64")
+                    .status()
+                    .await
+                    .unwrap();
+                assert!(status.success());
+            }
+            server.abort();
+            return;
+        };
+        let _ = rustls_rustcrypto::provider().install_default();
+        let accounts = Store::open("accounts.redb", 64).unwrap();
+        let guest = |id: &str| {
+            State::guest(
+                Store::open(format!("{id}.redb"), 16).unwrap(),
+                GuestLimits::new(accounts.clone(), id.to_owned()),
+            )
+            .provider_storage(format!("{id}.key").into())
+            .unwrap()
+            .active()
+        };
+        let a = guest("a");
+        let body = json!({"input":"test"});
+        let big = json!({"input":"x".repeat(512)});
+        let limited = StatusCode::TOO_MANY_REQUESTS;
+        if phase == "restart" {
+            for (key, count) in [("guest/a", 2), ("guest/b", 2), ("all", 4)] {
+                let db = accounts.snapshot();
+                assert_eq!(
+                    db.get(Table::Accounts, &format!("quota/{key}")).unwrap()["count"],
+                    count
+                );
+            }
+            for state in [a, guest("fresh")] {
+                assert_eq!(
+                    state.model.request("responses", &body).await.unwrap_err().0,
+                    limited
+                );
+            }
+            assert_eq!(Model::new().request("responses", &big).await.unwrap(), big);
+            return;
+        }
+        assert_eq!(
+            a.model.request("responses", &big).await.unwrap_err().0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        let search = json!({"tools":[{"type":"web_search"}]});
+        let sent = a.model.request("responses", &search).await.unwrap();
+        assert_eq!(sent["max_output_tokens"], 64);
+        assert_eq!(sent["max_tool_calls"], 1);
+
+        // Two contenders for the last personal credit. Only one reaches the server.
+        let send = || a.model.request("chat/completions", &body);
+        let (left, right) = tokio::join!(send(), send());
+        let (ok, err) = if left.is_ok() {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        assert_eq!(ok.unwrap()["max_completion_tokens"], 64);
+        assert_eq!(err.unwrap_err().0, limited);
+
+        let selection: Selection = serde_json::from_value(json!({
+            "revision":"custom","custom":true,"model":"test","endpoint":"https://example.org",
+            "protocol":"chat","key":"fixture"
+        }))
+        .unwrap();
+        let mut custom = selection.build().unwrap();
+        custom.http = a.model.http.clone();
+        custom.endpoint = a.model.endpoint.clone();
+        a.providers.live.store(Arc::new(custom));
+        assert_eq!(
+            a.active().model.request("responses", &big).await.unwrap(),
+            big
+        );
+        let reset = serde_json::from_value(json!({"custom":false,"revision":"custom"})).unwrap();
+        let _ = set(Extract(a.active()), Json(reset)).await.unwrap();
+        assert_eq!(
+            a.active()
+                .model
+                .request("responses", &body)
+                .await
+                .unwrap_err()
+                .0,
+            limited
+        );
+
+        let b = guest("b");
+        let send = || b.model.request("responses", &body);
+        let (first, second, busy) = tokio::join!(biased; send(),send(),send());
+        assert!(first.is_ok() && second.is_ok());
+        assert!(busy.unwrap_err().1.contains("busy"));
+        assert_eq!(
+            guest("c")
+                .model
+                .request("responses", &body)
+                .await
+                .unwrap_err()
+                .0,
+            limited
+        );
+    }
 
     #[test]
     fn credentials_are_authenticated_and_never_part_of_the_default() {

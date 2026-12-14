@@ -9,6 +9,7 @@ pub(super) struct Model {
     pub(super) name: String,
     pub(super) protocol: Protocol,
     pub(super) revision: String,
+    pub(super) usage: Option<provider::GuestLimits>,
 }
 
 fn upstream(reason: impl Into<String>) -> Fault {
@@ -25,10 +26,12 @@ impl Model {
         let base =
             std::env::var("OPENAI_BASE_URL").unwrap_or_else(|_| "https://api.openai.com/v1".into());
         Self {
+            usage: None,
             protocol: Protocol::Auto,
             revision: "default".into(),
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
                 .timeout(Duration::from_secs(115))
                 .build()
                 .expect("HTTP client"),
@@ -45,11 +48,22 @@ impl Model {
                 "Model API key is missing".into(),
             ));
         }
-        let mut response = self
+        let builder = self
             .http
             .post(format!("{}/{path}", self.endpoint))
-            .bearer_auth(&self.key)
-            .json(request)
+            .bearer_auth(&self.key);
+        // Keep the permit through the last response chunk, including slow streams.
+        let _permit;
+        let builder = if let Some(usage) = &self.usage {
+            let (body, permit) = usage.prepare(path, request).await?;
+            _permit = permit;
+            builder
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body)
+        } else {
+            builder.json(request)
+        };
+        let mut response = builder
             .send()
             .await
             .map_err(|_| upstream("Model request failed"))?;
@@ -241,11 +255,17 @@ fn public(mut row: Value) -> Value {
     row
 }
 
+fn visible(store: &ulemi_store::StoreSnapshot, row: &Value) -> bool {
+    row["app_id"]
+        .as_str()
+        .is_some_and(|id| store.get(Table::Apps, &account_key(id)).is_some())
+}
+
 fn receipt(state: &State, key: &str) -> Api<Value> {
-    state
-        .store
-        .snapshot()
+    let store = state.store.snapshot();
+    store
         .get(Table::Jobs, key)
+        .filter(|row| visible(&store, row))
         .cloned()
         .ok_or_else(Fault::missing)
 }
@@ -268,10 +288,12 @@ pub(super) async fn stop(
         return Err(Fault::missing());
     }
     let key = key(&id, &request);
-    if let Some(cancel) = state.runs.cancel.lock().await.get(&key) {
+    let running = state.runs.cancel.lock().await;
+    let row = receipt(&state, &key)?;
+    if let Some(cancel) = running.get(&key) {
         cancel.send_replace(true);
     }
-    Ok(Json(receipt(&state, &key)?))
+    Ok(Json(row))
 }
 
 // One stream per browser, including automatic runs. Subscribe before the
@@ -281,11 +303,7 @@ pub(super) fn snapshot(state: &State) -> Value {
     let rows: Vec<_> = ["latest/", "active/"]
         .into_iter()
         .flat_map(|prefix| store.prefix(Table::Jobs, prefix).map(|(_, r)| r))
-        .filter(|r| {
-            r["app_id"]
-                .as_str()
-                .is_some_and(|id| store.get(Table::Apps, &account_key(id)).is_some())
-        })
+        .filter(|r| visible(&store, r))
         .collect();
     json!({"snapshot":rows})
 }
@@ -295,7 +313,8 @@ pub(super) async fn events(Extract(state): Extract<State>) -> impl IntoResponse 
         yield sse(&snapshot(&state));
         loop {
             match updates.recv().await {
-                Ok(row)=>yield sse(&public(row)),
+                Ok(row) if visible(&state.store.snapshot(), &row)=>yield sse(&public(row)),
+                Ok(_) => continue,
                 Err(broadcast::error::RecvError::Lagged(_))=>yield sse(&snapshot(&state)),
                 Err(broadcast::error::RecvError::Closed)=>break,
             }
@@ -727,7 +746,7 @@ impl Session<'_> {
                         } else {
                             tokio::select! {
                                 _=self.stop.wait_for(|v|*v)=>return Err(upstream("Stopped")),
-                                result=tokio::time::timeout_at(deadline,lookup::external(&state.model,name,&args,&turn.prompt,None))=>
+                                result=tokio::time::timeout_at(deadline,lookup::external(state,name,&args,&turn.prompt,None))=>
                                     result.unwrap_or_else(|_|Err("Lookup timed out".into())),
                             }
                         }

@@ -12,11 +12,14 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 mod actions;
 mod agent;
+mod auth;
+pub use auth::service;
 mod chat_tools;
 mod connections;
 mod desk;
 mod desk_tools;
 mod experiment;
+mod gallery;
 mod git_export;
 mod github;
 mod google;
@@ -25,6 +28,7 @@ mod library;
 mod lookup;
 mod mail;
 mod mcp;
+mod oauth;
 mod overview;
 mod provider;
 mod public_tools;
@@ -63,15 +67,30 @@ pub struct State {
     model: Arc<Model>,
     providers: Arc<provider::Providers>,
     runs: agent::Runs,
-    canon: Canon,
+    pub(super) guest: bool,
+    canon: Option<Canon>,
     streams: Arc<Mutex<HashMap<String, broadcast::Sender<Value>>>>,
     workers: Arc<Semaphore>,
     token: Option<Arc<str>>,
 }
 impl State {
     pub fn new(store: Store, token: Option<String>) -> Self {
-        let canon = Canon::default();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        Self::workspace(store, token, false)
+    }
+
+    fn guest(store: Store, usage: provider::GuestLimits) -> Self {
+        let mut state = Self::workspace(store, None, true);
+        Arc::make_mut(&mut state.model).usage = Some(usage);
+        state.providers = Arc::new(provider::Providers::with_default(state.model.clone()));
+        state
+    }
+
+    fn workspace(store: Store, token: Option<String>, guest: bool) -> Self {
+        // Constructing Canon reads the host's credentials. Never create it for a guest.
+        let canon = (!guest).then(Canon::default);
+        if let Some(canon) = &canon
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
             let handshake_client = canon.clone();
             handle.spawn(async move {
                 let _ = handshake_client.handshake().await;
@@ -83,11 +102,16 @@ impl State {
             model: providers.live.load_full(),
             providers,
             runs: agent::Runs::default(),
+            guest,
             canon,
             streams: Arc::default(),
             workers: Arc::new(Semaphore::new(32)),
             token: token.map(Into::into),
         }
+    }
+
+    async fn recall(&self, query: &str) -> Option<Value> {
+        self.canon.as_ref()?.recall(query).await
     }
 }
 
@@ -233,6 +257,16 @@ pub fn router(state: State) -> Router {
             }),
         )
         .route(
+            "/gallery.css",
+            get(|| async {
+                asset(
+                    "text/css; charset=utf-8",
+                    include_bytes!("../../../web/gallery.css"),
+                )
+            }),
+        )
+        .route("/api/gallery", post(gallery::update))
+        .route(
             "/studio.js",
             get(|| async {
                 asset(
@@ -308,6 +342,7 @@ pub fn router(state: State) -> Router {
 }
 
 async fn protect(Extract(state): Extract<State>, request: Request, next: Next) -> Response {
+    let logged_in = request.extensions().get::<auth::Authenticated>().is_some();
     let headers = request.headers();
     let host = headers
         .get(header::HOST)
@@ -327,7 +362,8 @@ async fn protect(Extract(state): Extract<State>, request: Request, next: Next) -
     if headers
         .get("sec-fetch-site")
         .is_some_and(|site| site == "cross-site" && !navigation)
-        || (state.token.is_none()
+        || (!logged_in
+            && state.token.is_none()
             && host.is_some_and(|host| {
                 !host
                     .parse::<axum::http::uri::Authority>()
@@ -338,7 +374,7 @@ async fn protect(Extract(state): Extract<State>, request: Request, next: Next) -
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if let Some(token) = &state.token {
+    if !logged_in && let Some(token) = &state.token {
         let auth = headers
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
@@ -518,7 +554,11 @@ async fn gallery(Extract(state): Extract<State>, Query(query): Query<GalleryQuer
         *slot = app;
     }
     slots.sort_by_key(|app| app["pinned"] != true);
-    Json(json!({"apps":slots,"read_ms":ms(start)}))
+    let has_apps = snapshot
+        .prefix(Table::Apps, &account_key(""))
+        .next()
+        .is_some();
+    Json(json!({"apps":slots,"has_apps":has_apps,"read_ms":ms(start)}))
 }
 async fn open(Extract(state): Extract<State>, Path(id): Path<String>) -> Api<Response> {
     let snapshot = state.store.snapshot();
@@ -533,15 +573,11 @@ async fn open(Extract(state): Extract<State>, Path(id): Path<String>) -> Api<Res
     Ok(([(header::ETAG, etag)], Json(app)).into_response())
 }
 async fn remove(Extract(state): Extract<State>, Path(id): Path<String>) -> Api<StatusCode> {
-    let key = account_key(&id);
-    state
-        .store
-        .write(Mutation {
-            guards: vec![Guard::Present(Table::Apps, key.clone())],
-            changes: vec![Change(Table::Apps, key, None)],
-            ..Mutation::default()
-        })
-        .await?;
+    let change = Mutation {
+        guards: vec![Guard::Present(Table::Apps, account_key(&id))],
+        ..Mutation::default()
+    };
+    gallery::remove(&state.store, &id, change).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -685,7 +721,7 @@ async fn generate(
     if let (Some(old), Some(patch)) = (&old, &task.input.patch) {
         return old.revised(patch.clone()).map_err(Fault::bad);
     }
-    let (recalled, saved) = tokio::join!(state.canon.recall(&task.input.prompt), async {
+    let (recalled, saved) = tokio::join!(state.recall(&task.input.prompt), async {
         local_preferences(&state.store)
     });
     let (mut preferences, enabled) = merged_preferences(recalled, saved);
@@ -822,7 +858,7 @@ async fn persist_job(store: &Store, mut mutation: Mutation) -> Result<(), Error>
 }
 
 async fn job(Extract(state): Extract<State>, Path(id): Path<String>) -> Api<Json<Value>> {
-    let mut job = table_item(&state.store, Table::Jobs, &id)?;
+    let mut job = gallery::job(&state.store, &id)?;
     if !terminal(&job) && !state.streams.lock().await.contains_key(&id) {
         job["status"] = json!("interrupted");
         job["error"] = json!("The server restarted before this job completed.");
@@ -836,7 +872,7 @@ async fn events(Extract(state): Extract<State>, Path(id): Path<String>) -> Api<i
         .await
         .get(&id)
         .map(|sender| sender.subscribe());
-    let mut initial = table_item(&state.store, Table::Jobs, &id)?;
+    let mut initial = gallery::job(&state.store, &id)?;
     if receiver.is_none() && !terminal(&initial) {
         initial["status"] = json!("interrupted");
         initial["error"] = json!("The server restarted before this job completed.");
@@ -848,6 +884,7 @@ async fn events(Extract(state): Extract<State>, Path(id): Path<String>) -> Api<i
             loop {
                 match receiver.recv().await {
                     Ok(update) => {
+                        if gallery::deleted(&state.store.snapshot(), &initial) { return; }
                         yield sse(&update);
                         if terminal(&update) { return; }
                     }
@@ -856,7 +893,7 @@ async fn events(Extract(state): Extract<State>, Path(id): Path<String>) -> Api<i
                 }
             }
         }
-        if let Ok(value) = table_item(&state.store,Table::Jobs,&id) { yield sse(&value); }
+        if let Ok(value) = gallery::job(&state.store, &id) { yield sse(&value); }
     };
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
@@ -1095,15 +1132,15 @@ fn merged_preferences(
     (json!(rules.into_values().collect::<Vec<_>>()), learning)
 }
 async fn memory(Extract(state): Extract<State>) -> Json<Value> {
-    if !state.canon.is_handshaked() {
-        let handshake_client = state.canon.clone();
+    if let Some(canon) = &state.canon
+        && !canon.is_handshaked()
+    {
+        let handshake_client = canon.clone();
         tokio::spawn(async move {
             let _ = handshake_client.handshake().await;
         });
     }
-    let (canon, saved) = tokio::join!(state.canon.recall(""), async {
-        local_preferences(&state.store)
-    });
+    let (canon, saved) = tokio::join!(state.recall(""), async { local_preferences(&state.store) });
     let connected = canon.is_some();
     let (rules, learning) = merged_preferences(canon, saved);
     Json(json!({"reachable":connected,"rules":rules,"learning":learning}))
@@ -1149,10 +1186,9 @@ async fn edit_memory(
                 ..Mutation::default()
             })
             .await?;
-        state
-            .canon
-            .edit(&id, &new_id(), (!forget).then_some(text))
-            .await;
+        if let Some(canon) = &state.canon {
+            canon.edit(&id, &new_id(), (!forget).then_some(text)).await;
+        }
     }
     Ok(memory(Extract(state)).await)
 }

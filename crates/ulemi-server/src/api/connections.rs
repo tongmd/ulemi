@@ -10,8 +10,8 @@ const SERVICES: &[&str] = &[
     "github", "drive", "calendar", "tasks", "gmail", "contacts", "chat",
 ];
 
-fn enabled() -> bool {
-    std::env::var("ULEMI_CONNECTIONS").as_deref() == Ok("1")
+fn enabled(state: &State) -> bool {
+    !state.guest && std::env::var("ULEMI_CONNECTIONS").as_deref() == Ok("1")
 }
 
 pub(super) fn tool(name: &str, description: &str, fields: &[&str], required: &[&str]) -> Value {
@@ -69,7 +69,7 @@ fn key(id: &str) -> String {
 }
 
 fn account(state: &State, id: &str) -> Option<String> {
-    if !enabled() {
+    if !enabled(state) {
         return None;
     }
     state
@@ -81,7 +81,7 @@ fn account(state: &State, id: &str) -> Option<String> {
 }
 
 pub(super) fn active(state: &State) -> Vec<Value> {
-    if !enabled() {
+    if !enabled(state) {
         return vec![];
     }
     let db = state.store.snapshot();
@@ -199,7 +199,7 @@ fn accounts(profiles: &Value, id: &str) -> Vec<String> {
 }
 
 pub(super) async fn list(Extract(state): Extract<State>) -> Json<Value> {
-    if !enabled() {
+    if !enabled(&state) {
         return Json(json!([]));
     }
     let mut list = Vec::new();
@@ -234,7 +234,7 @@ pub(super) async fn select(
     Path(id): Path<String>,
     Json(s): Json<Selection>,
 ) -> Api<StatusCode> {
-    if !enabled()
+    if !enabled(&state)
         || !SERVICES.contains(&id.as_str())
         || (!s.account.is_empty()
             && if id == "github" {

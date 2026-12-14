@@ -161,3 +161,109 @@ async fn concurrent_runs_commit_once_per_request_and_survive_restart() {
         notes
     );
 }
+
+// Run in a separate process so every host integration is configured without
+// touching credentials or racing the other tests' environment.
+#[tokio::test]
+async fn guest_workspaces_isolate_host_services() {
+    let dir = tempfile::tempdir().unwrap();
+    if std::env::var_os("ULEMI_GUEST_FIXTURE").is_none() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let services = json!([{"id":"host","label":"Host","url":url}]);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "api::run_tests::guest_workspaces_isolate_host_services",
+            ])
+            .env_clear()
+            .env("ULEMI_GUEST_FIXTURE", "1")
+            .env("HOME", dir.path())
+            .env("PATH", dir.path())
+            .env("CANON_URL", url)
+            .env("ULEMI_MCP_SERVERS", services.to_string())
+            .env("ULEMI_CONNECTIONS", "1")
+            .env("FIRECRAWL_API_KEY", "fixture")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        return;
+    }
+    let _ = rustls_rustcrypto::provider().install_default();
+    let accounts = Store::open(dir.path().join("accounts.redb"), 16).unwrap();
+    let guest = |name: &str| {
+        State::guest(
+            Store::open(dir.path().join(name), 16).unwrap(),
+            provider::GuestLimits::new(accounts.clone(), name.to_owned()),
+        )
+    };
+    let a = guest("a.redb").active();
+    let b = guest("b.redb").active();
+    assert!(a.canon.is_none() && b.canon.is_none());
+    // Even a stale account preference must not grant access to the host CLI.
+    a.store
+        .write(Mutation {
+            changes: vec![Change(
+                Table::Preferences,
+                format!("connection/{ACCOUNT}/github"),
+                Some(json!("owner")),
+            )],
+            ..Mutation::default()
+        })
+        .await
+        .unwrap();
+    assert!(connections::active(&a).is_empty());
+    assert!(
+        connections::execute(&a, "github_profile", &json!({}), None)
+            .await
+            .is_err()
+    );
+    assert!(mcp::active(&a).is_empty());
+    assert!(web_sources::firecrawl(&a).is_none());
+    async fn call(api: &Router, uri: &str, body: Option<Value>, code: StatusCode) -> Value {
+        let req = Request::builder()
+            .method(if body.is_some() { "PUT" } else { "GET" })
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body.map_or_else(Body::empty, |v| Body::from(v.to_string())))
+            .unwrap();
+        let res = api.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), code, "{uri}");
+        serde_json::from_slice(&to_bytes(res.into_body(), 128_000).await.unwrap()).unwrap()
+    }
+    let (a, b) = (router(a), router(b));
+    let ok = StatusCode::OK;
+    let rule = json!({"id":"memo","text":"only in a"});
+    assert_eq!(
+        call(&a, "/api/memory", Some(rule), ok).await["rules"][0]["text"],
+        "only in a"
+    );
+    assert_eq!(call(&b, "/api/memory", None, ok).await["rules"], json!([]));
+    assert_eq!(
+        call(&a, "/api/overview", None, ok).await["firecrawl"],
+        false
+    );
+    assert_eq!(call(&a, "/api/connections", None, ok).await, json!([]));
+    call(
+        &a,
+        "/api/connections/github",
+        Some(json!({"account":"","expected":"owner"})),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    let listed = call(&a, "/api/mcp", None, ok).await;
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["id"], "dates");
+    call(
+        &a,
+        "/api/mcp/host",
+        Some(json!({"enabled":true,"expected":""})),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+}

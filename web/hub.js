@@ -380,3 +380,222 @@ async function extensions() {
   groups.forEach((name,i)=>tabs.append(button(name,'quiet',()=>{group=i;input.value='';filter();})));
   input.oninput=filter;filter();
 }
+
+// App definitions and frames stay lazy. Sort and search the small catalog,
+// then create icons only for the current page.
+const gallery={page:0,size:48,offset:0,selected:null,visible:[],busy:false};
+function resetGallery() { gallery.page=0; gallery.selected=null; }
+function galleryLanguage() {
+  const sort=$('#gallery-sort');
+  sort.setAttribute('aria-label',bilingual('应用排序','Sort apps'));
+  [bilingual('桌面顺序','Desktop order'),bilingual('最近更新','Last updated'),bilingual('名称排序','Name A–Z')]
+    .forEach((text,i)=>sort.options[i].textContent=text);
+  $('#gallery-page').setAttribute('aria-label',bilingual('页码','Page'));
+  $('#gallery-pages').setAttribute('aria-label',bilingual('应用分页','App pages'));
+  $('#gallery-prev').textContent=bilingual('上一页','Previous');
+  $('#gallery-next').textContent=bilingual('下一页','Next');
+  $('#gallery-create').textContent=bilingual('新建','New');
+  $('#gallery-archive').textContent=t(archived?'gallery':'library');
+  $('#gallery-archive').setAttribute('aria-pressed',String(archived));
+}
+function gallerySlice(query) {
+  const words=query.normalize('NFKC').split(/\s+/);
+  const filtered=apps.filter(app=>{
+    if (!!app.archived!==archived) return false;
+    if (!query) return true;
+    const text=(app.title+' '+(app.template||'')).normalize('NFKC').toLowerCase();
+    return words.every(word=>text.includes(word));
+  });
+  const sort=$('#gallery-sort').value;
+  if (sort!=='desk') {
+    const compare=new Intl.Collator(locale,{numeric:true,sensitivity:'base'}).compare;
+    filtered.sort((a,b)=>b.pinned-a.pinned || (sort==='recent'?b.updated-a.updated:compare(a.title,b.title)));
+  }
+  const pages=Math.ceil(filtered.length/gallery.size);
+  gallery.page=Math.max(0,Math.min(gallery.page,pages-1));
+  gallery.offset=gallery.page*gallery.size;
+  gallery.visible=filtered.slice(gallery.offset,gallery.offset+gallery.size);
+  $('#count').textContent=filtered.length || '';
+  $('#gallery-pages').hidden=pages<=1;
+  const page=$('#gallery-page');
+  if (page.options.length!==pages) page.replaceChildren(...Array.from({length:pages},(_,i)=>new Option((i+1)+' / '+pages,i)));
+  page.value=gallery.page;
+  $('#gallery-prev').disabled=gallery.page===0;
+  $('#gallery-next').disabled=gallery.page>=pages-1;
+  $('#gallery-batch').disabled=!apps.length || gallery.busy;
+  $('#gallery-batch').setAttribute('aria-pressed',String(!!gallery.selected));
+  $('#gallery-batch').textContent=gallery.selected?bilingual('完成','Done'):bilingual('多选','Select');
+  $('#gallery-selection').hidden=!gallery.selected;
+  selectionStatus();
+  return gallery.visible;
+}
+function selectionStatus() {
+  const selected=gallery.selected;
+  if (!selected) return;
+  const all=gallery.visible.every(app=>selected.has(app.id));
+  $('#selected-count').textContent=bilingual('已选 ','Selected ')+selected.size;
+  $('#gallery-all').textContent=all?bilingual('取消本页','Clear page'):bilingual('全选本页','Select page');
+  $('#gallery-all').disabled=!gallery.visible.length || gallery.busy;
+  $('#gallery-apply').textContent=archived?bilingual('恢复所选','Restore'):bilingual('归档所选','Archive');
+  $('#gallery-apply').disabled=!selected.size || gallery.busy;
+  for (const tile of board.querySelectorAll('.tile[data-id]')) tile.setAttribute('aria-pressed',String(selected.has(tile.dataset.id)));
+}
+function selectOrOpen(app) {
+  if (!gallery.selected) return openPinnedApp(app.id);
+  if (gallery.busy) return;
+  if (!gallery.selected.delete(app.id)) gallery.selected.set(app.id,app);
+  selectionStatus();
+}
+function galleryCell(app,tile) {
+  const cell=element('div',app.pinned?'app-cell pinned':'app-cell');
+  if (gallery.selected) tile.setAttribute('aria-pressed',String(gallery.selected.has(app.id)));
+  const more=button('…','app-more',()=>galleryActions(drawer('manage'),app));
+  more.hidden=!!gallery.selected;
+  more.title=t('manage')+' '+app.title;
+  more.setAttribute('aria-label',more.title);
+  tile.oncontextmenu=event=>{
+    if (gallery.selected) return;
+    event.preventDefault();
+    more.click();
+  };
+  cell.append(tile,more);
+  return cell;
+}
+function galleryNew() {
+  const body=drawer('create_app');
+  const form=element('form','gallery-new');
+  const label=element('label','field',bilingual('描述你想做的应用','Describe your app'));
+  const prompt=element('textarea');
+  prompt.rows=4; prompt.maxLength=10000; prompt.required=true;
+  label.append(prompt);
+  const submit=element('button','primary',bilingual('创建','Create'));
+  submit.type='submit';
+  form.append(label,actionGroup(submit,button(t('appHub'),'quiet',safe(miniHub))));
+  form.onsubmit=safe(async e=>{
+    e.preventDefault();
+    if (!prompt.value.trim()) return;
+    $('#drawer').close();
+    await generate({prompt:prompt.value.trim()});
+  });
+  body.append(form);
+  prompt.focus();
+}
+function galleryActions(body,item,opened=false) {
+  const form=element('form','gallery-name'), label=element('label','field',bilingual('应用名称','App name'));
+  const name=element('input');
+  name.required=true; name.maxLength=240; name.value=item.title; name.dataset.app=item.id;
+  const rename=element('button','quiet',bilingual('重命名','Rename'));
+  rename.type='submit';rename.disabled=true;
+  name.oninput=()=>{rename.disabled=!name.value.trim() || name.value.trim()===item.title;};
+  label.append(name);form.append(label,rename);
+  form.onsubmit=safe(async event=>{
+    event.preventDefault();
+    const title=name.value.trim();
+    if (!title || title===item.title) return;
+    if (new TextEncoder().encode(title).length>240) {
+      name.setCustomValidity(bilingual('名称太长，请缩短。','Choose a shorter name.'));
+      name.reportValidity();return;
+    }
+    await galleryUpdate('rename',[item],title);
+  });
+  name.addEventListener('input',()=>name.setCustomValidity(''));
+  const actions=element('div','gallery-actions actions');
+  if (!opened) actions.append(button(bilingual('打开','Open'),'primary',()=>{ $('#drawer').close(); openPinnedApp(item.id); }));
+  for (const key of [item.pinned?'unpin':'pin',item.archived?'restore':'archive','delete']) {
+    actions.append(button(t(key==='delete'?'remove':key),key==='delete'?'danger':'quiet',safe(()=>galleryUpdate(key,[item]))));
+  }
+  body.append(form,actions);
+}
+async function galleryChange({action,items,title},remote=false) {
+  const affected=items.some(({id})=>current?.id===id);
+  if (items.some(({id})=>$('.gallery-name input')?.dataset.app===id)) $('#drawer').close();
+  const closing=['archive','restore','delete'].includes(action);
+  for (const {id,version} of items) {
+    if (remote) gallery.selected?.delete(id);
+    const view=views.get(id);
+    if (!view) continue;
+    if (remote) await flush(id);
+    if (closing) closeView(id);
+    else if (action==='rename' && view.version===version) {
+      if (remote) {
+        const app=await api('/api/apps/'+id);
+        if (app.version!==version+1 || view!==views.get(id)) continue;
+        title=app.spec.title;
+      }
+      view.spec.title=title;
+      view.version++;
+      if (view===current) {
+        document.title=$('#stage-title').textContent=title;
+        $('#stage-icon').replaceChildren(appIcon(title,Number(recordHash(id,10))));
+      }
+    }
+  }
+  if (closing && affected) {
+    history.replaceState(null,'','/');
+    await route();
+    if (remote && action==='delete') notice(bilingual('此应用已移除。请从工作区重新选择。','This app was removed. Choose another in your workspace.'));
+  } else await refreshGallery();
+}
+async function galleryUpdate(action,appsToEdit,title) {
+  if (gallery.busy || !appsToEdit.length) return false;
+  if (action==='delete' && !confirm(t('confirm')+'\n'+appsToEdit[0].title)) return false;
+  if (appsToEdit.length>500) throw Error(bilingual('一次最多选择 500 个应用。','Select up to 500 apps at a time.'));
+  const items=appsToEdit.map(({id,version,pinned,archived})=>({id,version,pinned,archived}));
+  const data={action,items,title,request_id:requestId(),confirmed:action==='delete'};
+  gallery.busy=true;
+  selectionStatus();
+  try {
+    await Promise.all(items.map(item=>flush(item.id)));
+    try { await api('/api/gallery','POST',data); }
+    catch (error) {
+      if (error.status && error.status!==503) throw error;
+      await api('/api/gallery','POST',data);
+    }
+    gallery.selected=null;
+    gallery.channel?.postMessage({action,items});
+    await galleryChange(data);
+    return true;
+  } catch (error) {
+    if (error.status===409 || error.status===404) {
+      $('#drawer').close();
+      gallery.selected=null;
+      await refreshGallery();
+      throw Error(bilingual('应用已更改，列表已刷新。请重新选择。','Apps changed. Check the refreshed list and select again.'));
+    }
+    throw error;
+  } finally {
+    gallery.busy=false;
+    $('#gallery-batch').disabled=!apps.length;
+    selectionStatus();
+  }
+}
+function initGallery() {
+  const page=n=>{
+    gallery.page=n;
+    renderGallery();
+    $('.hub-bar').scrollIntoView({block:'start'});
+  };
+  $('#gallery-prev').onclick=()=>page(gallery.page-1);
+  $('#gallery-next').onclick=()=>page(gallery.page+1);
+  $('#gallery-page').onchange=e=>page(Number(e.target.value));
+  $('#gallery-sort').onchange=()=>page(0);
+  $('#gallery-archive').onclick=()=>$('#archive-toggle').click();
+  $('#gallery-create').onclick=galleryNew;
+  $('#gallery-batch').onclick=()=>{
+    gallery.selected=gallery.selected?null:new Map();
+    renderGallery();
+  };
+  $('#gallery-all').onclick=()=>{
+    const all=gallery.visible.every(app=>gallery.selected.has(app.id));
+    for (const app of gallery.visible) {
+      if (all) gallery.selected.delete(app.id);
+      else gallery.selected.set(app.id,app);
+    }
+    selectionStatus();
+  };
+  $('#gallery-apply').onclick=safe(()=>galleryUpdate(archived?'restore':'archive',[...gallery.selected.values()]));
+  if (window.BroadcastChannel) {
+    gallery.channel=new BroadcastChannel('ulemi-gallery');
+    gallery.channel.onmessage=safe(({data})=>galleryChange(data,true));
+  }
+}

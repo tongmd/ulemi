@@ -84,8 +84,12 @@ fn configured(raw: &str) -> Vec<Server> {
     servers
 }
 
-static SERVERS: LazyLock<Vec<Server>> =
-    LazyLock::new(|| configured(&std::env::var("ULEMI_MCP_SERVERS").unwrap_or_default()));
+fn servers(state: &State) -> &'static [Server] {
+    static LOCAL: LazyLock<Vec<Server>> = LazyLock::new(|| configured(""));
+    static HOST: LazyLock<Vec<Server>> =
+        LazyLock::new(|| configured(&std::env::var("ULEMI_MCP_SERVERS").unwrap_or_default()));
+    if state.guest { &LOCAL } else { &HOST }
+}
 
 impl Server {
     fn key(&self) -> String {
@@ -108,7 +112,7 @@ fn revision(row: Option<&Value>) -> &str {
 
 pub(super) async fn list(Extract(state): Extract<State>) -> Json<Value> {
     let db = state.store.snapshot();
-    let rows: Vec<_> = SERVERS
+    let rows: Vec<_> = servers(&state)
         .iter()
         .map(|s| {
             let row = s.current(&db);
@@ -137,7 +141,7 @@ pub(super) async fn select(
     Path(id): Path<String>,
     Json(input): Json<Selection>,
 ) -> Api<StatusCode> {
-    let s = SERVERS
+    let s = servers(&state)
         .iter()
         .find(|s| s.id == id)
         .ok_or_else(Fault::missing)?;
@@ -167,7 +171,7 @@ pub(super) async fn select(
 
 pub(super) fn active(state: &State) -> Vec<Value> {
     let db = state.store.snapshot();
-    SERVERS.iter().filter_map(|s|s.current(&db))
+    servers(state).iter().filter_map(|s|s.current(&db))
         .filter(|r|r["enabled"]==true)
         .flat_map(|r|r["tools"].as_array().into_iter().flatten())
         .map(|t|json!({"type":"function","function":{"name":t["name"],"description":t["description"],"parameters":t["inputSchema"]}}))
@@ -180,7 +184,7 @@ fn resolve(state: &State, name: &str, args: &Value) -> Rpc<(&'static Server, Val
         .and_then(|s| s.split_once('_'))
         .ok_or(STALE)?
         .0;
-    let s = SERVERS.iter().find(|s| s.id == id).ok_or(STALE)?;
+    let s = servers(state).iter().find(|s| s.id == id).ok_or(STALE)?;
     let db = state.store.snapshot();
     let row = s
         .current(&db)

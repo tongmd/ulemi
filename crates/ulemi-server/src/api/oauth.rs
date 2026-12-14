@@ -1,0 +1,261 @@
+use super::*;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use reqwest::{Client, Url};
+use sha2::{Digest, Sha256};
+use std::sync::LazyLock;
+
+struct Provider {
+    name: &'static str,
+    authorize: &'static str,
+    token: &'static str,
+    user: &'static str,
+    scope: &'static str,
+}
+
+fn provider(name: &str) -> Api<Provider> {
+    match name {
+        "google" => Ok(Provider {
+            name: "google",
+            authorize: "https://accounts.google.com/o/oauth2/v2/auth",
+            token: "https://oauth2.googleapis.com/token",
+            user: "https://openidconnect.googleapis.com/v1/userinfo",
+            scope: "openid",
+        }),
+        "github" => Ok(Provider {
+            name: "github",
+            authorize: "https://github.com/login/oauth/authorize",
+            token: "https://github.com/login/oauth/access_token",
+            user: "https://api.github.com/user",
+            scope: "",
+        }),
+        _ => Err(Fault::missing()),
+    }
+}
+
+fn denied() -> Fault {
+    Fault(StatusCode::UNAUTHORIZED, "Sign-in failed".into())
+}
+
+fn unavailable() -> Fault {
+    Fault(
+        StatusCode::BAD_GATEWAY,
+        "Sign-in provider unavailable".into(),
+    )
+}
+
+impl Provider {
+    fn credentials(&self) -> Api<(String, String)> {
+        let read = |suffix: &str| {
+            std::env::var(format!(
+                "ULEMI_{}_CLIENT_{suffix}",
+                self.name.to_ascii_uppercase()
+            ))
+            .ok()
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
+            .ok_or_else(Fault::missing)
+        };
+        Ok((read("ID")?, read("SECRET")?))
+    }
+
+    fn callback(&self, origin: &str, verifier: &str) -> Api<String> {
+        let url = Url::parse(origin).map_err(|_| denied())?;
+        let local = url.scheme() == "http"
+            && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+        if (url.scheme() != "https" && !local)
+            || url.origin().ascii_serialization() != origin
+            || !(43..=128).contains(&verifier.len())
+            || !verifier
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+        {
+            return Err(denied());
+        }
+        Ok(format!("{origin}/auth/{}/callback", self.name))
+    }
+
+    fn authorize(&self, id: &str, origin: &str, state: &str, verifier: &str) -> Api<String> {
+        if state.is_empty() || state.len() > 2048 || state.chars().any(char::is_control) {
+            return Err(denied());
+        }
+        let redirect = self.callback(origin, verifier)?;
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier));
+        let mut url = Url::parse(self.authorize).map_err(|_| unavailable())?;
+        url.query_pairs_mut().extend_pairs([
+            ("client_id", id),
+            ("redirect_uri", redirect.as_str()),
+            ("response_type", "code"),
+            ("scope", self.scope),
+            ("state", state),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+        ]);
+        Ok(url.into())
+    }
+
+    fn subject(&self, user: &Value) -> Api<String> {
+        match self.name {
+            "google" => user["sub"]
+                .as_str()
+                .filter(|s| (1..=255).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_graphic()))
+                .map(str::to_owned),
+            "github" => user["id"]
+                .as_u64()
+                .filter(|&id| id > 0)
+                .map(|id| id.to_string()),
+            _ => None,
+        }
+        .ok_or_else(denied)
+    }
+}
+
+pub(super) fn enabled(name: &str) -> bool {
+    provider(name).and_then(|p| p.credentials()).is_ok()
+}
+
+pub(super) fn begin(name: &str, origin: &str, state: &str, verifier: &str) -> Api<String> {
+    let provider = provider(name)?;
+    let (id, _) = provider.credentials()?;
+    provider.authorize(&id, origin, state, verifier)
+}
+
+async fn read(mut response: reqwest::Response) -> Api<Value> {
+    if !response.status().is_success() {
+        return Err(if response.status().is_client_error() {
+            denied()
+        } else {
+            unavailable()
+        });
+    }
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
+        if data.len() + chunk.len() > 65_536 {
+            return Err(unavailable());
+        }
+        data.extend_from_slice(&chunk);
+    }
+    let value: Value = serde_json::from_slice(&data).map_err(|_| unavailable())?;
+    if value.get("error").is_some() {
+        return Err(denied());
+    }
+    Ok(value)
+}
+
+pub(super) async fn finish(name: &str, origin: &str, code: &str, verifier: &str) -> Api<String> {
+    static SLOTS: Semaphore = Semaphore::const_new(12);
+    static CLIENT: LazyLock<reqwest::Result<Client>> = LazyLock::new(|| {
+        Client::builder()
+            .https_only(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("Ulemi")
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(10))
+            .build()
+    });
+    let provider = provider(name)?;
+    let (id, secret) = provider.credentials()?;
+    let redirect = provider.callback(origin, verifier)?;
+    if code.is_empty() || code.len() > 4096 || !code.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(denied());
+    }
+    let _slot = SLOTS.try_acquire().map_err(|_| unavailable())?;
+    let client = CLIENT.as_ref().map_err(|_| unavailable())?;
+    let response = client
+        .post(provider.token)
+        .header(header::ACCEPT, "application/json")
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("client_id", &id),
+            ("client_secret", &secret),
+            ("code", code),
+            ("code_verifier", verifier),
+            ("redirect_uri", &redirect),
+        ])
+        .send()
+        .await
+        .map_err(|_| unavailable())?;
+    let token = read(response).await?;
+    let bearer = token["access_token"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
+        .ok_or_else(denied)?;
+    let response = client
+        .get(provider.user)
+        .header(header::ACCEPT, "application/json")
+        .bearer_auth(bearer)
+        .send()
+        .await
+        .map_err(|_| unavailable())?;
+    provider.subject(&read(response).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ORIGIN: &str = "https://ulemi.example";
+    const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+
+    #[test]
+    fn minimal_scopes_and_s256_match_rfc7636() {
+        for (name, host, scope) in [
+            ("google", "accounts.google.com", "openid"),
+            ("github", "github.com", ""),
+        ] {
+            let auth = provider(name)
+                .unwrap()
+                .authorize("client", ORIGIN, "a&b", VERIFIER)
+                .unwrap();
+            let url = Url::parse(&auth).unwrap();
+            assert_eq!(url.host_str(), Some(host));
+            let q: HashMap<_, _> = url.query_pairs().collect();
+            assert_eq!(q["scope"], scope);
+            assert_eq!(q["state"], "a&b");
+            assert_eq!(q["redirect_uri"], format!("{ORIGIN}/auth/{name}/callback"));
+            assert_eq!(q["code_challenge_method"], "S256");
+            assert_eq!(
+                q["code_challenge"],
+                "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+            );
+            assert!(!auth.contains(VERIFIER) && !auth.contains("client_secret"));
+        }
+    }
+
+    #[test]
+    fn reject_untrusted_parameters_and_mutable_identities() {
+        assert!(!enabled("github.example"));
+        let google = provider("google").unwrap();
+        let github = provider("github").unwrap();
+        for bad in [
+            "http://ulemi.example",
+            "https://evil@ulemi.example",
+            "https://ulemi.example/?next=a",
+        ] {
+            assert!(google.callback(bad, VERIFIER).is_err());
+        }
+        assert!(google.callback(ORIGIN, "short").is_err());
+        assert!(google.authorize("client", ORIGIN, "", VERIFIER).is_err());
+        let user = json!({"sub":"000123","id":456,"email":"unused@example.org"});
+        assert_eq!(google.subject(&user).unwrap(), "000123");
+        assert_eq!(github.subject(&user).unwrap(), "456");
+        let invalid = json!({"id":"456","login":"alice","email":"unused@example.org"});
+        assert!(google.subject(&invalid).is_err() && github.subject(&invalid).is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_redirects_and_oversized_or_sensitive_errors() {
+        for (status, body) in [
+            (302, r#"{"sub":"redirect"}"#.to_owned()),
+            (200, format!(r#"{{"sub":"{}"}}"#, "x".repeat(65_536))),
+            (200, r#"{"error":"private"}"#.to_owned()),
+            (400, "private".to_owned()),
+        ] {
+            let response = axum::http::Response::builder()
+                .status(status)
+                .body(body)
+                .unwrap();
+            let err = read(response.into()).await.unwrap_err();
+            assert!(!err.1.contains("private"));
+        }
+    }
+}

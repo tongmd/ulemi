@@ -11,6 +11,7 @@
   <link rel="stylesheet" href="/studio.css">
   <script defer src="/studio.js"></script>
   <link rel="stylesheet" href="/hub.css">
+  <link rel="stylesheet" href="/gallery.css">
   <script defer src="/hub.js"></script>
   <script defer src="/app.js"></script>
 </head>
@@ -69,9 +70,25 @@
         </svg>
         <input id="search" type="search" placeholder="搜索应用" aria-label="搜索应用" autocomplete="off">
       </label>
+      <div class="gallery-tools">
+        <select id="gallery-sort"><option value="desk"></option><option value="recent"></option><option value="name"></option></select>
+        <button type="button" class="quiet" id="gallery-batch"></button>
+        <button type="button" class="quiet" id="gallery-archive"></button>
+        <button type="button" class="primary" id="gallery-create"></button>
+      </div>
     </div>
 
+    <div id="gallery-selection" class="gallery-selection" hidden>
+      <span id="selected-count" role="status"></span>
+      <button type="button" class="quiet" id="gallery-all"></button>
+      <button type="button" class="primary" id="gallery-apply"></button>
+    </div>
     <div id="cards" class="board" aria-label="桌面应用"></div>
+    <nav id="gallery-pages" class="gallery-pages" hidden>
+      <button type="button" class="quiet" id="gallery-prev"></button>
+      <select id="gallery-page"></select>
+      <button type="button" class="quiet" id="gallery-next"></button>
+    </nav>
 
     <section id="stage" class="stage" hidden aria-labelledby="stage-title">
       <header class="stage-head">

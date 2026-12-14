@@ -2,7 +2,7 @@
 
 ![Ulemi 应用桌面](assets/ulemi-banner.png)
 
-Ulemi 是一个 Rust 个人智能体工作区。你可以直接问问题、交代任务，或把需要反复使用的流程做成应用。网页和 Android 登录后使用同一工作区。桌面快捷方式只保存入口，应用和记录都留在 Ulemi。
+Ulemi 是一个 Rust 个人智能体工作区。你可以直接问问题、交代任务，或把需要反复使用的流程做成应用。网页、Android 和 iOS 使用同一登录方式就能打开同一个工作区。桌面快捷方式只保存入口，应用和记录都留在 Ulemi。
 
 ## 使用操作台
 
@@ -38,7 +38,7 @@ Ulemi 是一个 Rust 个人智能体工作区。你可以直接问问题、交�
 
 创建 GitHub 议题或评论、Google 日程或任务、创建或追加文档、保存 Gmail 草稿时，桌面会展示目标账号和完整参数。确认在 15 分钟内有效，同一提案最多执行一次。超时后先到对应服务核实。应用内只开放已连接且列入应用权限的读取操作，必须由用户在输入框直接发起。
 
-仅在自己的单用户工作区开启连接。所有能登录这个工作区的人都可以访问服务器上可选的账号。用服务器的运行用户执行 `gh auth login` 和 `gog auth add 账号` 后，在服务启动环境设置 `ULEMI_CONNECTIONS=1`，并确保 `PATH` 能找到所用命令。密钥留在服务器上。查询结果会发给模型，答复会保存在工作区。
+仅在自己的工作区开启个人连接。拥有原工作区密码的人都可以访问服务器上可选的账号。新注册账号无法使用主机的私人连接、记忆或自定义 MCP 服务。用服务器的运行用户执行 `gh auth login` 和 `gog auth add 账号` 后，在服务启动环境设置 `ULEMI_CONNECTIONS=1`，并确保 `PATH` 能找到所用命令。密钥留在服务器上。查询结果会发给模型，答复会保存在工作区。
 
 ## 本地运行
 
@@ -69,6 +69,22 @@ cargo build --locked --release --bin ulemi
 每个数据库对应一个工作区，默认文件是工作目录下的 `ulemi.redb`。通过 `serve --db 路径` 指定文件，使用 `--host` 和 `--port` 修改监听地址。
 
 监听非回环地址前必须设置 `ULEMI_TOKEN`，远程访问请使用 HTTPS。浏览器登录时用户名可填任意非空值，密码为该令牌。API 客户端可使用 Bearer 令牌。
+
+### 多账号登录
+
+将 `ULEMI_PUBLIC_ORIGIN` 设为公开 HTTPS 站点的源地址，如 `https://ulemi.pages.dev`，同时设置 `ULEMI_TOKEN` 作为原工作区密码。反向代理应透传 Authorization、Cookie、Set-Cookie 和重定向，覆盖 X-Real-IP 为可信客户端地址。登录页会自动展示已配置的方式。
+
+| 入口 | 服务端配置 | 回调路径 |
+| --- | --- | --- |
+| Google | `ULEMI_GOOGLE_CLIENT_ID` 和 `ULEMI_GOOGLE_CLIENT_SECRET` | `/auth/google/callback` |
+| GitHub | `ULEMI_GITHUB_CLIENT_ID` 和 `ULEMI_GITHUB_CLIENT_SECRET` | `/auth/github/callback` |
+| 邮箱 | `ULEMI_MAILER` 指向发信程序的绝对路径。程序从标准输入读取一行含 `to` 和 `code` 的 JSON，发信成功后以 0 退出 | 在原浏览器输入六位验证码，五分钟内有效 |
+
+可选的 `ULEMI_SIGNIN_EMAILS` 用逗号分隔允许接收验证码的邮箱。未设置时，发信程序会为所有申请登录的有效地址发信。
+
+首次验证后工作区自动创建。Google、GitHub 和邮箱分别识别账号，同名邮箱不会自动合并。登录不授予读取网盘、日历或仓库的权限。登录会话有效期 30 天。各工作区有独立的应用、记录、模型密钥和定时任务。备份时一并保管数据库旁的 `.accounts` 文件和 `.workspaces` 目录。
+
+新用户使用默认模型时，按 UTC 自然日限制上游请求次数。每个用户默认 30 次，所有新用户合计 300 次，同时最多 4 个请求。一次问答可能包含多次工具调用和模型请求。可通过 `ULEMI_GUEST_DAILY_REQUESTS`、`ULEMI_GUEST_GLOBAL_DAILY_REQUESTS` 和 `ULEMI_GUEST_CONCURRENCY` 调整。原工作区和自带 API 独立计量。
 
 ## 应用接口
 
@@ -144,6 +160,12 @@ export ULEMI_MCP_SERVERS='[{"id":"office","label":"Office","url":"https://mcp.ex
 
 桌面默认直接回答。点 **协作** 后，下一条提问由两个独立请求并行起草和核查，再由第三次请求汇总。此模式不调用外部工具。点 **运行详情** 可查看耗时、工具结果和两路答复。账号、工作区记录和外部 MCP 参数只展示摘要。协作返回可供用户阅读的答复，模型内部推理不写入记录。
 
+## 管理应用
+
+在桌面点 **新建**，描述需求或从应用中心选择模板。搜索支持名称、模板和多个关键词。每页显示 48 个应用，支持跳页，置顶应用优先。可按桌面顺序、最近更新或名称排序。
+
+点图标旁的 **…** 可以打开、改名、置顶、归档或删除。重命名会保留数据和已有定时任务。点 **多选** 后可以跨页选择，每批最多归档或恢复 500 个。归档后在 **已归档** 找回。永久删除需逐个确认，确认后会清除该应用的记录、版本、布局和定时任务，保留工作区会话与诊断记录。若其他窗口已修改选中的应用，整批操作会停止并刷新列表。
+
 ## 应用中心和桌面快捷方式
 
 点击底部 **＋** 或菜单中的 **应用中心**，按分类或关键词查找应用。已添加的应用点击后直接打开，未添加的应用点击后创建并加入工作区。网页与 Android 共用同一份定义、数据和助手。
@@ -168,7 +190,7 @@ export ULEMI_MCP_SERVERS='[{"id":"office","label":"Office","url":"https://mcp.ex
 
 界面根据设备语言、地区和时区选择中文或英文。在菜单的“语言”中可手动选择，或切回“跟随地区”。用户输入的内容保留原文。iPhone 可以直接在 Safari 中打开 [个人工作区](https://ulemi.pages.dev)。
 
-[下载 Android APK](https://ulemi.pages.dev/ulemi.apk)。安装后填入工作区密码，登录 [在线操作台](https://ulemi.pages.dev)。应用包名为 `dev.ulemi.android`，要求 Android 8.0 及以上版本和可用的系统 WebView。可以在其他应用中分享文本到 Ulemi，编辑后再发送。密码通过 Android Keystore 加密保存，左上角菜单可退出登录。
+[下载 Android APK](https://ulemi.pages.dev/ulemi.apk)。安装后在浏览器完成登录，生成一次性登录码，三分钟内回到客户端粘贴。也可以直接输入原工作区密码。应用包名为 `dev.ulemi.android`，要求 Android 8.0 及以上版本和可用的系统 WebView。可以在其他应用中分享文本到 Ulemi，编辑后再发送。密码通过 Android Keystore 加密保存，左上角菜单可退出登录。
 
 在 `apps/mobile/android` 下使用 JDK 17 和 Android SDK 35 运行 `./gradlew assembleDebug assembleRelease lintDebug`。调试包位于 `app/build/outputs/apk/debug/`。发布前用私有签名密钥签名并执行 `apksigner verify`。以后更新需使用同一签名。
 

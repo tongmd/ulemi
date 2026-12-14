@@ -283,7 +283,11 @@ test('home shortcuts reopen the same workspace app, including from another tab',
   await page.locator('#drawer').getByText('删除', {exact: true}).click();
   await page.waitForURL(url => url.pathname === '/' && !url.hash);
   for (const file of ['app.webmanifest', 'icon.png']) assert.equal((await fetch(origin + path + file)).status, 404);
-  await launchTab.reload();
+  // Deletion closes every open copy immediately. The original shortcut must
+  // also stay invalid when opened independently after that synchronization.
+  await launchTab.waitForURL(origin + '/');
+  await launchTab.locator('#notice').filter({hasText: '应用已移除'}).waitFor();
+  await launchTab.goto(origin + path);
   await launchTab.locator('#notice').filter({hasText: '应用已移除'}).waitFor();
   assert.equal(launchTab.url(), origin + '/');
   assert.deepEqual(errors, []);

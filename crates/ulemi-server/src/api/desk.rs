@@ -202,7 +202,7 @@ async fn read_tool(
         return result;
     }
     if lookup::network(name) {
-        return lookup::external(&state.model, name, args, &q.prompt, q.locale.as_deref()).await;
+        return lookup::external(state, name, args, &q.prompt, q.locale.as_deref()).await;
     }
     let count = args.as_object().ok_or("Expected an object")?.len();
     if name == "search_conversations" && count == 1 {

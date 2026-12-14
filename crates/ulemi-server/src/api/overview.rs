@@ -84,7 +84,7 @@ pub(super) async fn get(Extract(state): Extract<State>) -> Api<Json<Value>> {
                 add("generation", row);
             }
         }
-        let firecrawl = std::env::var("FIRECRAWL_API_KEY").is_ok_and(|v| !v.trim().is_empty());
+        let firecrawl = web_sources::firecrawl(&state).is_some();
         Ok(Json(json!({"apps":apps,"runs":runs,"firecrawl":firecrawl})))
     })
     .await

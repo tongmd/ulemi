@@ -7,7 +7,7 @@ const strings = {
     placeholder:'问问题、交代任务，或创建应用',closeDesk:'关闭问答',followup:'继续追问', none:'没有找到应用',
     agent:'助手', ask:'让助手操作当前应用', revise:'修改', change:'描述你想修改的界面或功能',
     working:'正在执行…', generating:'正在生成应用…', starters:'从示例开始', confirmAction:'允许助手执行以下指令吗？', canceled:'已取消',
-    archive:'归档', restore:'恢复', pin:'置顶', unpin:'取消置顶', remove:'删除', confirm:'从应用列表删除这个应用？',
+    archive:'归档', restore:'恢复', pin:'置顶', unpin:'取消置顶', remove:'删除', confirm:'永久删除此应用、数据、版本和定时任务？此操作无法撤销。工作区会话和诊断记录会保留。',
     fallback:'本地偏好', reachable:'Canon 已连接', learning:'启用学习', durable:'添加长期偏好', add:'保存偏好', edit:'保存修改', forget:'忘记',
     get_app_state:'读取应用', set_field:'更新字段', save_note:'保存笔记', list_notes:'查找笔记', read_note:'读取笔记', fetch_page:'读取网页',
     notes:'笔记', done:'已保存', failed:'执行失败', interrupted:'已中断', noActivity:'暂无记录',
@@ -21,7 +21,7 @@ const strings = {
     placeholder:'Ask a question, start a task, or build an app',closeDesk:'Close conversation',followup:'Continue conversation', none:'No apps found',
     agent:'Agent', ask:'Ask a question or give your agent a task', revise:'Edit', change:'Describe what you want to change',
     working:'Working…', generating:'Building your app…', starters:'Start with an example', confirmAction:'Let the agent run this instruction?', canceled:'Canceled',
-    archive:'Archive', restore:'Restore', pin:'Pin', unpin:'Unpin', remove:'Delete', confirm:'Delete this app from your gallery?',
+    archive:'Archive', restore:'Restore', pin:'Pin', unpin:'Unpin', remove:'Delete', confirm:'Permanently delete this app, its data, versions and schedules? You cannot undo this. Workspace conversations and diagnostic logs will remain.',
     fallback:'Local preferences', reachable:'Canon connected', learning:'Enable learning', durable:'Add a durable preference', add:'Save preference', edit:'Save changes', forget:'Forget',
     get_app_state:'Read app', set_field:'Update field', save_note:'Save note', list_notes:'Find notes', read_note:'Read note', fetch_page:'Read page',
     notes:'Notes', done:'Saved', failed:'Failed', interrupted:'Interrupted', noActivity:'No activity yet',
@@ -391,6 +391,7 @@ function language() {
   $('#desk-close').setAttribute('aria-label',t('closeDesk'));
   $('#logout').textContent = locale === 'zh' ? '退出登录' : 'Sign out';
   $('#search').placeholder = t('search');
+  galleryLanguage();
   $('#archive-toggle').textContent = t(archived ? 'gallery' : 'library');
   $('#quick').replaceChildren(...starters[locale].map(([title,prompt]) => button(title,'starter',() => {
     goal.value = prompt;
@@ -414,7 +415,7 @@ function controls() {
   $('#create').textContent = t(busy ? 'working' : 'send');
   $('#minimize').title=t('minimize');
   $('#minimize').setAttribute('aria-label',t('minimize'));
-  for (const node of document.querySelectorAll('#goal, #examples, #mode, #manage, .starter')) node.disabled = busy;
+  for (const node of document.querySelectorAll('#goal, #examples, #mode, #manage, #gallery-create, .starter')) node.disabled = busy;
 }
 const flag = (id, key, value) => api('/api/apps/' + id + '/layout/' + key,'PUT',value);
 let gallerySequence = 0, building;
@@ -423,19 +424,23 @@ async function refreshGallery() {
   const data = await api('/api/apps?archived=' + archived);
   if (seq !== gallerySequence) return;
   apps = data.apps;
+  gallery.hasApps=data.has_apps;
   renderGallery();
 }
 function renderGallery() {
+  if (current) {
+    $('#gallery-selection').hidden=$('#gallery-pages').hidden=true;
+    return;
+  }
   const query = $('#search').value.toLowerCase().trim();
-  const alone = !$('#desk').hidden && !building && !apps.length && !archived && !query && !current;
-  $('.hub-bar').hidden = board.hidden = alone;
-  const empty = $('#desk').hidden && !building && !apps.length && !archived && !query && !current;
+  const blank = !building && !apps.length && !gallery.hasApps && !archived && !query;
+  $('.hub-bar').hidden = board.hidden = !$('#desk').hidden && blank;
+  const empty = $('#desk').hidden && blank;
   document.body.classList.toggle('is-empty',empty);
   document.body.classList.toggle('has-apps',!empty);
   $('#welcome').hidden = !empty;
   $('[data-text="apps"]').textContent = t(archived ? 'archiveTitle' : 'apps');
-  const items = apps.filter(app => app.title.toLowerCase().includes(query));
-  $('#count').textContent = items.length || '';
+  const items = gallerySlice(query);
   board.replaceChildren();
   if (building && !archived) {
     const tile = button('','tile building',() => {});
@@ -443,16 +448,19 @@ function renderGallery() {
     tile.append(appIcon(building,0),element('span','tile-label',t('generating')));
     board.append(tile);
   }
-  if (!items.length && !empty && !building) board.append(element('div','empty',t('none')));
+  if (!items.length && !empty && !building) {
+    const hidden=!archived && !query && gallery.hasApps;
+    board.append(element('div','empty',hidden?bilingual('应用都在「已归档」中。','All your apps are in the archive.'):t('none')));
+  }
   for (const [index,app] of items.entries()) {
-    const tile = button('','tile',() => { location.hash = 'app/' + app.id; });
+    const tile = button('','tile',() => selectOrOpen(app));
     tile.title = app.title;
     tile.dataset.id=app.id;
     markTile(tile,app.id);
     tile.setAttribute('aria-current',String(app.id === current?.id));
     tile.append(appIcon(app.title,Number(recordHash(app.id,10))),element('span','tile-label',app.title));
-    board.append(tile);
-    if (query || archived) continue;
+    board.append(galleryCell(app,tile));
+    if (query || archived || gallery.selected || $('#gallery-sort').value!=='desk') continue;
     tile.draggable = true;
     tile.ondragstart = event => {
       tile.classList.add('dragging');
@@ -470,7 +478,7 @@ function renderGallery() {
       const from = Number.parseInt(event.dataTransfer.getData('application/x-ulemi'),10);
       if (!items[from] || from === index || items[from].pinned !== app.pinned || !board.querySelector('.dragging')) return;
       try {
-        await flag(items[from].id,'position',{other:app.id,from,to:index});
+        await flag(items[from].id,'position',{other:app.id,from:gallery.offset+from,to:gallery.offset+index});
       } finally { await refreshGallery(); }
     });
   }
@@ -624,7 +632,8 @@ function generate(data, edit) {
     try { await listen(job.job_id); }
     finally { if (!edit) building = undefined; renderGallery(); }
     notice('');
-    if (!edit) { archived = false; $('#search').value = ''; language(); }
+    if (!edit) { resetGallery(); archived = false; $('#search').value = ''; language(); }
+    gallery.channel?.postMessage({action:'refresh',items:[]});
     await refreshGallery();
     if (from !== location.hash) return;
     if (edit) await route();
@@ -833,20 +842,17 @@ async function askDesk(prompt,restore) {
     }
     if (row.intent === 'remove_app') {
       pending.replaceWith(button(t('remove') + ' ' + row.title,'quiet',safe(async () => {
-        if (!confirm(row.title + ' — ' + t('confirm'))) return;
-        const path = '/api/apps/' + row.app_id;
-        if ((await api(path)).version !== row.version) throw new Error(t('changed'));
-        await api(path,'DELETE');
-        closeView(row.app_id);
-        drop();
-        await refreshGallery();
+        const item=(await api('/api/apps')).apps.find(app=>app.id===row.app_id);
+        if (!item || item.version!==row.version) throw new Error(t('changed'));
+        if (await galleryUpdate('delete',[item])) drop();
       })));
       return;
     }
     if (row.job_id) {
       pending.textContent = t('generating');
       await listen(row.job_id);
-      if (active()) { archived = false; $('#search').value = ''; language(); notice(''); }
+      if (active()) { resetGallery(); archived = false; $('#search').value = ''; language(); notice(''); }
+      gallery.channel?.postMessage({action:'refresh',items:[]});
       await refreshGallery();
     }
     const open = () => { drop(); location.hash = 'app/' + row.app_id; };
@@ -1633,22 +1639,9 @@ async function manage() {
   let item = apps.find(a => a.id === app.id);
   if (!item) item = (await api('/api/apps?archived=' + !archived)).apps.find(a => a.id === app.id);
   if (!item || drawerMode !== 'manage') return;
-  const actions = element('div','actions');
-  for (const [key,label] of [['pinned',item.pinned ? 'unpin' : 'pin'],['archived',item.archived ? 'restore' : 'archive']]) {
-    actions.append(button(t(label),'quiet',safe(async () => {
-      await flag(app.id,key,!item[key]);
-      $('#drawer').close();
-      if (key === 'archived') location.hash = '';
-      else await refreshGallery();
-    })));
-  }
-  actions.append(button(t('remove'),'quiet',safe(async () => {
-    if (!confirm(t('confirm'))) return;
-    await api('/api/apps/' + app.id,'DELETE');
-    closeView(app.id);
-    location.hash = '';
-  })));
-  body.append(pinRow(app),actions,
+  body.append(pinRow(app));
+  galleryActions(body,item,true);
+  body.append(
     actionGroup(sourceButton(body,() => app.spec),button(t('versions'),'quiet',safe(versionsDrawer)),button(t('schedules'),'quiet',safe(schedulesDrawer))));
   if (hasConflicts(app.id)) body.append(button(t('conflicts'),'quiet',conflictsDrawer));
   if (app.spec.agent) {
@@ -1726,12 +1719,13 @@ function expand(on) {
   $('#expand').setAttribute('aria-label',$('#expand').title);
 }
 $('#expand').onclick = () => expand(!document.body.classList.contains('expanded'));
-$('#search').oninput = renderGallery;
+$('#search').oninput = () => { gallery.page=0; gallery.selected?.clear(); renderGallery(); };
 $('#search').onkeydown = event => {
-  if (event.key === 'Enter') board.querySelector('button:not(:disabled)')?.click();
-  if (event.key === 'Escape') { event.target.value = ''; renderGallery(); event.target.blur(); }
+  if (event.key === 'Enter') board.querySelector('.tile:not(:disabled)')?.click();
+  if (event.key === 'Escape') { event.target.value = ''; event.target.oninput(); event.target.blur(); }
 };
 $('#archive-toggle').onclick = safe(async () => {
+  resetGallery();
   archived = !archived;
   $('#search').value = '';
   language();
@@ -1753,6 +1747,7 @@ $('#close-app').onclick = safe(async()=>{
 });
 document.addEventListener('visibilitychange',()=>{
   if (!document.hidden && current) {showProgress(); void safe(syncRecords)(current);}
+  else if (!document.hidden) void safe(refreshGallery)();
 });
 $('#notice').onclick = () => notice('');
 function workspaceBack() {
@@ -1761,7 +1756,8 @@ function workspaceBack() {
   else if (document.body.classList.contains('expanded')) expand(false);
   else if (location.hash) location.hash = '';
   else if (!$('#desk').hidden) $('#desk-close').click();
-  else if ($('#search').value) { $('#search').value = ''; renderGallery(); }
+  else if (gallery.selected) { gallery.selected=null; renderGallery(); }
+  else if ($('#search').value) { $('#search').value = ''; $('#search').oninput(); }
   else if (archived) $('#archive-toggle').click();
   else return false;
   return true;
@@ -1781,6 +1777,25 @@ function receiveText(text) {
 if (android) {
   $('#logout').hidden = false;
   $('#logout').onclick = () => { location.href = 'ulemi://logout'; };
+} else if (!navigator.userAgent.includes('UlemiMobile/')) {
+  fetch('/auth/options').then(r => r.ok && r.json()).then(info => {
+    if (!info?.signed_in) return;
+    $('#logout').hidden = false;
+    $('#logout').onclick = safe(async () => {
+      const response = await fetch('/auth/logout',{method:'POST'});
+      if (!response.ok) throw new Error(t('failed'));
+      sessionStorage.removeItem('ulemi.desk');
+      localStorage.setItem('ulemi.logout',String(Date.now()));
+      location.replace('/login');
+    });
+  }).catch(() => {});
+  window.addEventListener('storage',event => {
+    if (event.key === 'ulemi.logout') {
+      sessionStorage.removeItem('ulemi.desk');
+      location.replace('/login');
+    }
+  });
+  window.addEventListener('pageshow',event => { if (event.persisted) location.reload(); });
 }
 window.addEventListener('offline',() => notice(locale === 'zh' ? '网络已断开，恢复连接后可继续' : 'Offline. Reconnect to continue.'));
 window.addEventListener('online',safe(async () => {
@@ -1796,6 +1811,7 @@ document.addEventListener('keydown',event => {
   if ($('#drawer').open || event.isComposing) return;
   if (event.key === 'Escape' && !$('#menu-panel').hidden) { menu(false); $('#menu').focus(); return; }
   if (event.target.closest('input,textarea,[contenteditable]')) return;
+  if (event.key === 'Escape' && !current && gallery.selected) { gallery.selected=null; renderGallery(); return; }
   if (event.key === 'Escape' && current) {
     if (document.body.classList.contains('expanded')) expand(false);
     else location.hash = '';
@@ -1807,6 +1823,7 @@ document.addEventListener('keydown',event => {
 });
 window.addEventListener('hashchange',safe(route));
 initStudio();
+initGallery();
 startLauncher();
 followRuns();
 language();

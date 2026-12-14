@@ -1,0 +1,154 @@
+// ULEMI_BIN=/path/to/ulemi node --test crates/ulemi-server/tests/accounts.cjs
+'use strict';
+const assert = require('node:assert/strict');
+const {spawn} = require('node:child_process');
+const {randomUUID} = require('node:crypto');
+const {once} = require('node:events');
+const {mkdtemp,readFile,rm,writeFile} = require('node:fs/promises');
+const {createServer} = require('node:net');
+const {tmpdir} = require('node:os');
+const {join,resolve} = require('node:path');
+const {test} = require('node:test');
+const {setTimeout:delay} = require('node:timers/promises');
+const {chromium,request} = require('playwright');
+
+test('browser challenges, single-use device codes and durable isolated workspaces',{timeout:60000},async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'ulemi-accounts-'));
+  const socket=createServer().listen(0,'127.0.0.1');
+  await once(socket,'listening');
+  const port=socket.address().port, origin='http://127.0.0.1:'+port;
+  await new Promise(done=>socket.close(done));
+  const mailer=join(dir,'mail'), password=randomUUID();
+  await writeFile(mailer,'#!'+process.execPath+'\nrequire("node:fs").writeFileSync(__dirname+"/otp",require("node:fs").readFileSync(0));\n',{mode:0o700});
+  const bin=process.env.ULEMI_BIN || resolve(__dirname,'../../../target/debug/ulemi');
+  let server,browser,device;
+  const stop=async()=>{
+    if (!server?.pid || server.exitCode!==null || server.signalCode!==null) return;
+    const done=once(server,'close'); server.kill(); await done;
+  };
+  t.after(async()=>{
+    await device?.dispose(); await browser?.close(); await stop();
+    await rm(dir,{recursive:true,force:true});
+  });
+  const start=()=>new Promise((ready,fail)=>{
+    server=spawn(bin,['serve','--port',String(port),'--db',join(dir,'workspace.redb')],{
+      stdio:['ignore','ignore','pipe'],env:{HOME:dir,PATH:process.env.PATH,CANON_URL:origin,
+        OPENAI_BASE_URL:origin+'/unused',ULEMI_TOKEN:password,ULEMI_MAILER:mailer,ULEMI_SIGNIN_EMAILS:'guest@example.test',ULEMI_PUBLIC_ORIGIN:origin,
+        ULEMI_GOOGLE_CLIENT_ID:'test-google',ULEMI_GOOGLE_CLIENT_SECRET:'test-only-not-shared',
+        ULEMI_GITHUB_CLIENT_ID:'test-github',ULEMI_GITHUB_CLIENT_SECRET:'test-only-not-shared'}
+    });
+    let log='';
+    server.once('error',fail);
+    server.once('exit',()=>fail(Error(log)));
+    server.stderr.on('data',chunk=>{log+=chunk;if(log.includes('Ulemi listening on '+origin))ready();});
+  });
+  await start();
+  browser=await chromium.launch();
+  const context=()=>browser.newContext({baseURL:origin,viewport:{width:360,height:780},serviceWorkers:'block'});
+  const guest=await context(), owner=await context();
+  const post=(ctx,path,data={})=>ctx.request.post('/auth/'+path,{headers:{Origin:origin},data,maxRedirects:0});
+  // Check the public hand-off without contacting either identity provider.
+  const anon=await context();
+  const getNoRedirect=async(ctx,path)=>ctx.request.get(path,{maxRedirects:0});
+  assert.equal((await getNoRedirect(anon,'/')).headers().location,'/login');
+  assert.equal((await getNoRedirect(anon,'/mini/abc-12/')).headers().location,'/login?next=/mini/abc-12/');
+  for (const ua of ['UlemiMobile/1','WebView UlemiAndroid/7']) {
+    const r=await anon.request.get('/',{headers:{'User-Agent':ua},maxRedirects:0});
+    assert.equal(r.status(),401);
+    assert.equal(r.headers()['www-authenticate'],'Basic realm="Ulemi"');
+  }
+  for (const [provider,host] of [['github','github.com'],['google','accounts.google.com']]) {
+    const start=await getNoRedirect(anon,'/auth/'+provider+'?next=/login%3Fdevice%3D1');
+    const url=new URL(start.headers().location), params=url.searchParams;
+    assert.equal(url.hostname,host);
+    assert.equal(params.get('redirect_uri'),origin+'/auth/'+provider+'/callback');
+    assert.equal(params.get('code_challenge_method'),'S256');
+    assert.ok(params.get('state').length>=32);
+    assert.ok(!url.href.includes('test-only-not-shared'));
+    const cb='/auth/'+provider+'/callback?state='+params.get('state')+'&error=access_denied';
+    assert.equal((await getNoRedirect(owner,cb)).headers().location,'/login?error=1');
+    assert.equal((await getNoRedirect(anon,cb)).headers().location,'/login?device=1&error=1');
+    assert.equal((await getNoRedirect(anon,cb)).headers().location,'/login?error=1');
+    assert.equal((await anon.request.get('/api/apps')).status(),401);
+  }
+  assert.equal((await anon.request.post('/auth/owner',{headers:{Origin:'https://example.test'},data:{password}})).status(),403);
+  assert.equal((await post(anon,'email/start',{email:'bad@example.test,other@example.test'})).status(),422);
+  assert.equal((await post(anon,'email/start',{email:'outside@example.test'})).status(),204);
+  await assert.rejects(readFile(join(dir,'otp')),{code:'ENOENT'});
+  assert.equal((await post(anon,'email/verify',{code:'000000'})).status(),401);
+  await anon.close();
+  async function onceOnly(attempt) {
+    const replies=await Promise.all(Array.from({length:6},attempt));
+    assert.equal(replies.filter(r=>r.ok()).length,1);
+    assert.ok(replies.every(r=>r.ok() || (r.status()>=400 && r.status()<500)));
+    return replies.find(r=>r.ok());
+  }
+  const email='guest@example.test',page=await guest.newPage();
+  page.setDefaultTimeout(8000);
+  await page.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
+  await page.goto('/login?device=1');
+  await page.fill('#email',email);
+  await page.click('#email-form button[type=submit]');
+  await page.waitForSelector('#code');
+  const mail=JSON.parse(await readFile(join(dir,'otp'),'utf8'));
+  assert.equal(mail.to,email);
+  assert.equal((await post(owner,'email/start',{email})).status(),429);
+  assert.match(mail.code,/^\d{6}$/);
+  const stolen=await post(owner,'email/verify',{code:mail.code});
+  assert.ok(stolen.status()>=400 && stolen.status()<500);
+  assert.equal((await owner.request.get('/api/apps')).status(),401);
+  await page.fill('#code',mail.code);
+  await page.click('#verify-form button[type=submit]');
+  await page.click('#issue');
+  await page.waitForFunction(()=>document.querySelector('#pair-code').textContent.trim());
+  const code=(await page.textContent('#pair-code')).trim();
+  assert.match(code,/^UM-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{10}$/);
+  assert.ok((await guest.cookies()).some(cookie=>cookie.name.endsWith('-session') && cookie.httpOnly && cookie.sameSite==='Lax'));
+  await page.close();
+  const exchange=await onceOnly(()=>post(owner,'device/exchange',{code}));
+  const {token}=await exchange.json();
+  assert.match(token,/^ua_[0-9a-f]{64}$/);
+  const basic=value=>'Basic '+Buffer.from('stone:'+value).toString('base64');
+  device=await request.newContext({baseURL:origin,extraHTTPHeaders:{Authorization:basic(token)}});
+  assert.equal((await post(owner,'owner',{password})).status(),204);
+  const install=async (ctx,label)=>{
+    const res=await ctx.request.post('/api/library/packing/open',{headers:{Origin:origin},data:{request_id:randomUUID()}});
+    assert.equal(res.status(),202);
+    const {job_id,app_id}=await res.json();
+    for (;;) {
+      const job=await (await ctx.request.get('/api/jobs/'+job_id)).json();
+      if (job.status==='done') break;
+      assert.ok(['queued','running'].includes(job.status),job.status);
+      await delay(20);
+    }
+    const records='/api/apps/'+app_id+'/records';
+    assert.equal((await ctx.request.put(records+'/node.notes',{headers:{Origin:origin,'Content-Type':'application/json'},data:JSON.stringify(label)})).status(),204);
+    return records;
+  };
+  const [mine,theirs]=await Promise.all([install(owner,'owner'),install(guest,'guest')]);
+  assert.notEqual(mine,theirs);
+  for (const [ctx,path] of [[guest,mine],[owner,theirs]]) {
+    assert.equal((await ctx.request.get(path)).status(),404);
+    assert.equal((await ctx.request.put(path+'/node.notes',{headers:{Origin:origin,'Content-Type':'application/json'},data:'"other"'})).status(),404);
+  }
+  await stop(); await start();
+  for (const [client,path,value] of [[guest.request,theirs,'guest'],[owner.request,mine,'owner'],[device,theirs,'guest']]) {
+    const row=await client.get(path);
+    assert.equal(row.status(),200);
+    assert.equal((await row.json())['node.notes'],value);
+  }
+  assert.equal((await device.post('/auth/logout')).status(),204);
+  assert.equal((await device.get('/api/apps')).status(),401);
+  for (const ctx of [guest,owner]) {
+    assert.equal((await post(ctx,'logout')).status(),204);
+    assert.equal((await ctx.request.get('/api/apps')).status(),401);
+  }
+  assert.equal((await device.get(mine,{headers:{Authorization:basic(password)}})).status(),200);
+  assert.equal((await post(guest,'email/start',{email:email.toUpperCase()})).status(),204);
+  const fresh=JSON.parse(await readFile(join(dir,'otp'),'utf8'));
+  const verified=await onceOnly(()=>post(guest,'email/verify',{code:fresh.code}));
+  assert.equal(verified.status(),204);
+  for (let i=0;i<30;i++) assert.equal((await post(owner,'owner',{password:'incorrect'})).status(),401);
+  assert.equal((await post(owner,'owner',{password})).status(),429);
+  assert.equal((await (await guest.request.get(theirs)).json())['node.notes'],'guest');
+});

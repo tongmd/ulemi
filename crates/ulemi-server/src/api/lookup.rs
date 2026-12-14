@@ -90,7 +90,7 @@ pub(super) async fn fetch(url: &str, prompt: &str) -> Result<Value, String> {
 }
 
 pub(super) async fn external(
-    model: &Model,
+    state: &State,
     name: &str,
     args: &Value,
     prompt: &str,
@@ -104,14 +104,14 @@ pub(super) async fn external(
     }
     match name {
         "search_sources" => {
-            web_sources::search(args["query"].as_str().ok_or("Missing search query")?).await
+            web_sources::search(state, args["query"].as_str().ok_or("Missing search query")?).await
         }
         "read_article" => {
             let url = args["url"].as_str().ok_or("Missing URL")?;
             if !actions::supplied_url(prompt, url) {
                 return Err("Use an exact public URL from this request.".into());
             }
-            web_sources::page(url).await
+            web_sources::page(state, url).await
         }
         "fetch_page" => fetch(args["url"].as_str().ok_or("Missing URL")?, prompt).await,
         "web_search" => {
@@ -120,10 +120,10 @@ pub(super) async fn external(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or("Missing search query")?;
-            if model.protocol == provider::Protocol::Chat {
-                return web_sources::search(query).await;
+            if state.model.protocol == provider::Protocol::Chat {
+                return web_sources::search(state, query).await;
             }
-            search(model, query, locale).await.map_err(|e| e.1)
+            search(&state.model, query, locale).await.map_err(|e| e.1)
         }
         _ => Err("Unknown lookup".into()),
     }

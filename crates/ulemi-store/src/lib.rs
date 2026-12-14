@@ -77,7 +77,11 @@ pub struct Mutation {
     pub receipt: Option<(String, Value)>,
 }
 
-struct Request(Mutation, oneshot::Sender<Result<Option<Value>, Error>>);
+struct Request {
+    mutation: Mutation,
+    prune: Vec<(Table, String)>,
+    reply: oneshot::Sender<Result<Option<Value>, Error>>,
+}
 
 #[derive(Clone)]
 pub struct Store {
@@ -125,13 +129,25 @@ impl Store {
         &self,
         mutation: &mut Mutation,
     ) -> Result<Option<impl Future<Output = Result<Option<Value>, Error>> + use<>>, Error> {
+        self.enqueue(mutation, Vec::new())
+    }
+
+    fn enqueue(
+        &self,
+        mutation: &mut Mutation,
+        prune: Vec<(Table, String)>,
+    ) -> Result<Option<impl Future<Output = Result<Option<Value>, Error>> + use<>>, Error> {
         let permit = match self.queue.try_reserve() {
             Ok(permit) => permit,
             Err(mpsc::error::TrySendError::Full(_)) => return Ok(None),
             Err(mpsc::error::TrySendError::Closed(_)) => return Err(Error::Storage),
         };
         let (send, receive) = oneshot::channel();
-        permit.send(Request(std::mem::take(mutation), send));
+        permit.send(Request {
+            mutation: std::mem::take(mutation),
+            prune,
+            reply: send,
+        });
         Ok(Some(
             async move { receive.await.map_err(|_| Error::Storage)? },
         ))
@@ -146,6 +162,21 @@ impl Store {
 
     pub async fn write(&self, mutation: Mutation) -> Result<Option<Value>, Error> {
         self.submit(mutation)?.await
+    }
+
+    /// Remove matching rows after validation, before applying the changes.
+    /// Resolve prefixes inside the writer so earlier queued inserts are included.
+    pub async fn write_pruning(
+        &self,
+        mut mutation: Mutation,
+        prefixes: Vec<(Table, String)>,
+    ) -> Result<Option<Value>, Error> {
+        if prefixes.iter().any(|(_, prefix)| prefix.is_empty()) {
+            return Err(Error::Storage);
+        }
+        self.enqueue(&mut mutation, prefixes)?
+            .ok_or(Error::Overloaded)?
+            .await
     }
 }
 
@@ -189,12 +220,12 @@ fn writer(db: Database, snapshot: ArcSwapHandle, mut receiver: mpsc::Receiver<Re
         match result {
             Ok(replies) => {
                 snapshot.store(Arc::new(next));
-                for (Request(_, reply), result) in batch.into_iter().zip(replies) {
+                for (Request { reply, .. }, result) in batch.into_iter().zip(replies) {
                     let _ = reply.send(result);
                 }
             }
             Err(_) => {
-                for Request(_, reply) in batch {
+                for Request { reply, .. } in batch {
                     let _ = reply.send(Err(Error::Storage));
                 }
             }
@@ -212,7 +243,10 @@ fn commit(
     let txn = db.begin_write()?;
     let mut replies = Vec::with_capacity(batch.len());
     let mut dirty = false;
-    for Request(mutation, _) in batch {
+    for Request {
+        mutation, prune, ..
+    } in batch
+    {
         if let Some((key, _)) = &mutation.receipt
             && let Some(receipt) = snapshot.get(Table::Idempotency, key)
         {
@@ -222,6 +256,19 @@ fn commit(
         if let Err(error) = validate(snapshot, &mutation.guards) {
             replies.push(Err(error));
             continue;
+        }
+        for (table, prefix) in prune {
+            let index = *table as usize;
+            let keys: Vec<_> = snapshot
+                .prefix(*table, prefix)
+                .map(|(k, _)| k.to_owned())
+                .collect();
+            let mut rows = txn.open_table(TABLES[index])?;
+            for key in keys {
+                rows.remove(key.as_str())?;
+                snapshot.tables[index].remove(&key);
+                dirty = true;
+            }
         }
         let receipt = mutation.receipt.take();
         if let Some((key, value)) = &receipt {
