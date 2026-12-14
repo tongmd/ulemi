@@ -1,9 +1,13 @@
 package dev.ulemi.android;
 
+import android.annotation.SuppressLint;
+import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.view.WindowInsets;
 import static dev.ulemi.android.Transport.*;
 import android.view.View;
 import android.view.inputmethod.EditorInfo;
@@ -12,7 +16,10 @@ import android.webkit.*;
 import android.widget.*;
 import org.json.JSONObject;
 
-public final class MainActivity extends WebScreen {
+public final class MainActivity extends Activity {
+    private WebView web;
+    private ValueCallback<Uri[]> picker;
+    private HomeIcons icons;
     private volatile Transport transport;
     private Credentials credentials;
     private View login, progress;
@@ -33,12 +40,15 @@ public final class MainActivity extends WebScreen {
         password = findViewById(R.id.password);
         password.setSaveEnabled(false);
         message = findViewById(R.id.message);
-        configure(findViewById(R.id.web), findViewById(R.id.root), () -> ready);
+        web = findViewById(R.id.web);
+        icons = new HomeIcons(this, status -> {
+            if (ready) web.evaluateJavascript("window.pinResult?.('" + status + "')", null);
+        });
+        configure(findViewById(R.id.root));
         credentials = new Credentials(this);
         WebSettings settings = web.getSettings();
-        settings.setUserAgentString(settings.getUserAgentString() + " UlemiAndroid/2");
+        settings.setUserAgentString(settings.getUserAgentString() + " UlemiAndroid/3");
         web.setWebViewClient(new Workspace());
-        findViewById(R.id.local).setOnClickListener(view -> openLocal());
         submit.setOnClickListener(view -> connect());
         password.setOnEditorActionListener((view, action, event) -> {
             if (action != EditorInfo.IME_ACTION_GO) return false;
@@ -51,22 +61,26 @@ public final class MainActivity extends WebScreen {
 
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        if (Intent.ACTION_SEND.equals(intent.getAction())) {
+        if (Intent.ACTION_SEND.equals(intent.getAction()) || HomeIcons.target(intent) != null) {
             setIntent(intent);
-            if (ready) deliverShare();
+            if (ready) deliverIntent();
         }
     }
 
-    private void deliverShare() {
+    private void deliverIntent() {
+        String target = HomeIcons.target(getIntent());
+        if (target != null) {
+            setIntent(new Intent());
+            String id = JSONObject.quote(target);
+            web.evaluateJavascript("window.openPinnedApp ? window.openPinnedApp(" + id
+                + ") : location.hash='app/'+" + id, null);
+            return;
+        }
         if (!Intent.ACTION_SEND.equals(getIntent().getAction())) return;
         CharSequence text = getIntent().getCharSequenceExtra(Intent.EXTRA_TEXT);
         setIntent(new Intent());
         if (text != null && text.length() <= 24000)
             web.evaluateJavascript("receiveText(" + JSONObject.quote(text.toString()) + ")", null);
-    }
-
-    private void openLocal() {
-        startActivity(new Intent(this, LocalActivity.class));
     }
 
     private void connect() {
@@ -122,8 +136,8 @@ public final class MainActivity extends WebScreen {
             Uri uri = request.getUrl();
             if (trusted(uri)) return false;
             if (!request.isForMainFrame() || !request.hasGesture() || !ready) return true;
-            if ("ulemi://local".equals(uri.toString())) {
-                openLocal();
+            if ("ulemi".equals(uri.getScheme()) && "pin".equals(uri.getEncodedAuthority())) {
+                icons.request(uri);
             } else if ("ulemi://logout".equals(uri.toString())) {
                 failure(0);
                 web.loadUrl("about:blank");
@@ -160,12 +174,61 @@ public final class MainActivity extends WebScreen {
                 login.setVisibility(View.GONE);
                 web.setVisibility(View.VISIBLE);
                 web.requestFocus();
-                deliverShare();
+                deliverIntent();
             });
         }
     }
 
-    @Override protected void handleBack() {
+    @SuppressLint("SetJavaScriptEnabled")
+    private void configure(View root) {
+        if (Build.VERSION.SDK_INT >= 33) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::handleBack);
+        }
+        if (Build.VERSION.SDK_INT >= 35) {
+            root.setOnApplyWindowInsetsListener((view, insets) -> {
+                var safe = insets.getInsets(WindowInsets.Type.systemBars() |
+                    WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+                view.setPadding(safe.left, safe.top, safe.right, safe.bottom);
+                return WindowInsets.CONSUMED;
+            });
+        }
+        WebSettings settings = web.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(false);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        WebView.setWebContentsDebuggingEnabled(
+            (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0);
+        web.setWebChromeClient(new WebChromeClient() {
+            @Override public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> result,
+                                                        FileChooserParams params) {
+                if (!ready || picker != null) return false;
+                picker = result;
+                try {
+                    startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 1);
+                    return true;
+                } catch (ActivityNotFoundException ex) {
+                    picker = null;
+                    return false;
+                }
+            }
+        });
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request != 1 || picker == null) return;
+        Uri uri = result == RESULT_OK && data != null ? data.getData() : null;
+        picker.onReceiveValue(uri != null && "content".equals(uri.getScheme()) ? new Uri[]{uri} : null);
+        picker = null;
+    }
+
+    @Override public void onBackPressed() { handleBack(); }
+
+    private void handleBack() {
         if (!ready) { finish(); return; }
         web.evaluateJavascript("workspaceBack()", handled -> {
             if (!"true".equals(handled)) moveTaskToBack(true);
@@ -175,6 +238,8 @@ public final class MainActivity extends WebScreen {
     @Override protected void onDestroy() {
         web.removeCallbacks(timeout);
         disconnect();
+        icons.close();
+        web.destroy();
         super.onDestroy();
     }
 }

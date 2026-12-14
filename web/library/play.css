@@ -1,0 +1,81 @@
+.play-scene, .play-keys, .play-score, .play-word, .play-deck, .play-choices {
+  width: 100%; max-width: 720px; margin-inline: auto; min-width: 0;
+}
+.play-scene {
+  display: block; aspect-ratio: 360 / 260; height: auto;
+  border-radius: 15px; border: 1px solid var(--line-strong);
+  box-shadow: 0 8px 22px rgba(22, 42, 32, .09), 0 1px 3px rgba(22, 42, 32, .06);
+  touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+  cursor: pointer;
+}
+.play-score {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 14px;
+  padding: 9px 14px; border-radius: 12px;
+  background: var(--surface); border: 1px solid var(--line);
+  box-shadow: 0 1px 4px rgba(22, 42, 32, .04);
+}
+.play-score > span {
+  display: inline-flex; align-items: baseline; gap: 5px; min-width: 0; max-width: 100%;
+  font-size: 13px; font-weight: 560; color: var(--muted); font-variant-numeric: tabular-nums;
+}
+.play-score > span strong, .play-score > span b { color: var(--ink); font-weight: 700; }
+.play-keys {
+  display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 8px;
+}
+.play-keys > button {
+  min-height: 48px; padding: 10px 8px; border-radius: 12px;
+  font-weight: 620; line-height: 1.2; text-align: center;
+  box-shadow: 0 2px 0 var(--line-strong);
+  touch-action: manipulation; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+  transition: transform .07s ease, background .12s, border-color .12s, box-shadow .07s ease;
+}
+.play-keys > button.primary, .play-keys > button[aria-pressed=true] {
+  box-shadow: 0 2px 0 #264135;
+}
+.play-keys > button:active:not(:disabled) {
+  transform: translateY(1.5px); box-shadow: none; background: var(--tint); border-color: var(--accent);
+}
+.play-keys > button.primary:active:not(:disabled), .play-keys > button[aria-pressed=true]:active:not(:disabled) {
+  background: var(--accent-hover); border-color: var(--accent-hover); box-shadow: none;
+}
+.play-word {
+  padding: clamp(16px, 3.6vw, 24px) clamp(12px, 3vw, 20px); border-radius: 14px;
+  background: var(--surface); border: 1px solid var(--line-strong);
+  box-shadow: 0 4px 14px rgba(22, 42, 32, .06); text-align: center;
+  font-size: clamp(1.25rem, 5vw, 2.2rem); font-weight: 720; line-height: 1.32; letter-spacing: .12em;
+  color: var(--ink); font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+.play-deck {
+  display: grid; gap: 10px; padding: clamp(12px, 2.6vw, 16px);
+  border-radius: 14px; background: var(--surface); border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+}
+.play-deck > * { min-width: 0; }
+.play-deck audio { display: block; width: 100%; min-width: 0; max-width: 100%; height: 42px; accent-color: var(--accent); }
+.play-deck input[type=file] { overflow: hidden; text-overflow: ellipsis; }
+.play-choices { display: flex; flex-wrap: wrap; align-items: stretch; justify-content: center; gap: 7px; }
+.play-choices > button {
+  flex: 0 1 auto; min-width: 44px; min-height: 38px; padding: 7px 13px; border-radius: 10px;
+  font-size: 13px; font-weight: 580; overflow-wrap: anywhere;
+  box-shadow: 0 1px 0 var(--line);
+  touch-action: manipulation; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+  transition: transform .07s ease, background .12s, border-color .12s;
+}
+.play-choices > button:active:not(:disabled) { transform: scale(.97); }
+@media (max-width: 320px) {
+  .play-scene { border-radius: 11px; }
+  .play-score { padding: 7px 10px; gap: 4px 8px; }
+  .play-score > span { font-size: 12px; gap: 4px; }
+  .play-keys, .play-choices { gap: 6px; }
+  .play-keys > button { min-height: 44px; padding: 8px 4px; font-size: 12.5px; }
+  .play-word { padding: 13px 8px; letter-spacing: .06em; }
+  .play-deck { padding: 10px; gap: 8px; }
+  .play-choices > button { min-width: 36px; min-height: 36px; padding: 6px 9px; font-size: 12.5px; }
+}
+@media (max-width: 270px) {
+  .play-score { padding: 6px 8px; gap: 4px 6px; }
+  .play-keys { gap: 5px; }
+  .play-keys > button { min-height: 40px; padding: 6px 3px; font-size: 12px; }
+  .play-choices { gap: 5px; }
+  .play-choices > button { min-width: 34px; min-height: 34px; padding: 5px 8px; font-size: 12px; }
+}

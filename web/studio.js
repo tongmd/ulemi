@@ -6,9 +6,7 @@ const pretty = value => JSON.stringify(value,null,2);
 
 function initStudio() {
   const labels = {
-    studio:['高级设置','Advanced'], collaborate:['协作','Collaborate'], localTools:['本机工具','On-device tools'],
-    offlineCopy:['下载独立版','Download standalone tools'],
-    offlineInfo:['在浏览器打开下载的 HTML 文件即可离线使用。数据留在本机，和线上应用分开保存。','Open a downloaded HTML file in a browser. Its data stays on this device, separate from the workspace.'],
+    studio:['高级设置','Advanced'], collaborate:['协作','Collaborate'], appHub:['应用中心','Mini apps'], extensionHub:['扩展','Extensions'],
     source:['查看源码','Source'], draft:['起草','Draft'], review:['独立核查','Independent review'],
     prompts:['指令','Prompts'], skills:['技能','Skills'], toolList:['工具','Tools'],
     desktop:['桌面对话','Desktop chat'], generator:['创建应用','App creation'], appPrompt:['应用内助手','App assistant'],
@@ -27,10 +25,7 @@ function initStudio() {
     goal.focus();
   };
   $('#chosen-skill').onclick=()=>{ chosenSkill=null; deskModes(!!current); };
-  if (navigator.userAgent.includes(' UlemiAndroid/2')) {
-    $('#local-tools').hidden=false;
-    $('#local-tools').onclick=()=>{ $('#drawer').close(); location.href='ulemi://local'; };
-  }
+
 }
 
 function deskModes(opened) {

@@ -281,6 +281,8 @@ async fn run_browser(spec: &AppSpec, required: bool) -> Api<Value> {
             "spec":spec,
             "index":include_str!("../../../../web/index.html"),
             "js":include_str!("../../../../web/app.js"),
+            "hub":include_str!("../../../../web/hub.js"),
+            "hubCss":include_str!("../../../../web/hub.css"),
             "studio":include_str!("../../../../web/studio.js"),
             "studioCss":include_str!("../../../../web/studio.css"),
             "css":include_str!("../../../../web/style.css")

@@ -56,12 +56,14 @@
   const bridge = Object.freeze({
     ai(prompt,context = {}) { return request('ai',{prompt:String(prompt),context}); },
     run(name,context = {}) { return request('run',{name:String(name),context}); },
+    experiment(input) {return request('experiment',{input});},
+    videoExport: !navigator.userAgent.includes(' UlemiAndroid/'),
+    capture: !navigator.userAgent.includes(' UlemiAndroid/') && window.MediaRecorder ? ()=>request('capture',{}) : undefined,
     setContext,
     localStorage:storage,
   });
   Object.defineProperties(window,{
     ulemi:{value:bridge},
-    liveuiagent:{value:bridge},
   });
   function sync(key,value) {
     const oldValue=methods.getItem(key);

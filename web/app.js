@@ -367,9 +367,10 @@ function menu(open) {
 }
 function language() {
   document.documentElement.lang = locale === 'zh' ? 'zh-CN' : 'en';
-  document.title = 'Ulemi';
+  document.title = current?.spec.title || 'Ulemi';
   for (const node of document.querySelectorAll('[data-text]')) node.textContent = t(node.dataset.text);
   $('#language').textContent = locale === 'zh' ? 'EN' : '中文';
+  $('#examples').setAttribute('aria-label',t('appHub'));
   $('#desk-close').setAttribute('aria-label',t('closeDesk'));
   $('#logout').textContent = locale === 'zh' ? '退出登录' : 'Sign out';
   $('#search').placeholder = t('search');
@@ -469,6 +470,10 @@ async function route() {
   $('#drawer').close();
   $('#reply').hidden = true;
   notice('');
+  document.title='Ulemi';
+  if (location.pathname.startsWith('/mini/') && location.hash!=='#app/'+location.pathname.split('/')[2]) {
+    history.replaceState(null,'','/'+location.hash);
+  }
   const id = /^#app\/([\w.-]{1,96})$/.exec(location.hash)?.[1];
   if (current) {
     current.draft = goal.value;
@@ -484,7 +489,12 @@ async function route() {
   renderGallery();
   if (!id) return refreshGallery();
   const path = '/api/apps/' + id;
-  const app = await api(path);
+  const app = await api(path).catch(error=>{
+    if (error.status!==404 || seq!==loadSequence) throw error;
+    history.replaceState(null,'','/');
+    notice(bilingual('此应用已移除。请从工作区重新选择。','This app was removed. Choose another in your workspace.'));
+  });
+  if (!app || seq!==loadSequence) return;
   const previous = views.get(id);
   const reuse=previous?.version===app.version;
   const stored = reuse ? await syncRecords(previous) : await api(path+'/records');
@@ -500,6 +510,7 @@ async function route() {
     renderStage();
   }
   current.view.hidden = false;
+  document.title=app.spec.title;
   $('#stage-title').textContent = current.spec.title;
   $('#stage-icon').replaceChildren(appIcon(current.spec.title,Number(recordHash(current.id,10))));
   revision = !!current.revision;
@@ -509,6 +520,7 @@ async function route() {
   showProgress();
   renderGallery();
   if (hasConflicts(id)) conflictsDrawer();
+  else if (pinHelpFor===id) {pinHelpFor=null; const target=current; await manage(); showPinHelp(target);}
 }
 function frameFor(app,preview=false) {
   const frame = element('iframe');
@@ -586,7 +598,7 @@ function generate(data, edit) {
   const from = location.hash;
   return run(edit?.id,async () => {
     notice(t('generating'));
-    const path = edit ? '/api/apps/' + edit.id + '/revise' : '/api/apps';
+    const path = edit ? '/api/apps/' + edit.id + '/revise' : data.demo ? '/api/library/'+encodeURIComponent(data.demo)+'/open' : '/api/apps';
     const job = await api(path,'POST',{...data,locale,request_id:requestId(),expected_version:edit?.version});
     if (!edit) {
       building = data.prompt || t(data.demo);
@@ -721,6 +733,7 @@ async function copyAnswer(text) {
 }
 function showAnswer(turn,row) {
   renderAnswer(turn,row,true);
+  if (row.widget) turn.append(inlineResult(row.widget));
   if (row.tools?.length || row.trace_id) showResult(turn,row,true);
 }
 function addTurn(id,prompt) {
@@ -1393,6 +1406,17 @@ window.addEventListener('message',async event => {
   if (event.origin!=='null'||message?.bridge!=='ulemi') return;
   const app=[...views.values()].find(a=>a.view.querySelector('iframe')?.contentWindow===event.source);
   if (!app) return;
+  if (['capture','exportVideo'].includes(message.action)) {
+    if (current===app && !document.hidden && !android) await handleMedia(event,app);
+    return;
+  }
+  if (message.action==='experiment' && app===current && !document.hidden) {
+    try {
+      const result=await runExperiment(message.input);
+      event.source.postMessage({bridge:'ulemi',id:message.id,result},'*');
+    } catch(e){event.source.postMessage({bridge:'ulemi',id:message.id,error:e.message},'*');}
+    return;
+  }
   if (message.action==='context') {
     try {
       const text=JSON.stringify(message.context);
@@ -1480,6 +1504,10 @@ async function versionsDrawer() {
   const {versions}=await api(base+'/versions');
   if (drawerMode!=='versions' || app!==current) return;
   body.append(element('p','',t('preserved')));
+  if (!android) {
+    const link=element('a','quiet',bilingual('导出 Git 历史','Export Git history'));
+    link.href=base+'/history.gitstream';link.download='ulemi-'+app.id+'.gitstream';body.append(link);
+  }
   for (const v of versions) {
     const row=element('article','receipt');
     row.append(element('strong','',v.title+'  v'+v.version+(v.version===app.version ? '  '+t('current') : '')),
@@ -1591,7 +1619,7 @@ async function manage() {
     closeView(app.id);
     location.hash = '';
   })));
-  body.append(element('p','mono',app.spec.title + '  v' + app.version),actions,
+  body.append(pinRow(app),actions,
     actionGroup(sourceButton(body,() => app.spec),button(t('versions'),'quiet',safe(versionsDrawer)),button(t('schedules'),'quiet',safe(schedulesDrawer))));
   if (hasConflicts(app.id)) body.append(button(t('conflicts'),'quiet',conflictsDrawer));
   if (app.spec.agent) {
@@ -1632,31 +1660,8 @@ goal.onkeydown = event => {
     $('#composer').requestSubmit();
   }
 };
-$('#examples').onclick = safe(async () => {
-  const body = drawer('starters');
-  function starter(demo,label) {
-    body.append(button(label,'quiet',safe(async () => {
-      $('#drawer').close();
-      await generate({demo});
-    })));
-  }
-  for (const demo of ['reading','packing','dinner','research']) starter(demo,t(demo));
-  const entries = await api('/api/library');
-  if (!entries.length || drawerMode !== 'starters' || !$('#drawer').open) return;
-  body.append(element('h3','',locale === 'zh' ? '更多应用' : 'More apps'));
-  const downloads = element('details','studio-card');
-  downloads.append(element('summary','',t('offlineCopy')),element('p','studio-muted',t('offlineInfo')));
-  for (const item of entries) {
-    const label = locale === 'zh' ? item.zh : item.title;
-    starter(item.id,label);
-    const link = element('a','quiet',label);
-    link.href = '/api/library/'+encodeURIComponent(item.id)+'/download/'+locale;
-    link.download = 'ulemi-'+item.id+'.html';
-    downloads.append(link);
-  }
-  if (!android) body.append(downloads);
-  else if (!$('#local-tools').hidden) body.append(button(t('localTools'),'quiet',() => $('#local-tools').click()));
-});
+$('#app-hub').onclick = $('#examples').onclick = safe(miniHub);
+$('#extensions').onclick = safe(extensions);
 $('#mode').onclick = () => { revision = !revision; controls(); goal.focus(); };
 $('#language').onclick = () => {
   locale = locale === 'zh' ? 'en' : 'zh';
@@ -1752,6 +1757,7 @@ document.addEventListener('keydown',event => {
 });
 window.addEventListener('hashchange',safe(route));
 initStudio();
+startLauncher();
 followRuns();
 language();
 if (location.hash) safe(refreshGallery)();

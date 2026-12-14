@@ -1,11 +1,11 @@
 [
-  {"id":"action-minutes","title":"Meeting notes","zh":"会议行动簿"},
-  {"id":"fridge-keeper","title":"Fridge inventory","zh":"冰箱管家"},
-  {"id":"daily-draw","title":"Daily reflection","zh":"每日一签"},
-  {"id":"study-map","title":"Study map","zh":"学习框图","documents":true},
-  {"id":"reading-desk","title":"Reading desk","zh":"阅读工作台","documents":true},
-  {"id":"english-workbench","title":"English practice","zh":"英语学习工作台","documents":true},
-  {"id":"perler-studio","title":"Bead patterns","zh":"拼豆创作工作台"},
-  {"id":"kaoyan-flashcards","title":"Review cards","zh":"考研记忆卡"},
-  {"id":"tabletop-desk","title":"Turn tracker","zh":"跑团桌"}
+  {"id":"action-minutes","title":"Meeting notes","zh":"会议行动簿","category":"work"},
+  {"id":"fridge-keeper","title":"Fridge inventory","zh":"冰箱管家","category":"work"},
+  {"id":"daily-draw","title":"Daily reflection","zh":"每日一签","category":"work"},
+  {"id":"study-map","title":"Study map","zh":"学习框图","documents":true,"category":"learn"},
+  {"id":"reading-desk","title":"Reading desk","zh":"阅读工作台","documents":true,"category":"learn"},
+  {"id":"english-workbench","title":"English practice","zh":"英语学习工作台","documents":true,"category":"learn"},
+  {"id":"perler-studio","title":"Bead patterns","zh":"拼豆创作工作台","category":"work"},
+  {"id":"kaoyan-flashcards","title":"Review cards","zh":"考研记忆卡","category":"learn"},
+  {"id":"tabletop-desk","title":"Turn tracker","zh":"跑团桌","category":"play"}
 ]

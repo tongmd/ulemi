@@ -1,0 +1,13 @@
+[
+  {"id":"party-shift","title":"Pass the Clue","zh":"轮到你比划","category":"play"},
+  {"id":"dune-run","title":"Dune Circuit","zh":"赤沙弯道","category":"play"},
+  {"id":"midnight-pine","title":"Starlit Pine","zh":"星夜松林","category":"play"},
+  {"id":"boat-yard","title":"Deck Sort","zh":"甲板调度员","category":"play"},
+  {"id":"beat-garden","title":"Beat Garden","zh":"节拍花园","category":"play"},
+  {"id":"island-mail","title":"Island Mail","zh":"岛屿信差","category":"play"},
+  {"id":"snow-sail","title":"Glacier Glide","zh":"冰川飞跃","category":"play"},
+  {"id":"collage-club","title":"Sticker Journal","zh":"贴纸手帐","category":"play"},
+  {"id":"pixel-cafe","title":"Pixel Café","zh":"像素游乐角","category":"play"},
+  {"id":"sound-shelf","title":"Listening Room","zh":"唱片小屋","category":"play"},
+  {"id":"leaf-friend","title":"Leaf House","zh":"小叶的家","category":"play"}
+]

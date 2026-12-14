@@ -34,13 +34,11 @@ function showText(title,text) {
   dialog.showModal();
   box.select();
 }
-// Keep downloaded tools and on-device tools in their own storage namespaces.
-const prefix = window.ulemi ? '' : 'local.'+document.documentElement.dataset.tool+'.';
 // A remote storage change invalidates the in-memory editor. Keep any
 // unsaved text visible for copying, and require a reload before saving.
 let stale=false;
-addEventListener('storage',event=>{
-  if (stale || event.key && !event.key.startsWith(prefix)) return;
+addEventListener('storage',()=>{
+  if (stale) return;
   stale=true;
   const dialog=h('dialog',{},h('p',null,t('其他窗口更新了记录。重新加载后才能保存，请先复制未保存的内容。','Records changed elsewhere. Copy unsaved text before reloading to continue.')),
     btn(t('返回复制','Go back to copy'),()=>dialog.close()),
@@ -50,7 +48,7 @@ addEventListener('storage',event=>{
   dialog.onclose=()=>{root.before(btn(t('重新加载','Reload'),()=>location.reload()));};
 });
 function read(key,fallback) {
-  const raw=localStorage.getItem(prefix+key);
+  const raw=localStorage.getItem(key);
   return raw===null ? fallback : JSON.parse(raw);
 }
 function write(key,value) {
@@ -59,7 +57,7 @@ function write(key,value) {
     notify(msg);
     throw new Error(msg);
   }
-  try {localStorage.setItem(prefix+key,JSON.stringify(value));}
+  try {localStorage.setItem(key,JSON.stringify(value));}
   catch(e) {
     notify(t('未保存，请检查内容长度或剩余存储空间','Could not save. Check content length or available storage.'));
     throw e;

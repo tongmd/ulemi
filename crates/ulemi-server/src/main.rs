@@ -1,6 +1,5 @@
 mod api;
 mod bench;
-mod migrate;
 
 use clap::{Parser, Subcommand};
 use std::{net::IpAddr, path::PathBuf};
@@ -23,12 +22,6 @@ enum Task {
         db: PathBuf,
     },
     BenchConcurrency,
-    MigrateLegacy {
-        #[arg(long)]
-        input: PathBuf,
-        #[arg(long, default_value = "ulemi.redb")]
-        db: PathBuf,
-    },
 }
 
 #[tokio::main]
@@ -53,7 +46,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 })
                 .await?;
         }
-        Task::MigrateLegacy { input, db } => migrate::run(&input, &db).await?,
         Task::BenchConcurrency => bench::run().await?,
     }
     Ok(())

@@ -10,7 +10,4 @@
     <string name="network_error">暂时无法连接，请检查网络后再试</string>
     <string name="empty_password">请输入工作区密码</string>
     <string name="no_browser">未找到可用的浏览器</string>
-    <string name="local">本机工具</string>
-    <string name="local_notice">数据仅存本机</string>
-    <string name="local_error">无法载入本机工具。</string>
 </resources>

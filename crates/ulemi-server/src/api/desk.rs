@@ -43,6 +43,9 @@ pub(super) fn tools(catalog: &Value) -> Vec<Value> {
         json!({"brief":{"type":"string"}}),
         json!([]),
     )];
+    list.push(define("show_widget","Show a one-off chart, checklist or input form inline when explicitly requested. Give a short answer and 1 to 16 labels. For bars supply one numeric value per label.",
+        json!({"kind":{"type":"string","enum":["bars","checklist","form"]},"title":{"type":"string"},"answer":{"type":"string"},"labels":{"type":"array","items":{"type":"string"}},"values":{"type":"array","items":{"type":"number"}}}),
+        json!(["kind","title","answer","labels"])));
     list.extend(lookup::definitions());
     list.push(define(
         "search_conversations",
@@ -106,8 +109,12 @@ pub(super) fn install_tool(templates: &[Value]) -> Option<Value> {
         return None;
     }
     let ids = templates.iter().map(|v| &v["id"]).collect::<Vec<_>>();
+    let labels: Vec<_> = templates
+        .iter()
+        .map(|item| [&item["id"], &item["title"], &item["zh"]])
+        .collect();
     Some(json!({"type":"function","function":{"name":"install_app",
-            "description":format!("Install an exact prebuilt app only when the user explicitly requests one. Available: {}",json!(templates)),
+            "description":format!("Open or add only a specifically requested mini app. Available (id, English, Chinese): {}",json!(labels)),
             "parameters":{"type":"object","required":["id"],"properties":{"id":{"type":"string","enum":ids}},"additionalProperties":false}}}))
 }
 
@@ -162,7 +169,13 @@ fn read_source(name: &str) -> Option<&'static str> {
 fn dispatch_only(name: &str) -> bool {
     matches!(
         name,
-        "create_app" | "install_app" | "open_app" | "operate_app" | "modify_app" | "remove_app"
+        "show_widget"
+            | "create_app"
+            | "install_app"
+            | "open_app"
+            | "operate_app"
+            | "modify_app"
+            | "remove_app"
     )
 }
 
@@ -347,6 +360,27 @@ async fn route(state: &State, q: &Question, row: &mut Value) -> Api<Value> {
                 }
                 return connections::proposal(state, name, &args);
             }
+            if name == "show_widget" {
+                let kind = text(&args["kind"])?;
+                let labels = args["labels"].as_array().ok_or_else(bad_reply)?;
+                let title = text(&args["title"])?;
+                if !matches!(kind, "bars" | "checklist" | "form")
+                    || title.len() > 300
+                    || !(1..=16).contains(&labels.len())
+                    || !labels.iter().all(|x| {
+                        x.as_str()
+                            .is_some_and(|s| !s.trim().is_empty() && s.len() <= 400)
+                    })
+                    || (kind == "bars"
+                        && !args["values"].as_array().is_some_and(|v| {
+                            v.len() == labels.len() && v.iter().all(Value::is_number)
+                        }))
+                {
+                    return Err(bad_reply());
+                }
+                return Ok(json!({"intent":"answered","answer":text(&args["answer"])?,
+                    "widget":{"kind":kind,"title":title,"labels":labels,"values":args["values"]}}));
+            }
             if name == "install_app" {
                 let id = text(&args["id"])?;
                 if !templates.iter().any(|v| v["id"] == id) {
@@ -451,7 +485,11 @@ async fn dispatch(state: &State, q: &Question, mut result: Value) -> Api<Value> 
                 locale: q.locale.clone(),
                 patch: None,
             };
-            let (_, Json(job)) = enqueue(state.clone(), id, input).await?;
+            let (_, Json(job)) = if let Some(demo) = input.demo.clone() {
+                library::open(Extract(state.clone()), Path(demo), Json(input)).await?
+            } else {
+                enqueue(state.clone(), id, input).await?
+            };
             result["app_id"] = job["app_id"].clone();
             result["job_id"] = job["job_id"].clone();
         }

@@ -186,50 +186,126 @@ test('studio, model calls and trace receipts', {timeout: 30000}, async t => {
   assert.equal((await completed('disabled')).status, 'failed');
   assert.equal((await save({...await disabled.json(), skills: []})).status, 200);
   assert.deepEqual((await get('studio')).settings.skills, []);
-
-  const download = await fetch(base + 'library/study-map/download/zh');
-  assert.equal(download.status, 200);
-  assert.match(download.headers.get('content-disposition'), /attachment;.*study-map\.html/);
-  const html = await download.text();
-  assert.match(html, /<html lang="zh"/);
-  assert.match(html, /<title>学习框图<\/title>/);
-  assert.doesNotMatch(html, /@@[A-Z]+@@|<script[^>]+\bsrc=/i);
-  assert.equal((await fetch(base + 'library/study-map/download/invalid')).status, 404);
 });
 
-test('standalone tools work offline, persist locally and isolate changes across tabs', {timeout:45000}, async t=>{
-  const {chromium}=require('playwright');
-  const {writeFile}=require('node:fs/promises');
-  const {pathToFileURL}=require('node:url');
-  const base=await start(t,()=>assert.fail('unexpected model access'));
-  const dir=await mkdtemp(join(tmpdir(),'ulemi-tools-'));
-  const browser=await chromium.launch();
-  t.after(async()=>{await browser.close();await rm(dir,{recursive:true,force:true});});
-  const context=await browser.newContext({offline:true,viewport:{width:320,height:660}});
-  const page=await context.newPage(),errors=[];
-  page.on('pageerror',e=>errors.push(e.message));
-  page.on('request',r=>{if (!r.url().startsWith('file:')) errors.push(r.url());});
-  const entries=await (await fetch(base+'library')).json();
-  assert.equal(entries.length,9);
-  for (const item of entries) {
-    const res=await fetch(base+'library/'+item.id+'/download/zh');
-    const file=join(dir,item.id+'.html');
-    assert.equal(res.status,200);
-    await writeFile(file,await res.text());
-    await page.goto(pathToFileURL(file).href);
-    assert.equal(await page.title(),item.zh);
-    assert.ok(await page.locator('#root').innerText());
-    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),item.id);
-  }
-  const url=pathToFileURL(join(dir,'daily-draw.html')).href;
-  await page.goto(url);
-  const other=await context.newPage();
-  await other.goto(url);
-  await page.getByText('抽取今日一签',{exact:true}).click();
-  await page.getByLabel('我的回答').fill('保留记录');
-  await page.getByText('保存日记',{exact:true}).click();
-  await other.locator('dialog[open]').waitFor({timeout:3500});
-  await page.reload();
-  assert.equal(await page.getByLabel('我的回答').inputValue(),'保留记录');
-  assert.deepEqual(errors,[]);
+test('home shortcuts reopen the same workspace app, including from another tab', {timeout: 55000}, async t => {
+  const {chromium} = require('playwright');
+  const {readFile} = require('node:fs/promises');
+  const base = await start(t, () => assert.fail('unexpected model access'));
+  const origin = new URL(base).origin;
+  const entries = await (await fetch(base + 'library')).json();
+  assert.equal(entries.length, 30);
+  assert.equal(new Set(entries.map(item => item.id)).size, entries.length);
+  assert.equal((await fetch(base + 'library/daily-draw/download/zh')).status, 404);
+
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const context = await browser.newContext({locale: 'zh-CN', viewport: {width: 360, height: 740}});
+  context.setDefaultTimeout(10000);
+  const errors = [];
+  context.on('weberror', event => errors.push(event.error().message));
+  const page = await context.newPage();
+  await page.goto(origin);
+  const tile = page.locator('.mini-tile[data-demo="daily-draw"]');
+  const journal = tab => tab.frameLocator('#canvas iframe:visible');
+  await page.click('#examples');
+  await tile.waitFor();
+  const demos = await page.locator('.mini-tile').evaluateAll(items => items.map(el => el.dataset.demo));
+  assert.deepEqual(demos.sort(), ['reading', 'packing', 'dinner', 'research', ...entries.map(item => item.id)].sort());
+  await tile.click();
+  await journal(page).getByText('抽取今日一签', {exact: true}).click();
+  const id = new URL(page.url()).hash.slice('#app/'.length);
+  assert.match(id, /^[\w-]+$/);
+  const path = '/mini/' + id + '/';
+  const answer = '今天拍到了窗边的彩虹';
+  await journal(page).getByLabel('我的回答').fill(answer);
+  const saved = page.waitForResponse(r => r.request().method() === 'PATCH' &&
+    r.url().includes('/apps/' + id + '/records/') && r.request().postData().includes(answer));
+  await journal(page).getByText('保存日记', {exact: true}).click();
+  assert.ok((await saved).ok());
+  await page.click('#close-app');
+  await page.waitForURL(url => url.pathname === '/' && !url.hash);
+  await page.click('#examples');
+  await tile.locator('.mini-open').waitFor();
+  await tile.click();
+  assert.equal(await journal(page).getByLabel('我的回答').inputValue(), answer);
+  assert.equal(page.url(), origin + '/#app/' + id);
+  assert.deepEqual((await (await fetch(base + 'apps')).json()).apps.map(app => app.id), [id]);
+
+  await page.click('#manage');
+  const [tab] = await Promise.all([
+    context.waitForEvent('page'),
+    context.waitForEvent('request', req => req.url() === origin + path + '?pin=1' && req.isNavigationRequest()),
+    page.waitForResponse(base + 'apps/' + id + '/shortcut').then(r => assert.equal(r.status(), 204)),
+    page.click('#pin-shortcut')
+  ]);
+  await tab.locator('.pin-help').waitFor();
+  assert.equal(tab.url(), origin + path + '#app/' + id);
+  assert.equal(await tab.locator('.pin-help input').inputValue(), origin + path);
+  assert.equal(await tab.locator('link[rel=manifest]').getAttribute('href'), path + 'app.webmanifest');
+  assert.equal(await journal(tab).getByLabel('我的回答').inputValue(), answer);
+
+  const response = await fetch(origin + path + 'app.webmanifest');
+  assert.match(response.headers.get('content-type'), /^application\/manifest\+json/);
+  const manifest = await response.json();
+  assert.equal(manifest.name, '每日一签');
+  for (const key of ['id', 'scope', 'start_url']) assert.equal(manifest[key], path);
+  assert.equal(manifest.display, 'standalone');
+  assert.deepEqual(manifest.icons, [{src: path + 'icon.png', type: 'image/png', sizes: '512x512'}]);
+  const icon = await fetch(origin + manifest.icons[0].src);
+  assert.equal(icon.headers.get('content-type'), 'image/png');
+  const png = Buffer.from(await icon.arrayBuffer());
+  assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+  assert.equal(png.readUInt32BE(16), 512);
+  assert.equal(png.readUInt32BE(20), 512);
+
+  const downloading = tab.waitForEvent('download');
+  await tab.getByText('下载快捷方式', {exact: true}).click();
+  const download = await downloading;
+  const mac = await tab.evaluate(() => /Mac/.test(navigator.platform));
+  assert.ok(download.suggestedFilename().endsWith(mac ? '.webloc' : '.url'));
+  const text = await readFile(await download.path(), 'utf8');
+  assert.equal(text, mac
+    ? '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>URL</key><string>' + origin + path + '</string></dict></plist>'
+    : '[InternetShortcut]\r\nURL=' + origin + path + '\r\n');
+
+  const launchTab = await context.newPage();
+  await launchTab.goto(origin + path);
+  await launchTab.locator('#stage-title').filter({hasText: '每日一签'}).waitFor();
+  assert.equal(await journal(launchTab).getByLabel('我的回答').inputValue(), answer);
+  assert.equal(await launchTab.locator('#drawer').isVisible(), false);
+  page.once('dialog', dialog => dialog.accept());
+  await page.locator('#drawer').getByText('删除', {exact: true}).click();
+  await page.waitForURL(url => url.pathname === '/' && !url.hash);
+  for (const file of ['app.webmanifest', 'icon.png']) assert.equal((await fetch(origin + path + file)).status, 404);
+  await launchTab.reload();
+  await launchTab.locator('#notice').filter({hasText: '应用已移除'}).waitFor();
+  assert.equal(launchTab.url(), origin + '/');
+  assert.deepEqual(errors, []);
+});
+
+test('concurrent launches share one installation, a deleted shortcut stays deleted', {timeout:40000}, async t=>{
+  const base=await start(t,()=>assert.fail('Mini apps should not need a model to start'));
+  const open=async i=>{
+    const result=await fetch(base+'library/goal-board/open',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({request_id:'open-'+i,locale:'zh'})});
+    assert.equal(result.status,202);
+    return result.json();
+  };
+  const jobs=await Promise.all(Array.from({length:12},(_,i)=>open(i)));
+  assert.equal(new Set(jobs.map(r=>r.job_id)).size,1);
+  const id=jobs[0].app_id;
+  const done=await until(async()=>{
+    const row=await (await fetch(base+'jobs/'+jobs[0].job_id)).json();
+    return row.status!=='queued' && row.status!=='running' && row;
+  });
+  assert.equal(done.status,'done');
+  const stats=await (await fetch(base+'overview')).json();
+  assert.deepEqual(stats.apps.map(a=>a.id),[id]);
+  assert.equal(stats.apps[0].records,0);
+  assert.ok(stats.apps[0].bytes>1000);
+  assert.equal((await open(13)).app_id,id);
+  assert.equal((await fetch(base+'apps/'+id,{method:'DELETE'})).status,204);
+  const next=await open(14);
+  assert.notEqual(next.app_id,id);
+  assert.equal((await fetch(base+'apps/'+id)).status,404);
 });

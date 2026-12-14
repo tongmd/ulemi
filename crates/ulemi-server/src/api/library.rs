@@ -1,70 +1,105 @@
-//! Each tool ships with its own script and can run without the server.
+//! Program definitions are immutable workspace versions. A launcher contains
+//! only an app ID, never a snapshot of the app, a credential or its records.
 use super::*;
+use std::sync::LazyLock;
+include!(concat!(env!("OUT_DIR"), "/library.rs"));
 
-macro_rules! library {
-    ($file:literal) => {
-        include_str!(concat!("../../../../web/library/", $file))
-    };
-}
+static APPS: LazyLock<Vec<Value>> = LazyLock::new(|| {
+    ["catalog.json", "work.json", "studio.json", "play.json"]
+        .into_iter()
+        .filter_map(bundled)
+        .flat_map(|raw| serde_json::from_str::<Vec<Value>>(raw).expect("invalid bundled catalog"))
+        .collect()
+});
 
 pub(super) async fn catalog() -> Json<Vec<Value>> {
-    Json(serde_json::from_str(library!("catalog.json")).expect("invalid bundled catalog"))
+    Json(APPS.clone())
 }
 
-async fn page(id: &str, zh: bool) -> Api<(String, String)> {
-    let Json(items) = catalog().await;
-    let meta = items
+pub(super) fn app(id: &str, zh: bool) -> Api<Value> {
+    let item = APPS
         .iter()
-        .find(|item| item["id"] == id)
+        .find(|v| v["id"] == id)
         .ok_or_else(Fault::missing)?;
-    let title = meta[if zh { "zh" } else { "title" }].as_str().unwrap();
-    let code = match id {
-        "action-minutes" => library!("action-minutes.js"),
-        "fridge-keeper" => library!("fridge-keeper.js"),
-        "daily-draw" => library!("daily-draw.js"),
-        "study-map" => library!("study-map.js"),
-        "reading-desk" => library!("reading-desk.js"),
-        "english-workbench" => library!("english-workbench.js"),
-        "perler-studio" => library!("perler-studio.js"),
-        "kaoyan-flashcards" => library!("kaoyan-flashcards.js"),
-        "tabletop-desk" => library!("tabletop-desk.js"),
-        _ => return Err(Fault::missing()),
-    };
-    let html = library!("shell.html")
+    let title = item[if zh { "zh" } else { "title" }].as_str().unwrap();
+    let code = bundled(&format!("{id}.js")).ok_or_else(Fault::missing)?;
+    let mut css = bundled("library.css").unwrap().to_string();
+    let mut common = bundled("common.js").unwrap().to_string();
+    if item["category"] == "play" && id != "tabletop-desk" {
+        css.push_str(bundled("play.css").unwrap_or_default());
+        common.push_str(bundled("play.js").unwrap_or_default());
+    } else if item["work"] == true {
+        css.push_str(bundled("work.css").unwrap_or_default());
+    }
+    let html = bundled("shell.html")
+        .unwrap()
         .replace("@@LANG@@", if zh { "zh" } else { "en" })
         .replace("@@ID@@", id)
         .replace("@@TITLE@@", title)
-        .replace("@@CSS@@", library!("library.css"))
-        .replace("@@COMMON@@", library!("common.js"))
+        .replace("@@CSS@@", &css)
+        .replace("@@COMMON@@", &common)
         .replace(
             "@@DOCUMENTS@@",
-            if meta["documents"] == true {
-                library!("documents.js")
+            if item["documents"] == true {
+                bundled("documents.js").unwrap()
             } else {
                 ""
             },
         )
         .replace("@@TOOL@@", code);
-    Ok((title.into(), html))
-}
-
-pub(super) async fn download(Path((id, lang)): Path<(String, String)>) -> Api<Response> {
-    if !matches!(lang.as_str(), "zh" | "en") {
-        return Err(Fault::missing());
-    }
-    let (_, html) = page(&id, lang == "zh").await?;
-    Ok((
-        [(
-            header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"ulemi-{id}.html\""),
-        )],
-        Html(format!("<!doctype html>{html}")),
-    )
-        .into_response())
-}
-
-pub(super) async fn app(id: &str, zh: bool) -> Api<Value> {
-    let (title, html) = page(id, zh).await?;
     Ok(json!({"mode":"html","title":title,"html":html,
         "agent":{"instructions":"Help the user inspect and organize this app. Save a note only on request.","tools":["get_app_state","list_notes","read_note","save_note","calculate","statistics"]}}))
+}
+
+// Launch requests from different devices share the same installation. Keep
+// explicit POST /api/apps available for callers that intentionally make copies.
+pub(super) async fn open(
+    Extract(state): Extract<State>,
+    Path(id): Path<String>,
+    Json(mut input): Json<Input>,
+) -> Api<(StatusCode, Json<Value>)> {
+    if !identifier(&id)
+        || !(APPS.iter().any(|v| v["id"] == id)
+            || matches!(id.as_str(), "reading" | "packing" | "dinner" | "research"))
+    {
+        return Err(Fault::missing());
+    }
+    input.demo = Some(id.clone());
+    input.prompt.clear();
+    input.patch = None;
+    input.expected_version = None;
+    let key = format!("mini/{ACCOUNT}/{id}");
+    // Releasing an obsolete claim uses compare-and-swap so a slow client
+    // cannot invalidate a new installation that completed in the meantime.
+    let db = state.store.snapshot();
+    if let Some(prior) = db.get(Table::Idempotency, &key) {
+        let app = prior["app_id"].as_str().ok_or(Error::Storage)?;
+        let job = prior["job_id"].as_str().ok_or(Error::Storage)?;
+        if db.get(Table::Apps, &account_key(app)).is_some()
+            || state.streams.lock().await.contains_key(job)
+        {
+            return Ok((StatusCode::ACCEPTED, Json(prior.clone())));
+        }
+        let stale = prior.clone();
+        let live = state.store.snapshot();
+        if live.get(Table::Apps, &account_key(app)).is_some() {
+            return Ok((StatusCode::ACCEPTED, Json(stale)));
+        }
+        let result = state
+            .store
+            .write(Mutation {
+                guards: vec![Guard::Expected(
+                    Table::Idempotency,
+                    key.clone(),
+                    Some(stale),
+                )],
+                changes: vec![Change(Table::Idempotency, key.clone(), None)],
+                ..Mutation::default()
+            })
+            .await;
+        if !matches!(result, Err(Error::Conflict)) {
+            result?;
+        }
+    }
+    enqueue_with_receipt(state, None, input, key).await
 }

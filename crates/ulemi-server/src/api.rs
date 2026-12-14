@@ -15,12 +15,16 @@ mod agent;
 mod connections;
 mod desk;
 mod desk_tools;
+mod experiment;
+mod git_export;
 mod github;
 mod google;
+mod launcher;
 mod library;
 mod lookup;
 mod mail;
 mod mcp;
+mod overview;
 mod public_tools;
 #[cfg(test)]
 mod run_tests;
@@ -191,8 +195,37 @@ pub fn router(state: State) -> Router {
             get(|| async { Json(json!({"status":"ok","service":"ulemi"})) }),
         )
         .route("/api/activity", get(recent_activity))
+        .route("/api/apps/{id}/history.gitstream", get(git_export::export))
+        .route("/api/overview", get(overview::get))
+        .route("/api/experiments", post(experiment::submit))
+        .route("/api/experiments/{id}", get(experiment::read))
         .route("/api/library", get(library::catalog))
-        .route("/api/library/{id}/download/{lang}", get(library::download))
+        .route("/api/library/{id}/open", post(library::open))
+        .route("/mini/{id}/", get(launcher::open))
+        .route("/mini/{id}/app.webmanifest", get(launcher::manifest))
+        .route("/mini/{id}/icon.png", get(launcher::icon))
+        .route(
+            "/api/apps/{id}/shortcut",
+            axum::routing::put(launcher::cache),
+        )
+        .route(
+            "/hub.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../../../web/hub.js"),
+                )
+            }),
+        )
+        .route(
+            "/hub.css",
+            get(|| async {
+                asset(
+                    "text/css; charset=utf-8",
+                    include_bytes!("../../../web/hub.css"),
+                )
+            }),
+        )
         .route(
             "/studio.js",
             get(|| async {
@@ -277,7 +310,8 @@ async fn protect(Extract(state): Extract<State>, request: Request, next: Next) -
     // Allow links to home and the installer, including behind an authenticating
     // proxy. Host and credential checks below still apply to navigations.
     let navigation = request.method() == axum::http::Method::GET
-        && matches!(request.uri().path(), "/" | "/ulemi.apk")
+        && (matches!(request.uri().path(), "/" | "/ulemi.apk")
+            || request.uri().path().starts_with("/mini/") && request.uri().path().ends_with('/'))
         && headers
             .get("sec-fetch-mode")
             .is_some_and(|v| v == "navigate")
@@ -450,7 +484,7 @@ async fn gallery(Extract(state): Extract<State>, Query(query): Query<GalleryQuer
             Some(json!({
                 "id":id,"title":app["spec"]["title"],"mode":app["spec"]["mode"],
                 "version":app["version"],"updated":app["updated"],
-                "position":layout("position"),"pinned":pinned,"archived":archived
+                "template":layout("template"),"position":layout("position"),"pinned":pinned,"archived":archived
             }))
         })
         .collect();
@@ -530,10 +564,19 @@ async fn revise(
 }
 
 async fn enqueue(state: State, id: Option<String>, input: Input) -> Api<(StatusCode, Json<Value>)> {
+    let receipt = account_key(&input.request_id);
+    enqueue_with_receipt(state, id, input, receipt).await
+}
+
+async fn enqueue_with_receipt(
+    state: State,
+    id: Option<String>,
+    input: Input,
+    receipt_key: String,
+) -> Api<(StatusCode, Json<Value>)> {
     if !identifier(&input.request_id) {
         return Err(Fault::bad("request_id is required"));
     }
-    let receipt_key = account_key(&input.request_id);
     if let Some(receipt) = state.store.snapshot().get(Table::Idempotency, &receipt_key) {
         return Ok((StatusCode::ACCEPTED, Json(receipt.clone())));
     }
@@ -628,7 +671,7 @@ async fn generate(
         let zh = task.input.locale.as_deref() == Some("zh");
         let value = match ulemi_core::demo(demo, zh) {
             Some(spec) => spec,
-            None => library::app(demo, zh).await?,
+            None => library::app(demo, zh)?,
         };
         return AppSpec::parse(value).map_err(Fault::bad);
     }
@@ -707,7 +750,7 @@ async fn execute(state: State, task: Generation, stream: broadcast::Sender<Value
                 "validation":job["validation"]});
             job["status"] = json!("done");
             job["version"] = json!(version);
-            let mutation = Mutation {
+            let mut mutation = Mutation {
                 guards: vec![
                     if task.version == 0 {
                         Guard::Missing(Table::Apps, key.clone())
@@ -728,6 +771,13 @@ async fn execute(state: State, task: Generation, stream: broadcast::Sender<Value
                 ],
                 ..Mutation::default()
             };
+            if let Some(demo) = &task.input.demo {
+                mutation.changes.push(Change(
+                    Table::Preferences,
+                    flag_key(&task.id, "template"),
+                    Some(json!(demo)),
+                ));
+            }
             persist_job(&state.store, mutation)
                 .await
                 .err()

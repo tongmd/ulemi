@@ -3,7 +3,7 @@ function documents(samples, render) {
   const items=[];
   for(let i=0;i<localStorage.length;i++) {
     const key=localStorage.key(i);
-    if (key?.startsWith(prefix+'document.')) items.push(read(key.slice(prefix.length)));
+    if (key?.startsWith('document.')) items.push(read(key));
   }
   items.sort((a,b)=>b.added-a.added);
   let current=read('current','sample0');

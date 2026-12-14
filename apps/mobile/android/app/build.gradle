@@ -3,13 +3,12 @@ plugins { id 'com.android.application' }
 android {
     namespace 'dev.ulemi.android'
     compileSdk 35
-    sourceSets.main.assets.srcDir '../../../../web/library'
     defaultConfig {
         applicationId 'dev.ulemi.android'
         minSdk 26
         targetSdk 35
-        versionCode 4
-        versionName '1.1.0'
+        versionCode 5
+        versionName '1.2.0'
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17

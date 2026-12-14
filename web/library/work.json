@@ -1,0 +1,10 @@
+[
+  {"id":"slide-room","title":"Slide desk","zh":"幻灯片工作台","work":true,"category":"work"},
+  {"id":"tex-review","title":"LaTeX review","zh":"LaTeX 论文审阅","work":true,"category":"work"},
+  {"id":"clip-room","title":"Video editor","zh":"录屏与剪辑","work":true,"category":"work"},
+  {"id":"motion-track","title":"Motion tracker","zh":"镜头轨迹","work":true,"category":"work"},
+  {"id":"story-room","title":"Character lounge","zh":"多人聊天室","work":true,"category":"work"},
+  {"id":"team-board","title":"Team board","zh":"团队任务看板","work":true,"category":"studio"},
+  {"id":"code-notes","title":"Code notebook","zh":"代码笔记","work":true,"category":"studio"},
+  {"id":"training-desk","title":"LlamaFactory training","zh":"LlamaFactory 微调","work":true,"category":"studio"}
+]
