@@ -153,3 +153,71 @@ final class WorkspacePresentationTests: XCTestCase {
         }
     }
 }
+
+private final class LoginFixture: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        let url = request.url!
+        let secret = request.value(forHTTPHeaderField: "Authorization")
+        let token = "ua_" + String(repeating: "a", count: 64)
+        let body: Data
+        let status: Int
+        XCTAssertEqual(url.scheme, "https")
+        XCTAssertEqual(url.host, "ulemi.pages.dev")
+        switch url.path {
+        case "/auth/device/exchange":
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertNil(secret)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
+            var payload = request.httpBody ?? Data()
+            if let stream = request.httpBodyStream {
+                stream.open()
+                defer { stream.close() }
+                var buffer = [UInt8](repeating: 0, count: 128)
+                let n = stream.read(&buffer, maxLength: buffer.count)
+                if n > 0 { payload = Data(buffer.prefix(n)) }
+            }
+            let fields = try? JSONDecoder().decode([String: String].self, from: payload)
+            XCTAssertEqual(fields, ["code":"UM-ABCDEF2345"])
+            body = Data("{\"token\":\"\(token)\"}".utf8)
+            status = 200
+        case "/api/apps":
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertEqual(secret, "Basic " + Data("stone:SampleAccess94".utf8).base64EncodedString())
+            body = Data("{\"apps\":[]}".utf8)
+            status = 200
+        case "/auth/logout":
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(secret, "Basic " + Data("stone:\(token)".utf8).base64EncodedString())
+            body = Data()
+            status = 204
+        default:
+            XCTFail("Unexpected account endpoint")
+            body = Data()
+            status = 404
+        }
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: ["Content-Type":"application/json"])!, cacheStoragePolicy: .notAllowed)
+        if !body.isEmpty { client?.urlProtocol(self, didLoad: body) }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+final class DeviceLoginTests: XCTestCase {
+    func testLoginCodeAndPasswordWithLocalTransport() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [LoginFixture.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        XCTAssertEqual(Connection.browserLoginURL.absoluteString, "https://ulemi.pages.dev/login?device=1")
+        XCTAssertThrowsError(try Connection.loginCode("UM-0123456789"))
+        XCTAssertThrowsError(try Connection.loginCode("UM-ABCD"))
+        let guest = try await LoginVerifier.signIn(" um-abcdef2345\n", session: session)
+        XCTAssertTrue(guest.isAppConnection)
+        XCTAssertEqual(guest.password.count, 67)
+        try await LoginVerifier.revoke(guest, session: session)
+        let owner = try await LoginVerifier.signIn("SampleAccess94", session: session)
+        XCTAssertEqual(owner.password, "SampleAccess94")
+    }
+}

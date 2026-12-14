@@ -35,13 +35,25 @@ final class BrowserModel: ObservableObject {
     func reload() {
         workspaceError = nil
         loading = true
-        if let url = connection?.url { webView?.load(URLRequest(url: url)) }
+        if let request = connection?.workspaceRequest { webView?.load(request) }
     }
     func cancelDownloads() {
         activeDownloads.values.forEach { $0.cancel { _ in } }
         activeDownloads.removeAll()
         downloads.removeAll()
         try? FileManager.default.removeItem(at: FileManager.default.temporaryDirectory.appendingPathComponent("LiveUI-Downloads"))
+    }
+    func signOut() {
+        guard let current = connection else { return }
+        disconnect()
+        Task {
+            do { try await LoginVerifier.revoke(current) }
+            catch {
+                if connection == nil {
+                    message = localText("Signed out locally. Server sign-out could not be confirmed.", "已退出本机，服务器暂未确认注销。")
+                }
+            }
+        }
     }
     func disconnect(message: String? = nil) {
         clearing = true
@@ -66,7 +78,7 @@ final class BrowserModel: ObservableObject {
         }
     }
     func accept(_ candidate: Connection) throws {
-        guard candidate.isAppConnection else { throw LoginVerifier.LoginError.invalidAddress }
+        guard candidate.isAppConnection else { throw AppLoginFailure.unavailable }
         try CredentialStore.save(candidate)
         workspaceReady = false
         workspaceError = nil
@@ -181,7 +193,6 @@ struct RootView: View {
                         }
                         ToolbarItem(placement: .navigationBarTrailing) {
                             Menu {
-                                Text(browser.connection?.username ?? "")
                                 Button { devices = true } label: { Label(localText("Devices & sensors", "设备与传感器"), systemImage: "sensor") }
                                 Button { browser.imageTools = true } label: { Label(localText("View images", "查看图片"), systemImage: "photo") }
                                 Button(localText("Permissions", "权限设置")) { MediaAccess.openSettings() }
@@ -244,7 +255,7 @@ struct RootView: View {
         .onChange(of: phase) { if $0 == .active { language = .current } }
         .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in language = .current }
         .confirmationDialog(localText("Sign out?", "退出登录？"), isPresented: $confirmLogout, titleVisibility: .visible) {
-            Button(localText("Sign out", "退出登录"), role: .destructive) { browser.disconnect() }
+            Button(localText("Sign out", "退出登录"), role: .destructive) { browser.signOut() }
         } message: { Text(localText("Your apps are saved. Sign in again to pick up where you left off.", "应用已经保存，重新登录后即可继续。")) }
         .onChange(of: browser.connection) { connection in
             if connection == nil { showGuide = false; devices = false }
@@ -284,7 +295,7 @@ struct RootView: View {
                         BrandMark(size: 58)
                         Text(error).font(.body).multilineTextAlignment(.center)
                         Button(localText("Try again", "重试")) { browser.reload() }.buttonStyle(PrimaryButtonStyle())
-                        Button(localText("Back to sign in", "返回登录")) { browser.disconnect() }.buttonStyle(SecondaryButtonStyle())
+                        Button(localText("Back to sign in", "返回登录")) { browser.signOut() }.buttonStyle(SecondaryButtonStyle())
                     } else {
                         VStack(spacing: 16) {
                             BrandMotion(size: 90, active: !showGuide)
@@ -318,11 +329,11 @@ struct ConnectionView: View {
                 VStack(alignment: .leading, spacing: 20) {
                     HStack(spacing: 13) { BrandMark(size: 37); Text("Ulemi").font(.system(size: 21, weight: .semibold, design: .rounded)).tracking(-0.5) }.padding(.bottom, 28)
                     Text(localText("Your workspace", "你的工作区")).font(.system(size: 38, weight: .semibold)).tracking(-1.5)
-                    Text(localText("Enter your workspace password to continue.", "输入工作区密码即可继续。"))
+                    Text(localText("Sign in with your browser and paste the login code here, or use your workspace password.", "在浏览器完成登录后粘贴登录码，也可直接使用工作区密码。"))
                         .font(.body).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }.padding(.bottom, 8)
                 VStack(alignment: .leading, spacing: 14) {
-                    SecureField(localText("Password", "工作区密码"), text: $password).textContentType(.password)
+                    SecureField(localText("Login code or workspace password", "登录码或工作区密码"), text: $password).textContentType(.password)
                         .focused($focused).submitLabel(.go)
                         .onSubmit { signIn() }
                         .accessibilityIdentifier("login-password")
@@ -341,6 +352,21 @@ struct ConnectionView: View {
                     }.buttonStyle(PrimaryButtonStyle())
                         .disabled(busy || password.isEmpty)
                         .accessibilityIdentifier("login-submit")
+                    Link(destination: Connection.browserLoginURL) {
+                        Text(localText("Google, GitHub or email", "Google、GitHub 或邮箱登录"))
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(AppStyle.ink)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+                            .frame(maxWidth: .infinity, minHeight: 54)
+                            .background(.white, in: RoundedRectangle(cornerRadius: 18))
+                            .overlay(RoundedRectangle(cornerRadius: 18).stroke(AppStyle.ink.opacity(0.12), lineWidth: 1))
+                            .contentShape(RoundedRectangle(cornerRadius: 18))
+                    }
+                    .opacity(busy ? 0.5 : 1)
+                    .disabled(busy)
+                    .accessibilityIdentifier("login-browser")
                     Button(localText("Devices & sensors", "设备与传感器")) { devices = true }.frame(minHeight: 44)
                     Button(localText("View images", "查看图片")) { browser.imageTools = true }.frame(minHeight: 44)
                     if busy { Button(localText("Cancel", "取消")) { cancelLogin() }.frame(minHeight: 44) }
@@ -365,10 +391,10 @@ struct ConnectionView: View {
         focused = false
         busy = true; error = nil; browser.message = nil
         let ticket = attempt.begin()
-        let candidate = Connection.personal(password: password)
+        let input = password
         loginTask = Task {
             do {
-                try await LoginVerifier(connection: candidate).verify()
+                let candidate = try await LoginVerifier.signIn(input)
                 try Task.checkCancellation()
                 guard attempt.isCurrent(ticket) else { return }
                 try browser.accept(candidate)

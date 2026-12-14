@@ -2,12 +2,15 @@
 <resources>
     <string name="app_name">Ulemi</string>
     <string name="login_welcome">你的个人工作区</string>
-    <string name="password_hint">输入工作区密码</string>
+    <string name="password_hint">登录码或工作区密码</string>
     <string name="brand_mark_description">Ulemi 标志</string>
     <string name="submit">进入工作区</string>
     <string name="retry">重新连接</string>
     <string name="wrong_password">密码不正确，请再试一次</string>
     <string name="network_error">暂时无法连接，请检查网络后再试</string>
-    <string name="empty_password">请输入工作区密码</string>
+    <string name="empty_password">请输入登录码或工作区密码</string>
     <string name="no_browser">未找到可用的浏览器</string>
+    <string name="invalid_code">登录码无效或已用过，请重新获取</string>
+    <string name="browser_login">Google、GitHub 或邮箱登录</string>
+    <string name="logout_unconfirmed">已退出本机，服务器暂未确认注销。</string>
 </resources>

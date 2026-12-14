@@ -28,7 +28,7 @@ public final class MainActivity extends Activity {
     private volatile Transport transport;
     private Credentials credentials;
     private View login, progress;
-    private Button submit;
+    private Button submit, browserLogin;
     private EditText password;
     private TextView message;
     private String secret;
@@ -64,6 +64,8 @@ public final class MainActivity extends Activity {
         login = findViewById(R.id.login);
         progress = findViewById(R.id.progress);
         submit = findViewById(R.id.submit);
+        browserLogin = findViewById(R.id.browser_login);
+        browserLogin.setOnClickListener(view -> openBrowser(Uri.parse(BROWSER_LOGIN)));
         password = findViewById(R.id.password);
         password.setSaveEnabled(false);
         message = findViewById(R.id.message);
@@ -110,16 +112,39 @@ public final class MainActivity extends Activity {
             web.evaluateJavascript("receiveText(" + JSONObject.quote(text.toString()) + ")", null);
     }
 
+    private void openBrowser(Uri uri) {
+        try { startActivity(new Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE)); }
+        catch (ActivityNotFoundException ex) {
+            Toast.makeText(this, R.string.no_browser, Toast.LENGTH_SHORT).show();
+        }
+    }
+
     private void connect() {
-        String pass = secret != null ? secret : password.getText().toString();
+        String pass = secret != null ? secret : password.getText().toString().trim();
         if (pass.isEmpty()) { failure(R.string.empty_password); return; }
         getSystemService(InputMethodManager.class).hideSoftInputFromWindow(password.getWindowToken(), 0);
+        browserLogin.setEnabled(false);
         submit.setEnabled(false);
         password.setEnabled(false);
         progress.setVisibility(View.VISIBLE);
         message.setVisibility(View.GONE);
-        secret = pass;
         password.getText().clear();
+        if (secret == null && pass.regionMatches(true, 0, "UM-", 0, 3)) {
+            new Thread(() -> {
+                try {
+                    String token = Transport.exchange(pass);
+                    runOnUiThread(() -> { if (!isDestroyed()) openWorkspace(token); });
+                } catch (java.io.IOException e) {
+                    runOnUiThread(() -> {
+                        if (!isDestroyed()) failure(e instanceof Transport.InvalidCode ? R.string.invalid_code : R.string.network_error);
+                    });
+                }
+            }).start();
+        } else openWorkspace(pass);
+    }
+
+    private void openWorkspace(String pass) {
+        secret = pass;
         transport = new Transport(pass);
         web.postDelayed(timeout, 30000);
         web.loadUrl(HOME);
@@ -145,6 +170,8 @@ public final class MainActivity extends Activity {
         progress.setVisibility(View.GONE);
         password.setVisibility(secret == null ? View.VISIBLE : View.GONE);
         password.setEnabled(true);
+        browserLogin.setEnabled(true);
+        browserLogin.setVisibility(secret == null ? View.VISIBLE : View.GONE);
         submit.setEnabled(true);
         submit.setText(secret == null ? R.string.submit : R.string.retry);
         message.setVisibility(reason == 0 ? View.GONE : View.VISIBLE);
@@ -161,21 +188,28 @@ public final class MainActivity extends Activity {
 
         @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
             Uri uri = request.getUrl();
-            if (trusted(uri)) return false;
+            if (workspace(uri)) return false;
             if (!request.isForMainFrame() || !request.hasGesture() || !ready) return true;
             if ("ulemi".equals(uri.getScheme()) && "pin".equals(uri.getEncodedAuthority())) {
                 icons.request(uri);
             } else if ("ulemi://logout".equals(uri.toString())) {
+                String previous = secret;
                 failure(0);
+                WebStorage.getInstance().deleteAllData();
+                CookieManager.getInstance().removeAllCookies(null);
                 web.loadUrl("about:blank");
                 web.clearHistory();
                 web.clearCache(true);
-            } else if ("https".equals(uri.getScheme()) && uri.getUserInfo() == null) {
-                try { startActivity(new Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE)); }
-                catch (ActivityNotFoundException ex) {
-                    Toast.makeText(MainActivity.this, R.string.no_browser, Toast.LENGTH_SHORT).show();
-                }
-            }
+                new Thread(() -> {
+                    try { Transport.logout(previous); }
+                    catch (java.io.IOException e) {
+                        runOnUiThread(() -> {
+                            if (!isDestroyed() && secret == null) Toast.makeText(MainActivity.this,
+                                R.string.logout_unconfirmed, Toast.LENGTH_LONG).show();
+                        });
+                    }
+                }).start();
+            } else if ("https".equals(uri.getScheme()) && uri.getUserInfo() == null) openBrowser(uri);
             return true;
         }
 
@@ -189,7 +223,7 @@ public final class MainActivity extends Activity {
         }
 
         @Override public void onPageFinished(WebView view, String url) {
-            if (!trusted(Uri.parse(url)) || secret == null || ready || submit.isEnabled()) return;
+            if (!workspace(Uri.parse(url)) || secret == null || ready || submit.isEnabled()) return;
             web.evaluateJavascript("!!(document.getElementById('goal') && typeof askDesk==='function')", loaded -> {
                 if (isDestroyed() || submit.isEnabled() || ready) return;
                 if (!"true".equals(loaded)) { failure(R.string.network_error); return; }

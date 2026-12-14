@@ -2,6 +2,7 @@ import Foundation
 
 struct Connection: Codable, Equatable {
     static let defaultAddress = "https://ulemi.pages.dev/"
+    static let browserLoginURL = URL(string: defaultAddress + "login?device=1")!
     static func personal(password: String) -> Connection {
         Connection(address: defaultAddress, username: "stone", password: password, realm: "Ulemi")
     }
@@ -40,6 +41,22 @@ struct Connection: Codable, Equatable {
 
 extension Connection {
     var isAppConnection: Bool { self == .personal(password: password) }
+
+    var workspaceRequest: URLRequest? {
+        guard isAppConnection, let url else { return nil }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+        request.setValue("Basic " + Data("\(username):\(password)".utf8).base64EncodedString(), forHTTPHeaderField: "Authorization")
+        return request
+    }
+
+    static func loginCode(_ value: String) throws -> String? {
+        let code = value.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard code.hasPrefix("UM-") else { return nil }
+        guard code.count == 13, code.dropFirst(3).allSatisfy({ "23456789ABCDEFGHJKLMNPQRSTUVWXYZ".contains($0) }) else {
+            throw AppLoginFailure.code
+        }
+        return code
+    }
 }
 
 enum RegionalLanguage: String {
@@ -82,12 +99,13 @@ struct LoginAttempt {
     func isCurrent(_ ticket: UUID) -> Bool { current == ticket }
 }
 
-enum AppLoginFailure: Error { case credentials, unavailable }
+enum AppLoginFailure: Error { case code, credentials, unavailable }
 
 enum LoginFeedback {
     static func message(for error: Error) -> String {
         if let failure = error as? AppLoginFailure {
             switch failure {
+            case .code: return localText("Invalid or used login code. Get a new code and try again.", "登录码无效或已用过，请重新获取")
             case .credentials: return localText("Check your workspace password, then try again.", "请检查工作区密码后重试。")
             case .unavailable: return localText("Unable to sign in right now. Please try again.", "暂时无法登录，请稍后重试。")
             }

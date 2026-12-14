@@ -11,6 +11,7 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Set;
+import java.util.Locale;
 import java.util.concurrent.*;
 import javax.net.ssl.HttpsURLConnection;
 import org.json.JSONObject;
@@ -19,8 +20,15 @@ import org.json.JSONObject;
 // arbitrary Android interface is exposed to scripts or sandboxed app frames.
 final class Transport {
     static final String HOME = "https://ulemi.pages.dev/";
+    static final String BROWSER_LOGIN = HOME + "login?device=1";
     static boolean trusted(Uri uri) {
         return "https".equals(uri.getScheme()) && "ulemi.pages.dev".equals(uri.getEncodedAuthority());
+    }
+
+    static boolean workspace(Uri uri) {
+        if (!trusted(uri)) return false;
+        String path = uri.getPath();
+        return path != null && !path.contains("..") && !path.startsWith("/auth/") && !path.equals("/login");
     }
 
     private final String auth;
@@ -30,19 +38,71 @@ final class Transport {
     private WebMessagePort port;
     private volatile boolean closed;
 
-    Transport(String password) {
+    Transport(String password) { auth = basic(password); }
+
+    private static String basic(String password) {
         byte[] bytes = ("stone:" + password).getBytes(StandardCharsets.UTF_8);
-        auth = "Basic " + Base64.encodeToString(bytes, Base64.NO_WRAP);
+        return "Basic " + Base64.encodeToString(bytes, Base64.NO_WRAP);
     }
 
-    private HttpsURLConnection request(Uri uri, String method) throws IOException {
-        if (closed || !trusted(uri)) throw new IOException();
+    private static HttpsURLConnection connection(Uri uri, String method) throws IOException {
+        if (!trusted(uri)) throw new IOException();
         HttpsURLConnection c = (HttpsURLConnection) new URL(uri.toString()).openConnection();
         c.setInstanceFollowRedirects(false);
         c.setConnectTimeout(12000);
         c.setReadTimeout(uri.getPath().endsWith("/events") ? 60000 : 30000);
         c.setRequestMethod(method);
         c.setUseCaches(false);
+        return c;
+    }
+
+    // These endpoints are native-only. Neither login codes nor device tokens
+    // ever cross the WebView message port.
+    static final class InvalidCode extends IOException {}
+
+    static String exchange(String input) throws IOException {
+        String code = input.trim().toUpperCase(Locale.ROOT);
+        if (!code.matches("UM-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{10}")) throw new InvalidCode();
+        HttpsURLConnection c = connection(Uri.parse(HOME + "auth/device/exchange"), "POST");
+        try {
+            byte[] json = ("{\"code\":" + JSONObject.quote(code) + "}").getBytes(StandardCharsets.UTF_8);
+            c.setRequestProperty("Content-Type", "application/json");
+            c.setDoOutput(true);
+            c.setFixedLengthStreamingMode(json.length);
+            try (OutputStream out = c.getOutputStream()) { out.write(json); }
+            int status = c.getResponseCode();
+            if (status == 400 || status == 401 || status == 403 || status == 410) throw new InvalidCode();
+            if (status != 200) throw new IOException();
+            byte[] response = new byte[4096];
+            int length = 0;
+            try (InputStream in = c.getInputStream()) {
+                int n;
+                while (length < response.length && (n = in.read(response, length, response.length - length)) > 0)
+                    length += n;
+            }
+            if (length == response.length) throw new IOException();
+            String token = new JSONObject(new String(response, 0, length, StandardCharsets.UTF_8)).optString("token");
+            if (!token.matches("ua_[0-9a-fA-F]{64}")) throw new IOException();
+            return token;
+        } catch (org.json.JSONException invalid) { throw new IOException(); }
+        finally { c.disconnect(); }
+    }
+
+    static void logout(String secret) throws IOException {
+        HttpsURLConnection c = connection(Uri.parse(HOME + "auth/logout"), "POST");
+        try {
+            c.setRequestProperty("Authorization", basic(secret));
+            c.setDoOutput(true);
+            c.setFixedLengthStreamingMode(0);
+            c.getOutputStream().close();
+            int status = c.getResponseCode();
+            if (status != 204 && status != 401) throw new IOException();
+        } finally { c.disconnect(); }
+    }
+
+    private HttpsURLConnection request(Uri uri, String method) throws IOException {
+        if (closed || !workspace(uri)) throw new IOException();
+        HttpsURLConnection c = connection(uri, method);
         c.setRequestProperty("Authorization",auth);
         open.add(c);
         return c;

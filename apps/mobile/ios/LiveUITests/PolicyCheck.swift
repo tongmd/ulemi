@@ -49,6 +49,12 @@ struct PolicyCheck {
         precondition(LoginFeedback.message(for: AppLoginFailure.credentials).contains(localText("workspace password","工作区密码")))
         precondition(LoginFeedback.message(for: URLError(.notConnectedToInternet)).contains(localText("connection","网络")))
         precondition(!LoginFeedback.message(for: NSError(domain: "secret-url", code: 500)).contains("secret-url"))
+        let loginCode = try? Connection.loginCode("  um-abcdef2345\n")
+        precondition(loginCode == "UM-ABCDEF2345")
+        precondition((try? Connection.loginCode("UM-0123456789")) == nil)
+        precondition(Connection.browserLoginURL.absoluteString == "https://ulemi.pages.dev/login?device=1")
+        precondition(c.workspaceRequest == nil)
+        precondition(privateSite.workspaceRequest?.url == privateSite.url)
         print("Connection, language, authentication and first-use policy checks passed")
     }
 }

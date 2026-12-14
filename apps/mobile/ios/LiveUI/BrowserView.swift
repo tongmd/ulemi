@@ -26,7 +26,7 @@ struct BrowserView: UIViewRepresentable {
         webView.backgroundColor = UIColor(red: 0.98, green: 0.98, blue: 0.97, alpha: 1)
         model.webView = webView
         context.coordinator.activeWebView = webView
-        if let url = connection.url { webView.load(URLRequest(url: url)) }
+        if let request = connection.workspaceRequest { webView.load(request) }
         return webView
     }
     func updateUIView(_ webView: WKWebView, context: Context) {}
@@ -78,6 +78,10 @@ struct BrowserView: UIViewRepresentable {
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                      decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
             guard let url = action.request.url, url.user == nil, url.password == nil else { decisionHandler(.cancel); return }
+            if connection.contains(url), url.path == "/login" || url.path.hasPrefix("/auth/") {
+                decisionHandler(.cancel)
+                return
+            }
             if isLocalDocument(url) || (action.shouldPerformDownload && ["blob", "data"].contains(url.scheme ?? "")) {
                 decisionHandler(action.shouldPerformDownload ? .download : .allow)
                 return
