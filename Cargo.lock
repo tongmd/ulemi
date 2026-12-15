@@ -2089,14 +2089,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ulemi-memory"
-version = "0.1.0"
-dependencies = [
- "reqwest",
- "serde_json",
-]
-
-[[package]]
 name = "ulemi-server"
 version = "0.1.0"
 dependencies = [
@@ -2121,7 +2113,6 @@ dependencies = [
  "tokio",
  "tower",
  "ulemi-core",
- "ulemi-memory",
  "ulemi-store",
  "ulemi-tools",
  "uuid",

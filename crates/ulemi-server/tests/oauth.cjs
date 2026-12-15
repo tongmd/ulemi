@@ -215,7 +215,6 @@ test('same-account OAuth, PKCE, refresh and isolated grants survive restart', as
         ULEMI_MAILER: mailer,
         OPENAI_API_KEY: 'test',
         OPENAI_BASE_URL: provider + '/v1',
-        CANON_URL: provider,
         ULEMI_GITHUB_CLIENT_ID: 'mock',
         ULEMI_GITHUB_CLIENT_SECRET: 'mock',
         ULEMI_GOOGLE_CLIENT_ID: googleLogin,

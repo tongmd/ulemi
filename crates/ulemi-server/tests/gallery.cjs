@@ -28,7 +28,7 @@ async function workspace(t) {
   const bin=process.env.ULEMI_BIN || resolve(__dirname,'../../../target/debug/ulemi');
   const server=spawn(bin,['serve','--port','0','--db',join(dir,'test.redb')],{
     stdio:['ignore','ignore','pipe'],env:{HOME:dir,PATH:process.env.PATH,
-      CANON_URL:local,OPENAI_BASE_URL:local+'/v1',OPENAI_API_KEY:'fixture',ULEMI_MODEL:'fixture-model'}
+      OPENAI_BASE_URL:local+'/v1',OPENAI_API_KEY:'fixture',ULEMI_MODEL:'fixture-model'}
   });
   t.after(async()=>{
     mock.closeAllConnections();mock.close();

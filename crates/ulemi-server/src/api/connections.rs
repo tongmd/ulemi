@@ -79,6 +79,23 @@ fn connected<'a>(state: &State, db: &'a ulemi_store::StoreSnapshot, id: &str) ->
     None
 }
 
+pub(super) fn statuses(state: &State) -> std::collections::BTreeMap<String, &'static str> {
+    let db = state.store.snapshot();
+    SERVICES
+        .iter()
+        .map(|&id| {
+            let status = if connected(state, &db, id).is_some() {
+                "connected"
+            } else if enabled(state) || oauth::for_service(id).is_some() {
+                "disconnected"
+            } else {
+                "unavailable"
+            };
+            (id.to_owned(), status)
+        })
+        .collect()
+}
+
 pub(super) fn revisions(state: &State, db: &ulemi_store::StoreSnapshot) -> HashMap<String, String> {
     SERVICES
         .iter()

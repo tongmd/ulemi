@@ -38,7 +38,7 @@ test('verified password setup, mobile sessions, concurrent reset and revocation'
     server = spawn(bin, ['serve','--host','127.0.0.1','--port',String(port),'--db',db], {
       stdio:['ignore','ignore','pipe'],
       env:{HOME:dir,PATH:dir,ULEMI_TOKEN:ownerPassword,ULEMI_MAILER:mailer,ULEMI_PUBLIC_ORIGIN:origin,
-        ULEMI_SIGNIN_EMAILS:allowed,CANON_URL:origin,OPENAI_BASE_URL:origin+'/unused',OPENAI_API_KEY:'fixture'},
+        ULEMI_SIGNIN_EMAILS:allowed,OPENAI_BASE_URL:origin+'/unused',OPENAI_API_KEY:'fixture'},
     });
     await new Promise((accept,reject) => {
       server.once('error',reject);

@@ -132,6 +132,21 @@ test('homepage answers, concurrent tasks, history and explicit creation', {timeo
       }
       const answer = text => output.push({type: 'message', role: 'assistant', content: [{type: 'output_text', text}]});
       const question = input.filter(m => m.role === 'user').at(-1).content;
+      if (question === 'Retrieve my design files.' || question === 'Plan lunch.') {
+        const all = JSON.stringify(input);
+        assert.ok(all.includes('Mochi') && all.includes('Keep it simple'));
+        assert.ok(!all.includes('other-identity') && !all.includes('old city'));
+        if (question === 'Retrieve my design files.') {
+          assert.ok(all.includes('phone.contacts') && all.includes('denied'));
+          assert.ok(all.includes('new city'));
+          assert.ok(!all.includes('injected-data'));
+          call('show_connection', {id:'drive'});
+        } else {
+          assert.ok(!all.includes('new city'));
+          answer('Lunch.');
+        }
+        return res.end(JSON.stringify({output}));
+      }
       const prompt = [...replies.keys(), ...blocked.keys(), failure, create].find(q => question.includes(q));
       assert.ok(prompt, 'Unexpected desk prompt');
       calls.push(prompt);
@@ -411,6 +426,36 @@ test('homepage answers, concurrent tasks, history and explicit creation', {timeo
   assert.deepEqual(submissions, [first, follow, slow, fast, failure, create, read, search, math, ...denied, past]);
   assert.deepEqual(calls, [first, follow, slow, fast, failure, create, 'generate', checked, checked, read, read, read, search, 'web_search',
     math, math, ...denied.flatMap(prompt => [prompt, prompt]), past, past]);
+  // Personal commands survive a new conversation without going through a model.
+  const local = async prompt => finish(await submit(prompt));
+  assert.equal((await local('改名叫other-identity')).assistant_name, 'other-identity');
+  assert.equal((await local('改名叫Mochi')).assistant_name, 'Mochi');
+  await page.waitForFunction(() => document.title === 'Mochi' &&
+    document.querySelector('.brand-label').textContent === 'Mochi');
+  assert.match((await local('你叫什么名字？')).answer, /Mochi/);
+  await local('set your personality to Keep it simple');
+  await local('I live in old city');
+  await local('I live in new city');
+  await local('Remember my password is forbidden');
+  const memory = await get('/api/memory');
+  assert.deepEqual(memory.rules.map(r => r.text), ['I live in new city']);
+  assert.equal(memory.assistant_name, 'Mochi');
+  assert.equal((await local('查看连接状态')).connection, 'all');
+  assert.equal((await local('连接 Google Drive')).connection, 'drive');
+  await page.locator('.connection-card[data-target="drive"] .connection-line').waitFor();
+  const beforeModel = calls.length;
+  async function desk(id,prompt) {
+    const result = await page.request.post('/api/desk',{data:{
+      request_id:id,prompt,device_status:{'phone.contacts':'denied','github':'injected-data','phone.maps':'injected-data'}
+    }});
+    assert.equal(result.status(),202);
+    return finish(id);
+  }
+  assert.equal((await desk('ask-permission','Retrieve my design files.')).connection,'drive');
+  await local('forget new city');
+  assert.equal((await get('/api/memory')).rules.length,0);
+  assert.equal((await desk('after-forget','Plan lunch.')).answer,'Lunch.');
+  assert.equal(calls.length,beforeModel);
   assert.deepEqual(errors, []);
 });
 

@@ -28,7 +28,7 @@ async function isolated(t,respond) {
   const origin='http://127.0.0.1:'+model.address().port;
   const bin=process.env.ULEMI_BIN||resolve(__dirname,'../../../target/debug/ulemi');
   const child=spawn(bin,['serve','--port','0','--db',join(dir,'store.redb')],{
-    env:{HOME:dir,PATH:process.env.PATH,CANON_URL:origin,OPENAI_BASE_URL:origin+'/v1',OPENAI_API_KEY:'fixture'}});
+    env:{HOME:dir,PATH:process.env.PATH,OPENAI_BASE_URL:origin+'/v1',OPENAI_API_KEY:'fixture'}});
   t.after(async()=>{
     model.closeAllConnections();model.close();
     if(child.pid && child.exitCode===null && child.signalCode===null) {

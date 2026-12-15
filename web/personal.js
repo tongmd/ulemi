@@ -61,8 +61,8 @@ function renderNavigation(){
 function initPersonal(){
   for(const [key,zh,en] of [
     ['navChat','对话','Chat'],['navApps','小应用','Apps'],['navTasks','任务','Tasks'],['navPhone','连接手机','Connect phone'],
-    ['welcome','你好，我是 Ulemi','Hi, I’m Ulemi'],['intro','今天想做点什么？','What would you like to do today?'],
-    ['more','更多','More'],['placeholder','给 Ulemi 发消息','Message Ulemi'],['permissionScope','允许范围','Scope'],
+    ['intro','今天想做点什么？','What would you like to do today?'],
+    ['more','更多','More'],['permissionScope','允许范围','Scope'],
     ['once','仅这次','Just once'],['always','始终允许','Always allow'],['expired','这次请求已过期，请重新提出。','This request has expired. Please ask again.'],
     ['remembered','已记住本次授权，随时可在连接里撤销。','Saved. You can revoke this under Connections.']
   ]){strings.zh[key]=zh;strings.en[key]=en;}
@@ -74,6 +74,7 @@ function initPersonal(){
   $('#nav-tasks').onclick=safe(tasksDrawer);
   $('#nav-phone').onclick=safe(welcomePhone);
   $('#drawer').addEventListener('close',()=>{
+    refreshConnectionCards();
     if (drawerMode==='navPhone') storeValue('onboarded',true);
     $('#drawer-body').querySelectorAll('input[type=password]').forEach(el=>el.value='');
     drawerMode=null;
@@ -95,20 +96,26 @@ function unseen(s){
   return s.unread===true;
 }
 function loadDevice(info){
+  if (phoneSpace && phoneSpace!==info.space) {
+    acceptRename(++renameRequest,'');
+    $('#drawer').close();
+    location.reload();
+    return false;
+  }
   phoneSpace=info.space;
   deviceInfo=info;
   deviceGrants=storedValue('scopes',{});
   if(deviceGrants.key && !info.devices.some(d=>d.id===boundId())){
     deviceGrants={};storeValue('scopes',deviceGrants);
   }
+  return true;
 }
 async function taskSnapshot(){
   const seq=++snapshotNumber;
   try{
     const [desk,schedules,info]=await Promise.all([api('/api/desk'),api('/api/schedules'),api('/api/phone')]);
     if(seq!==snapshotNumber)return;
-    if (phoneSpace && phoneSpace!==info.space) {location.reload();return;}
-    loadDevice(info);
+    if (!loadDevice(info)) return;
     pendingTools=desk.filter(row=>row.intent==='confirm_tool');
     taskRows=schedules;
     taskBadge();
@@ -354,8 +361,8 @@ async function bindPhone(){
 }
 function welcomePhone(){
   const body=drawer('navPhone'), box=element('div','phone-welcome');
-  const img=element('img');img.src='/assets/bear.png';img.alt='Ulemi';
-  box.append(img,element('h2','',t('welcome')),element('p','',tr('查日程、排旅行，和我说一声就好。','Tell me about your day or your next trip.')));
+  const img=element('img');img.src='/assets/bear.png';img.alt=assistantName;
+  box.append(img,element('h2','',greeting()),element('p','',tr('查日程、排旅行，和我说一声就好。','Tell me about your day or your next trip.')));
   box.append(group(
     rowItem(tr('日历和提醒','Calendar & reminders'),tr('查看日程，写入个人安排和提醒','Read your schedule and add events or reminders')),
     rowItem(tr('联系人','Contacts'),tr('在本机按名字查找','Look up a name on this device')),
@@ -515,6 +522,7 @@ async function connectionsDrawer(){
   ]).catch(e=>{loading.textContent=e.message;return [];});
   if(!info||!loading.isConnected)return;
   loading.remove();loadDevice(info);
+  refreshConnectionCards();
   if (nativePhone){
     const local=group(rowItem(tr('这台手机','This phone'),deviceGrants.key?tr('查看或撤销权限','Review or revoke access'):t('navPhone'),()=>phoneDetails(status)));
     if(status?.biometricAvailable || status?.biometricEnabled){
@@ -1075,6 +1083,10 @@ function textCommand(text){
 async function personalMessage(prompt){
   const text=prompt.replace(/^(?:(?:请|帮我|麻烦你?|给我(?=做|开发|创建|制作|设计|查|建)|please\b|can you\b|could you\b)\s*)+/i,'');
   const sms=textCommand(text);
+  // A question about the connection itself must not open a calendar,
+  // contact picker or permission sheet. Keep quoted SMS content local.
+  if(!sms&&(/授权|权限|连接|接入|绑定|连上|能用吗|能不能用|能访问|能读取|开通|可用吗|组件|插件|\b(?:permissions?|access|authori[sz]\w*|connect\w*|linked|integrations?|plugins?|available)\b/i.test(text)||
+    /(?:google|谷歌|gmail|outlook|飞书|notion|github|linear|\bmcp\b)/i.test(text)&&/日程|日历|通讯录|联系人|提醒|\b(?:calendar|contacts?|reminders?)\b/i.test(text)))return askDesk(prompt);
   const building=/^(?:(?:我想|我要|想要|需要|帮忙|给我)\s*)?(?:做|制作|生成|开发|建|设计|创建|写|新建|搭建|编写|build\b|make\b|create\b|design\b|develop\b|write\b|i (?:want|need)\b).{0,100}(?:应用|小程序|工具|软件|网页|网站|\b(?:app|website|tool|widget)\b)/i.test(text);
   if(/^(?:怎么|如何|为什么|有哪些|问|讲讲|介绍|说明|教我|解释|不要|别|假设|如果|what (?!is on)|why |how |explain |tell me about|do you|is it)/i.test(text)||
      (building&&(!sms||!sms.body))||(!sms&&/怎么|如何|建议|原理|教程|合适吗|适合吗|有什么技巧|有什么好处|要不要|是否应该/.test(text)))return askDesk(prompt);
@@ -1132,4 +1144,164 @@ async function reviseTravelDay(app,index,dayText,instruction){
   await flush(app.id);
   const data=await api('/api/apps/'+app.id+'/day','POST',{expected_version:app.version,index,day:dayText,instruction,locale});
   return data.day;
+}
+
+// Receipts carry only a service id. Resolve live state once per batch of
+// restored turns, without putting accounts or permission results into chat.
+let connectionTimer, connectionRevision=0;
+function renderConnectionCard(turn,row){
+  if(window!==window.top || typeof row.connection!=='string')return;
+  const card=element('section','connection-card');
+  card.dataset.target=row.connection;
+  card.append(element('p','link-hint',t('working')));
+  turn.append(card);
+  refreshConnectionCards();
+}
+function refreshConnectionCards(){
+  if(window!==window.top || document.hidden || !document.querySelector('.connection-card'))return;
+  const revision=++connectionRevision;
+  clearTimeout(connectionTimer);
+  connectionTimer=setTimeout(async()=>{
+    const cards=[...document.querySelectorAll('.connection-card')];
+    if(!cards.length)return;
+    const ids=cards.map(c=>c.dataset.target);
+    const all=ids.includes('all');
+    const services=all||ids.some(id=>!id.startsWith('phone.')&&!id.startsWith('mcp:'));
+    const servers=all||ids.some(id=>!id.startsWith('phone.')&&!['drive','calendar','tasks','gmail','contacts','chat'].includes(id));
+    const phone=nativePhone&&(all||ids.some(id=>id.startsWith('phone.')));
+    const [accounts,extensions,status,info]=await Promise.all([
+      services?api('/api/connections').catch(()=>null):[],
+      servers?api('/api/mcp').catch(()=>null):[],
+      nativePhone&&(phone||services)?readDeviceStatus(2500):null,
+      phone?api('/api/phone').catch(()=>null):null
+    ]);
+    if(revision!==connectionRevision||document.hidden)return;
+    if(info&&!loadDevice(info))return;
+    for(const card of cards)if(card.isConnected)paintConnection(card,accounts,extensions,status,info);
+  },65);
+}
+window.addEventListener('pageshow',refreshConnectionCards);
+window.addEventListener('focus',refreshConnectionCards);
+document.addEventListener('visibilitychange',refreshConnectionCards);
+
+function paintConnection(card,accounts,servers,status,info){
+  const target=card.dataset.target, all=target==='all';
+  const open=new Set([...card.querySelectorAll('details[open]')].map(d=>d.dataset.group));
+  const first=!card.querySelector('details');
+  const labels={
+    connected:tr('已连接','Connected'),off:tr('未连接','Not connected'),ready:tr('可用','Available'),
+    permission:tr('需要授权','Needs permission'),unsupported:tr('暂不可用','Unavailable'),failed:tr('未能获取状态','Status unavailable')
+  };
+  const manage=tr('管理','Manage'), connect=tr('连接','Connect'), retry=tr('重试','Try again');
+  const groups=[];
+  function control(title,work,kind='connection-action'){
+    return button(title,kind,async event=>{
+      const el=event.currentTarget;
+      if(!event.isTrusted || window!==window.top || document.hidden || !el.isConnected || el.disabled)return;
+      el.disabled=true;
+      try{await work();}
+      catch{notice(tr('操作未完成，请重试。','Could not complete this action. Try again.'),true);}
+      finally{el.disabled=false;refreshConnectionCards();}
+    });
+  }
+  function line(title,state,action,work,description){
+    const row=element('div','connection-line'),text=element('span');
+    row.dataset.state=state;
+    text.append(element('strong','',title),element('small','',description||labels[state]));
+    row.append(text);
+    if(state==='failed'){action=retry;work=refreshConnectionCards;}
+    if(work){
+      const btn=control(action,work);
+      btn.setAttribute('aria-label',action+' · '+title);
+      row.append(btn);
+    }
+    return row;
+  }
+  function groupRows(key,title,rows){
+    if(!rows.length)return;
+    if(!all){groups.push(rows[0]);return;}
+    const group=element('details'),summary=element('summary','',title);
+    const count=rows.filter(r=>['ready','connected'].includes(r.dataset.state)).length;
+    group.dataset.group=key;
+    group.open=first?!groups.length:open.has(key);
+    summary.append(element('span','',count+' / '+rows.length));
+    group.append(summary,...rows);groups.push(group);
+  }
+  const serviceName=id=>strings[locale]?.['service_'+id];
+  const accountTitle=tr('账号','Accounts');
+  if(all||serviceName(target)){
+    const rows=accounts?.filter(r=>all||target===r.id).map(r=>{
+      const title=serviceName(r.id)||r.id;
+      if(!r.account&&!r.oauth&&!r.available?.length)return line(title,'unsupported');
+      const direct=!r.account&&r.oauth&&!r.available?.length;
+      return line(title,r.account?'connected':'off',r.account?manage:connect,direct?
+        ()=>authorizeAccount('/api/connections/'+encodeURIComponent(r.id),{expected:''},!!status?.nativeLink):
+        ()=>serviceDetail(r,false,status?.nativeLink));
+    })||[line(all?accountTitle:serviceName(target),'failed')];
+    groupRows('accounts',accountTitle,rows);
+  }
+  const phoneLabels={
+    calendar:tr('手机日历','Phone calendar'),contacts:tr('手机联系人','Phone contacts'),
+    reminders:tr('提醒事项','Reminders'),sms:tr('短信草稿','Text drafts'),
+    maps:tr('地图','Maps'),devices:tr('设备与传感器','Devices & sensors')
+  };
+  function phoneLine(kind,title){
+    if(!nativePhone)return line(title,'unsupported',null,null,tr('请在手机端打开','Open in the mobile app'));
+    if(!status)return line(title,'failed');
+    if(kind==='devices')return iosPhone?line(title,'ready',tr('打开','Open'),()=>phoneRequest('devices')):line(title,'unsupported');
+    if(kind==='sms'||kind==='maps')return line(title,status[kind]?'ready':'unsupported');
+    if(!info||info.space!==phoneSpace)return line(title,'failed');
+    const reminder=kind==='reminders',scope=reminder&&!iosPhone?'calendar':kind;
+    const access=reminder&&iosPhone?status.reminderPermission:status[scope];
+    if(access==='unavailable')return line(title,'unsupported');
+    if(access==='denied')return line(title,'permission',tr('去设置','Settings'),()=>phoneRequest('settings'));
+    const actions=Object.keys(phoneScopes).filter(a=>phoneScopes[a][0]===kind);
+    const granted=actions.filter(a=>allowed(a,status)&&deviceGrants.key&&deviceGrants[a]);
+    if(granted.length)return line(title,'connected',manage,()=>phoneDetails(status),
+      access==='limited'||granted.length<actions.length?tr('部分授权','Limited access'):null);
+    return line(title,'permission',tr('始终允许','Always allow'),async()=>{
+      const next=actions.every(a=>allowed(a,status))?status:await phoneRequest('connect',{scopes:[scope]});
+      if(!actions.some(a=>allowed(a,next)))return;
+      if(!deviceGrants.key)await bindPhone();
+      for(const a of actions)if(allowed(a,next))rememberScope(a,true);
+    });
+  }
+  if(nativePhone||!all)groupRows('phone',tr('这台手机','This phone'),Object.entries(phoneLabels)
+    .filter(([kind])=>all||target==='phone.'+kind).map(([kind,title])=>phoneLine(kind,title)));
+  const extensions=tr('扩展','Extensions');
+  if(all||!groups.length&&!target.startsWith('phone.')){
+    const rows=servers?.filter(r=>!r.local&&(all||target==='mcp:'+r.id||target===r.id)).map(r=>{
+      const label=r.id==='github'?tr('GitHub 只读','GitHub read only'):r.id==='feishu'?tr('飞书','Feishu'):r.label;
+      return line(label,r.enabled?'connected':'off',r.enabled?manage:connect,()=>serviceDetail({...r,label},true));
+    })||[line(extensions,'failed')];
+    groupRows('extensions',extensions,rows);
+  }
+  if(!groups.length)groups.push(line(serviceName(target)||t('connections'),'unsupported'));
+  if(all){
+    const header=element('header');
+    header.append(element('strong','',tr('连接状态','Connections')),control(tr('刷新','Refresh'),refreshConnectionCards,'connection-refresh'));
+    groups.unshift(header);
+  }
+  card.replaceChildren(...groups);
+}
+
+async function readDeviceStatus(timeout){
+  if(!nativePhone||window!==window.top)return;
+  let timer;
+  try{
+    return await Promise.race([phoneRequest('status'),new Promise(resolve=>{timer=setTimeout(resolve,timeout);})]);
+  }catch{return;}finally{clearTimeout(timer);}
+}
+async function deskDeviceStatus(){
+  const status=await readDeviceStatus(350);
+  if(!status)return;
+  const permission=value=>['granted','limited','unknown','denied','unavailable'].includes(value)?value:'unknown';
+  const available=value=>value===true?'granted':value===false?'unavailable':'unknown';
+  return {
+    'phone.calendar':permission(status.calendar),
+    'phone.contacts':permission(status.contacts),
+    'phone.reminders':permission(iosPhone?status.reminderPermission:status.calendar),
+    'phone.sms':available(status.sms),'phone.maps':available(status.maps),
+    'phone.devices':iosPhone?'unknown':'unavailable'
+  };
 }

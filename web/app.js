@@ -3,12 +3,11 @@ const $ = selector => document.querySelector(selector);
 const strings = {
   zh: {
     language:'语言',automatic:'跟随地区',menu:'菜单',close:'关闭',
-    welcome:'你的应用从这里开始', intro:'提个问题、开始任务，或创建一个应用。', apps:'我的应用', archiveTitle:'已归档', expand:'放大', shrink:'还原', library:'已归档', gallery:'桌面', memory:'记忆', search:'搜索应用', manage:'管理', activity:'记录', send:'发送',
-    placeholder:'问问题、交代任务，或创建应用',closeDesk:'关闭问答',followup:'继续追问', none:'没有找到应用',
+    intro:'提个问题、开始任务，或创建一个应用。', apps:'我的应用', archiveTitle:'已归档', expand:'放大', shrink:'还原', library:'已归档', gallery:'桌面', memory:'记忆', search:'搜索应用', manage:'管理', activity:'记录', send:'发送',
+    closeDesk:'关闭问答',followup:'继续追问', none:'没有找到应用',
     agent:'助手', ask:'让助手操作当前应用', revise:'修改', change:'描述你想修改的界面或功能',
     working:'正在执行…', generating:'正在生成应用…', starters:'从示例开始', confirmAction:'允许助手执行以下指令吗？', canceled:'已取消',
     archive:'归档', restore:'恢复', pin:'置顶', unpin:'取消置顶', remove:'删除', confirm:'永久删除此应用、数据、版本和定时任务？此操作无法撤销。工作区会话和诊断记录会保留。',
-    fallback:'本地偏好', reachable:'Canon 已连接', learning:'启用学习', durable:'添加长期偏好', add:'保存偏好', edit:'保存修改', forget:'忘记',
     get_app_state:'读取应用', set_field:'更新字段', save_note:'保存笔记', list_notes:'查找笔记', read_note:'读取笔记', fetch_page:'读取网页',
     notes:'笔记', done:'已保存', failed:'执行失败', interrupted:'已中断', noActivity:'暂无记录',
     all:'全部', incomplete:'未完成', sort:'按名称排序', defaultSort:'原始顺序',
@@ -17,12 +16,11 @@ const strings = {
   },
   en: {
     language:'Language',automatic:'Automatic',menu:'Menu',close:'Close',
-    welcome:'Your apps start here', intro:'Ask a question, start a task, or build an app.', apps:'My apps', archiveTitle:'Archive', expand:'Expand', shrink:'Restore size', library:'Archive', gallery:'Desktop', memory:'Memory', search:'Search apps', manage:'Manage', activity:'Activity', send:'Send',
-    placeholder:'Ask a question, start a task, or build an app',closeDesk:'Close conversation',followup:'Continue conversation', none:'No apps found',
+    intro:'Ask a question, start a task, or build an app.', apps:'My apps', archiveTitle:'Archive', expand:'Expand', shrink:'Restore size', library:'Archive', gallery:'Desktop', memory:'Memory', search:'Search apps', manage:'Manage', activity:'Activity', send:'Send',
+    closeDesk:'Close conversation',followup:'Continue conversation', none:'No apps found',
     agent:'Agent', ask:'Ask a question or give your agent a task', revise:'Edit', change:'Describe what you want to change',
     working:'Working…', generating:'Building your app…', starters:'Start with an example', confirmAction:'Let the agent run this instruction?', canceled:'Canceled',
     archive:'Archive', restore:'Restore', pin:'Pin', unpin:'Unpin', remove:'Delete', confirm:'Permanently delete this app, its data, versions and schedules? You cannot undo this. Workspace conversations and diagnostic logs will remain.',
-    fallback:'Local preferences', reachable:'Canon connected', learning:'Enable learning', durable:'Add a durable preference', add:'Save preference', edit:'Save changes', forget:'Forget',
     get_app_state:'Read app', set_field:'Update field', save_note:'Save note', list_notes:'Find notes', read_note:'Read note', fetch_page:'Read page',
     notes:'Notes', done:'Saved', failed:'Failed', interrupted:'Interrupted', noActivity:'No activity yet',
     all:'All', incomplete:'To do', sort:'Sort A–Z', defaultSort:'Original order',
@@ -467,12 +465,61 @@ function menu(open) {
   document.body.classList.toggle('menu-open',open);
   $('#menu').setAttribute('aria-expanded',String(open));
 }
+// Names belong to the signed-in workspace, never to browser storage or a past turn.
+// Reads may finish out of order. A successful rename supersedes all pending reads.
+let assistantName='Ulemi', profileRead=0, renameRequest=0, appliedRename=0;
+
+function composerHint() {
+  const hint = current ? t(revision ? 'change' : 'ask') : tr('给 '+assistantName+' 发消息','Message '+assistantName);
+  goal.placeholder = hint;
+  goal.setAttribute('aria-label',hint);
+}
+function greeting() {
+  return tr('你好，我是 '+assistantName,'Hi, I’m '+assistantName);
+}
+function renderAssistant() {
+  document.title = current?.spec.title || assistantName;
+  for (const el of document.querySelectorAll('.brand-label,.brand-name')) {
+    el.textContent = assistantName;
+    const link = el.closest('a');
+    link.setAttribute('aria-label',assistantName);
+    link.title = assistantName;
+  }
+  for (const el of document.querySelectorAll('.welcome-title,.phone-welcome h2')) el.textContent = greeting();
+  for (const img of document.querySelectorAll('.welcome-bear-halo img,.phone-welcome img')) img.alt = assistantName;
+  composerHint();
+}
+function setAssistant(name) {
+  if (typeof name !== 'string') return;
+  const input = $('#assistant-name');
+  const untouched = input && input.value === assistantName;
+  assistantName = name.trim() || 'Ulemi';
+  renderAssistant();
+  if (untouched) input.value = assistantName;
+  if (input && !input.disabled) input.dispatchEvent(new Event('input'));
+}
+function acceptRename(ticket,name) {
+  if (ticket < appliedRename) return;
+  appliedRename = ticket;
+  ++profileRead;
+  setAssistant(name);
+}
+async function refreshAssistant() {
+  const read = ++profileRead;
+  try {
+    const profile = await api('/api/memory?profile=1');
+    if (read === profileRead) setAssistant(profile.assistant_name);
+  } catch (error) {
+    if (read === profileRead && error.status === 401) acceptRename(++renameRequest,'');
+  }
+}
+
 function language() {
   document.documentElement.lang = locale === 'zh' ? 'zh-CN' : 'en';
-  document.title = current?.spec.title || 'Ulemi';
+  renderAssistant();
   for (const node of document.querySelectorAll('[data-text]')) node.textContent = t(node.dataset.text);
   $('#language').textContent = t('language');
-  for (const [id,key] of Object.entries({language:'language',menu:'menu',search:'search',cards:'apps',goal:'placeholder',
+  for (const [id,key] of Object.entries({language:'language',menu:'menu',search:'search',cards:'apps',
     'close-app':'close','close-drawer':'close',expand:document.body.classList.contains('expanded')?'shrink':'expand'})) {
     $('#'+id).setAttribute('aria-label',t(key));
   }
@@ -497,7 +544,7 @@ function controls() {
   $('#mode').textContent = t(revision ? 'revise' : 'agent');
   $('#mode').setAttribute('aria-pressed',String(revision));
   $('#mode').title = t(revision ? 'agent' : 'revise');
-  goal.placeholder = t(!opened ? 'placeholder' : revision ? 'change' : 'ask');
+  composerHint();
   const busy = generating.has(current?.id);
   if(busy && dictation?.mic===$('#dictate'))cancelDictation();
   $('#dictate').disabled=busy;
@@ -587,7 +634,7 @@ async function route() {
   $('#drawer').close();
   $('#reply').hidden = true;
   notice('');
-  document.title='Ulemi';
+  document.title=assistantName;
   if (location.pathname.startsWith('/mini/') && location.hash!=='#app/'+location.pathname.split('/')[2]) {
     history.replaceState(null,'','/'+location.hash);
   }
@@ -863,7 +910,8 @@ async function copyAnswer(text) {
 function showAnswer(turn,row) {
   renderAnswer(turn,row,true);
   if (row.widget) turn.append(inlineResult(row.widget));
-  if (row.tools?.length || row.trace_id) showResult(turn,row,true);
+  if (row.connection) renderConnectionCard(turn,row);
+  else if (!row.memory_action && (row.tools?.length || row.trace_id)) showResult(turn,row,true);
 }
 function addTurn(id,prompt) {
   const turn = element('article','desk-turn');
@@ -906,6 +954,7 @@ function confirmTool(node,row) {
   });
 }
 async function askDesk(prompt,restore) {
+  const ticket = restore ? 0 : ++renameRequest;
   const parent = turns.querySelectorAll('[data-answered]');
   const id = restore || requestId();
   const turn = addTurn(id,prompt);
@@ -915,7 +964,8 @@ async function askDesk(prompt,restore) {
   const poll = () => api('/api/desk/' + encodeURIComponent(id));
   try {
     let row = restore ? await poll() : await api('/api/desk','POST',{
-      ...consumeDeskModes(),prompt,request_id:id,locale,local_time:new Date().toString(),parent_id:parent[parent.length-1]?.dataset.id
+      ...consumeDeskModes(),prompt,request_id:id,locale,local_time:new Date().toString(),parent_id:parent[parent.length-1]?.dataset.id,
+      device_status:await deskDeviceStatus()
     });
     turn.firstChild.textContent = row.prompt;
     async function settled(receipt) {
@@ -944,6 +994,13 @@ async function askDesk(prompt,restore) {
     if (row.status !== 'done') {
       if (row.trace_id) turn.append(runDetail(row));
       throw new Error(row.error || t('failed'));
+    }
+    if (!restore && ticket >= appliedRename) {
+      if (typeof row.assistant_name === 'string') acceptRename(ticket,row.assistant_name);
+      else {
+        appliedRename = ticket;
+        void refreshAssistant();
+      }
     }
     if (row.intent === 'answered') {
       turn.dataset.answered = '';
@@ -1504,33 +1561,212 @@ function drawer(mode) {
   return $('#drawer-body');
 }
 async function memoryDrawer() {
-  const body = drawer('memory');
-  const status = await api('/api/memory');
-  if (drawerMode !== 'memory' || !$('#drawer').open) return;
-  const label = element('label','',t('learning'));
-  const check = element('input'); check.type = 'checkbox'; check.checked = status.learning;
-  label.prepend(check,' ');
-  check.addEventListener('change',() => updateMemory({learning:check.checked}));
-  body.append(element('p','mono',t(status.reachable ? 'reachable' : 'fallback')),label);
-  const form = element('form');
-  const text = element('textarea');
-  text.placeholder = t('durable'); text.setAttribute('aria-label',t('durable')); text.required = true; text.maxLength = 1500;
-  form.append(text,element('button','primary',t('add')));
-  form.addEventListener('submit',event => { event.preventDefault(); void updateMemory({text:text.value}); });
-  body.append(form);
-  for (const rule of status.rules) {
-    const row = element('div','memory-rule');
-    const value = element('textarea');
-    value.value = rule.text; value.setAttribute('aria-label',t('durable')); value.maxLength = 1500;
-    const actions = element('div','actions');
-    actions.append(button(t('edit'),'quiet',() => updateMemory({id:rule.id,text:value.value})),button(t('forget'),'quiet',() => updateMemory({id:rule.id,forget:true})));
-    row.append(value,actions);
-    body.append(row);
+  const panel = element('div','memory-panel');
+  drawer('memory').append(panel);
+  $('#drawer').addEventListener('close',()=>panel.remove(),{once:true});
+  const active = () => panel.isConnected && drawerMode === 'memory' && $('#drawer').open;
+  const read = profileRead;
+  panel.textContent = tr('加载中…','Loading…');
+  let state;
+  try { state = await api('/api/memory'); }
+  catch {
+    if (active()) panel.replaceChildren(button(tr('重新加载','Try again'),'quiet',safe(memoryDrawer)));
+    return;
   }
-}
-async function updateMemory(payload) {
-  try { await api('/api/memory','PUT',payload); await memoryDrawer(); }
-  catch (error) { $('#drawer-body').append(element('p','notice',error.message)); }
+  if (!active()) return;
+  if (read === profileRead) {
+    ++profileRead;
+    setAssistant(state.assistant_name);
+  }
+
+  const form = element('form','memory-name');
+  const heading = element('div','memory-heading');
+  const nameLabel = element('label','',tr('助手昵称','Assistant name'));
+  const name = element('input');
+  nameLabel.htmlFor = name.id = 'assistant-name';
+  name.autocomplete = 'off';
+  name.value = assistantName;
+  name.placeholder = 'Ulemi';
+  const reset = button(tr('恢复默认','Reset'),'quiet',()=>update({assistant_name:''}));
+  reset.id = 'assistant-reset';
+  reset.setAttribute('aria-label',tr('恢复默认昵称','Reset assistant name'));
+  const save = element('button','primary',tr('保存','Save'));
+  save.id = 'assistant-save';
+  save.setAttribute('aria-label',tr('保存昵称','Save assistant name'));
+  heading.append(nameLabel,reset);
+  form.append(heading,line(name,save));
+  form.onsubmit = event => {
+    event.preventDefault();
+    const value = name.value.trim();
+    if ([...value].length > 32) return tell(tr('昵称最多 32 个字符','Use up to 32 characters.'),true);
+    void update({assistant_name:value});
+  };
+  const identity = element('details','memory-persona');
+  const tone = element('summary','',tr('性格与说话方式','Personality and tone'));
+  const persona = element('textarea');
+  persona.id = 'assistant-persona';
+  persona.setAttribute('aria-label',tone.textContent);
+  persona.rows = 3;
+  persona.value = state.persona || '';
+  persona.placeholder = tr('比如，语气温和，先说结论。','For example, be warm and lead with the answer.');
+  const actions = element('div','memory-actions');
+  const clear = button(reset.textContent,'quiet',()=>update({persona:''}));
+  const apply = button(save.textContent,'primary',()=>update({persona:persona.value.trim()}));
+  clear.setAttribute('aria-label',tr('恢复默认性格与说话方式','Reset personality and tone'));
+  apply.setAttribute('aria-label',tr('保存性格与说话方式','Save personality and tone'));
+  const result = element('p','memory-feedback');
+  result.setAttribute('role','status');
+  result.hidden = true;
+  actions.append(clear,apply);
+  identity.append(tone,persona,actions,result);
+  form.append(identity);
+  persona.oninput = () => { result.hidden = true; sync(); };
+
+  const learning = element('label','memory-learning');
+  const toggle = element('input');
+  toggle.id = 'memory-learning';
+  toggle.type = 'checkbox';
+  toggle.setAttribute('role','switch');
+  toggle.checked = state.learning;
+  toggle.onchange = () => update({learning:toggle.checked});
+  learning.append(element('span','',tr('学习并使用记忆','Learn and use memories')),toggle);
+
+  const file = element('details','memory-file');
+  const summary = element('summary','',tr('查看记忆文件','View memory file'));
+  file.append(summary);
+  file.ontoggle = readFile;
+  async function readFile() {
+    file.replaceChildren(summary);
+    if (!file.open || !active()) return;
+    const content = element('pre','',tr('加载中…','Loading…'));
+    content.tabIndex = 0;
+    content.setAttribute('aria-label','MEMORY.md');
+    file.append(content);
+    try {
+      const response = await fetch('/api/memory/file',{cache:'no-store',credentials:'same-origin',redirect:'error'});
+      if (!response.ok || !response.headers.get('Content-Type')?.startsWith('text/plain')) throw new Error();
+      const value = await response.text();
+      if (!active() || !file.open || !content.isConnected) return;
+      content.textContent = value;
+      const heading = element('div','memory-heading');
+      const copy = button(tr('复制','Copy'),'quiet',async()=>{
+        try {
+          await copyAnswer(content.textContent);
+          copy.textContent = tr('已复制','Copied');
+        } catch {
+          window.getSelection()?.selectAllChildren(content);
+          copy.textContent = tr('长按复制','Hold to copy');
+        }
+      });
+      heading.append(element('span','','MEMORY.md'),copy);
+      content.before(heading);
+    } catch {
+      content.textContent = tr('无法读取，请收起后重试。','Could not read the file. Close and reopen to retry.');
+    }
+  }
+
+  const add = element('form','memory-add');
+  const title = element('label','',tr('已保存的记忆','Saved memories'));
+  const text = element('textarea');
+  title.htmlFor = text.id = 'memory-text';
+  text.rows = 1;
+  text.placeholder = tr('希望我记住什么？','What should I remember?');
+  const submit = element('button','primary',tr('添加','Add'));
+  submit.id = 'memory-add';
+  add.append(title,line(text,submit));
+  add.onsubmit = event => { event.preventDefault(); void update({text:text.value.trim()}); };
+  const feedback = element('p','memory-feedback');
+  feedback.setAttribute('role','status');
+  feedback.hidden = true;
+  const list = element('div','memory-list');
+  panel.replaceChildren(form,learning,file,add,feedback,list);
+  name.oninput = text.oninput = sync;
+  sync();
+  showRules();
+
+  function line(...items) {
+    const row = element('div','memory-line');
+    row.append(...items);
+    return row;
+  }
+  function tell(message,failed=false,target=feedback) {
+    target.hidden = !message;
+    target.classList.toggle('is-error',failed);
+    target.textContent = message;
+  }
+  function sync() {
+    save.disabled = (name.value.trim() || 'Ulemi') === assistantName;
+    reset.hidden = assistantName === 'Ulemi';
+    apply.disabled = persona.value.trim() === (state.persona || '');
+    clear.hidden = !state.persona;
+    submit.disabled = !text.value.trim();
+  }
+  function showRules(changed) {
+    const drafts = new Map([...list.children].filter(row=>row.querySelector('textarea')).map(row=>[row.dataset.id,row]));
+    drafts.delete(String(changed));
+    list.replaceChildren(...state.rules.map(rule => {
+      if (drafts.has(String(rule.id))) return drafts.get(String(rule.id));
+      const row = element('div','memory-rule');
+      row.dataset.id = rule.id;
+      const actions = element('div','memory-actions');
+      function view() {
+        const remove = button(t('remove'),'quiet memory-delete',()=>{
+          if (confirm(tr('删除这条记忆？','Delete this memory?'))) void update({id:rule.id,forget:true});
+        });
+        actions.replaceChildren(button(tr('编辑','Edit'),'quiet memory-edit',edit),remove);
+        row.replaceChildren(element('p','',rule.text),actions);
+      }
+      function edit() {
+        const input = element('textarea');
+        input.rows = 2;
+        input.value = rule.text;
+        input.setAttribute('aria-label',tr('编辑记忆','Edit memory'));
+        const done = button(save.textContent,'primary memory-save',()=>update({id:rule.id,text:input.value.trim()}));
+        input.oninput = () => { done.disabled = !input.value.trim() || input.value.trim() === rule.text; };
+        input.oninput();
+        actions.replaceChildren(button(tr('取消','Cancel'),'quiet memory-cancel',view),done);
+        row.replaceChildren(input,actions);
+        input.focus();
+      }
+      view();
+      return row;
+    }));
+  }
+  async function update(payload) {
+    if (!active() || panel.ariaBusy === 'true') return;
+    const target = 'persona' in payload ? result : feedback;
+    if ('persona' in payload && [...payload.persona].length > 1000) {
+      return tell(tr('最多可写 1000 个字符。','Use up to 1,000 characters.'),true,result);
+    }
+    if ('text' in payload && (!payload.text || new TextEncoder().encode(payload.text).length > 4000)) {
+      return tell(tr('请把记忆写得简短些。','Please shorten this memory.'),true);
+    }
+    const rename = 'assistant_name' in payload ? ++renameRequest : 0;
+    panel.ariaBusy = 'true';
+    const controls = panel.querySelectorAll('input:enabled,button:enabled,textarea:enabled');
+    controls.forEach(el=>el.disabled=true);
+    tell('');
+    result.hidden = true;
+    try {
+      const next = await api('/api/memory','PUT',payload);
+      if (rename) acceptRename(rename,next.assistant_name);
+      if (!active()) return;
+      state = next;
+      if (rename) name.value = assistantName;
+      if ('persona' in payload) persona.value = state.persona || '';
+      if ('text' in payload && !payload.id) text.value = '';
+      if ('text' in payload || payload.forget) showRules(payload.id);
+      if (file.open) void readFile();
+      tell(t('saved'),false,target);
+    } catch {
+      if (active()) tell(t('unsaved'),true,target);
+    } finally {
+      panel.ariaBusy = 'false';
+      controls.forEach(el=>el.disabled=false);
+      toggle.checked = state.learning;
+      sync();
+    }
+  }
 }
 window.addEventListener('message',async event => {
   const message=event.data;
@@ -1806,9 +2042,9 @@ function followRegion() {
   if (current?.spec.mode === 'a2ui') renderStage();
 }
 window.addEventListener('languagechange',followRegion);
-window.addEventListener('pageshow',followRegion);
+window.addEventListener('pageshow',event=>{ if (event.persisted) void refreshAssistant(); followRegion(); });
 window.addEventListener('storage',event=>{if (event.key === 'ulemi.language') followRegion();});
-document.addEventListener('visibilitychange',()=>{if (!document.hidden) followRegion();});
+document.addEventListener('visibilitychange',()=>{if (!document.hidden) { followRegion(); void refreshAssistant(); }});
 $('#language').onclick = () => {
   const selected = localStorage.getItem('ulemi.language') || 'auto';
   const choices = {auto:t('automatic'),zh:'中文',en:'English'};
@@ -1908,6 +2144,7 @@ if (nativePhone) {
   }).catch(() => {});
   window.addEventListener('storage',event => {
     if (event.key === 'ulemi.logout') {
+      acceptRename(++renameRequest,'');
       if(phoneSpace)sessionStorage.removeItem('ulemi.desk.'+phoneSpace);
       location.replace('/login');
     }
@@ -1917,6 +2154,7 @@ if (nativePhone) {
 window.addEventListener('offline',() => notice(locale === 'zh' ? '网络已断开，恢复连接后可继续' : 'Offline. Reconnect to continue.'));
 window.addEventListener('online',safe(async () => {
   notice('');
+  void refreshAssistant();
   if (current) await syncRecords(current);
   else await refreshGallery();
 }));
@@ -1947,4 +2185,5 @@ followRuns();
 language();
 if (location.hash) safe(refreshGallery)();
 safe(route)();
+void refreshAssistant();
 void restoreWorkspace();

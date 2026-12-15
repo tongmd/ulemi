@@ -14,7 +14,7 @@ async function workspace(t) {
   const bin = process.env.ULEMI_BIN || resolve(__dirname, '../../../target/debug/ulemi');
   const server = spawn(bin, ['serve', '--port', '0', '--db', join(dir, 'test.redb')], {
     stdio:['ignore','ignore','pipe'], env:{HOME:dir, PATH:process.env.PATH,
-      CANON_URL:'http://127.0.0.1:1', OPENAI_BASE_URL:'http://127.0.0.1:1/v1',
+      OPENAI_BASE_URL:'http://127.0.0.1:1/v1',
       OPENAI_API_KEY:'default-secret', ULEMI_MODEL:'fixture-model'}
   });
   t.after(async () => {

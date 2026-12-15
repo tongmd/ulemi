@@ -32,8 +32,7 @@ test('browser challenges, single-use device codes and durable isolated workspace
   });
   const start=()=>new Promise((ready,fail)=>{
     server=spawn(bin,['serve','--port',String(port),'--db',join(dir,'workspace.redb')],{
-      stdio:['ignore','ignore','pipe'],env:{HOME:dir,PATH:process.env.PATH,CANON_URL:origin,
-        OPENAI_BASE_URL:origin+'/unused',ULEMI_TOKEN:password,ULEMI_MAILER:mailer,ULEMI_SIGNIN_EMAILS:'guest@example.test',ULEMI_PUBLIC_ORIGIN:origin,
+      stdio:['ignore','ignore','pipe'],env:{HOME:dir,PATH:process.env.PATH,OPENAI_BASE_URL:origin+'/unused',ULEMI_TOKEN:password,ULEMI_MAILER:mailer,ULEMI_SIGNIN_EMAILS:'guest@example.test',ULEMI_PUBLIC_ORIGIN:origin,
         ULEMI_GOOGLE_CLIENT_ID:'test-google',ULEMI_GOOGLE_CLIENT_SECRET:'test-only-not-shared',
         ULEMI_GOOGLE_AGENT_CLIENT_ID:'test-google-agent',ULEMI_GOOGLE_AGENT_CLIENT_SECRET:'agent-only-not-shared',
         ULEMI_GITHUB_CLIENT_ID:'test-github',ULEMI_GITHUB_CLIENT_SECRET:'test-only-not-shared'}

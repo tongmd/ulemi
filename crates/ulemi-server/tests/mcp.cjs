@@ -86,7 +86,7 @@ test('MCP discovery, approval and revocation across both HTTP protocol generatio
   ];
   const binary=process.env.ULEMI_BIN||resolve(__dirname,'../../../target/debug/ulemi');
   const child=spawn(binary,['serve','--port','0','--db',join(dir,'state.redb')],{
-    env:{HOME:dir,PATH:dir,CANON_URL:target,OPENAI_BASE_URL:target+'/v1',OPENAI_API_KEY:'fixture',
+    env:{HOME:dir,PATH:dir,OPENAI_BASE_URL:target+'/v1',OPENAI_API_KEY:'fixture',
       ULEMI_MCP_SERVERS:JSON.stringify(servers),ULEMI_MCP_TEST_TOKEN:secret},stdio:['ignore','ignore','pipe']});
   t.after(async()=>{
     if(child.exitCode===null&&child.signalCode===null){const closed=once(child,'close');child.kill();await closed;}

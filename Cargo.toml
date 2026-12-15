@@ -29,7 +29,6 @@ tower = { version = "0.5", features = ["util"] }
 uuid = { version = "1", features = ["v4"] }
 ulemi-core = { path = "crates/ulemi-core" }
 ulemi-store = { path = "crates/ulemi-store" }
-ulemi-memory = { path = "crates/ulemi-memory" }
 ulemi-tools = { path = "crates/ulemi-tools" }
 
 [profile.release]

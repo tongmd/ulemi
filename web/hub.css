@@ -680,3 +680,374 @@ details.inline-result .measure > progress::-moz-progress-bar {
     gap: 10px 6px;
   }
 }
+
+/* Inline Connection Status Cards inside Chat (.desk-turn) */
+.connection-card {
+  width: 100%;
+  max-width: 480px;
+  min-width: 0;
+  align-self: flex-start;
+  margin: 2px 0;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-card);
+  color: var(--ink-primary);
+  overflow: hidden;
+}
+
+.connection-card > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding: 2px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.connection-card > header > strong {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 640;
+  letter-spacing: -0.01em;
+  line-height: 1.35;
+  color: var(--ink-primary);
+  overflow-wrap: anywhere;
+}
+
+.connection-card button.connection-refresh {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 9px;
+  margin-inline-end: -14px;
+  border: 5px solid transparent;
+  border-radius: var(--radius-pill);
+  background-color: transparent;
+  background-clip: padding-box;
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+  font-weight: 560;
+  line-height: 1;
+  white-space: nowrap;
+  transition: background-color 0.14s var(--ease), color 0.14s var(--ease), transform 0.14s var(--ease);
+}
+
+.connection-card button.connection-refresh:hover:not(:disabled) {
+  background-color: var(--bg-surface-soft);
+  color: var(--pine);
+}
+
+.connection-card button.connection-refresh:active:not(:disabled) {
+  background-color: var(--bg-surface-hover);
+  transform: scale(0.97);
+}
+
+.connection-card > details {
+  min-width: 0;
+}
+
+.connection-card > details + details {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.connection-card > details > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 44px;
+  padding: 10px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--ink-secondary);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  transition: background-color 0.14s var(--ease), color 0.14s var(--ease);
+}
+
+.connection-card > details > summary::-webkit-details-marker,
+.connection-card > details > summary::marker {
+  display: none;
+  content: "";
+}
+
+.connection-card > details > summary:hover {
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
+}
+
+.connection-card > details[open] > summary {
+  padding-bottom: 6px;
+  color: var(--ink-primary);
+}
+
+.connection-card > details > summary > span {
+  margin-inline-start: auto;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.connection-card > details > summary::after {
+  content: "";
+  width: 14px;
+  height: 14px;
+  flex: none;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 14 14'%3E%3Cpath d='M5 3.25 8.75 7 5 10.75' fill='none' stroke='%23828A80' stroke-width='1.65' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / 14px 14px no-repeat;
+  transition: transform 0.16s var(--ease);
+}
+
+.connection-card > details[open] > summary::after {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 14 14'%3E%3Cpath d='M5 3.25 8.75 7 5 10.75' fill='none' stroke='%232D5A43' stroke-width='1.65' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  transform: rotate(90deg);
+}
+
+.connection-card .connection-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  margin: 0 14px;
+  padding: 4px 0;
+}
+
+.connection-card > .connection-line {
+  padding: 8px 0;
+}
+
+.connection-card > details[open] > .connection-line:last-child {
+  padding-bottom: 8px;
+}
+
+.connection-card .connection-line + .connection-line {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.connection-card .connection-line > span {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 0;
+}
+
+.connection-card .connection-line > span > strong {
+  font-size: 14px;
+  font-weight: 580;
+  line-height: 1.32;
+  color: var(--ink-primary);
+  overflow-wrap: anywhere;
+}
+
+.connection-card .connection-line[data-state="unsupported"] > span > strong {
+  color: var(--ink-secondary);
+}
+
+.connection-card .connection-line > span > small {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 460;
+  line-height: 1.35;
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.connection-card .connection-line > span > small::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  margin-top: 0.43em;
+  flex: none;
+  border-radius: 50%;
+  background: var(--ink-muted);
+}
+
+/* Semantic status tones */
+.connection-card .connection-line[data-state="connected"] > span > small {
+  color: var(--pine);
+}
+
+.connection-card .connection-line[data-state="connected"] > span > small::before {
+  background: var(--pine);
+}
+
+.connection-card .connection-line[data-state="ready"] > span > small {
+  color: var(--ink-secondary);
+}
+
+.connection-card .connection-line[data-state="ready"] > span > small::before {
+  background: var(--sage);
+}
+
+.connection-card .connection-line[data-state="off"] > span > small::before {
+  opacity: 0.42;
+}
+
+.connection-card .connection-line[data-state="permission"] > span > small {
+  color: var(--ink-secondary);
+  color: color-mix(in srgb, var(--amber) 76%, var(--ink-primary));
+}
+
+.connection-card .connection-line[data-state="permission"] > span > small::before {
+  background: var(--amber);
+}
+
+.connection-card .connection-line[data-state="failed"] > span > small {
+  color: var(--danger);
+}
+
+.connection-card .connection-line[data-state="failed"] > span > small::before {
+  background: var(--danger);
+}
+
+.connection-card .connection-line[data-state="unsupported"] > span > small::before {
+  background: var(--border-medium);
+}
+
+/* Compact 44px touch-target action pill */
+.connection-card button.connection-action {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  max-width: 100%;
+  padding: 0 11px;
+  margin-inline-end: -5px;
+  border: 5px solid transparent;
+  border-radius: var(--radius-pill);
+  background-color: var(--bg-pine-soft);
+  background-clip: padding-box;
+  color: var(--pine);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background-color 0.14s var(--ease), color 0.14s var(--ease), transform 0.14s var(--ease);
+}
+
+.connection-card button.connection-action:hover:not(:disabled) {
+  background-color: var(--bg-user-bubble);
+  color: var(--pine-hover);
+}
+
+.connection-card button.connection-action:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.connection-card .connection-line[data-state="connected"] button.connection-action {
+  background-color: var(--bg-surface-soft);
+  color: var(--ink-secondary);
+}
+
+.connection-card .connection-line[data-state="connected"] button.connection-action:hover:not(:disabled) {
+  background-color: var(--bg-surface-hover);
+  color: var(--ink-primary);
+}
+
+.connection-card .connection-line[data-state="failed"] button.connection-action {
+  background-color: var(--bg-danger-soft);
+  color: var(--danger);
+}
+
+.connection-card .connection-line[data-state="failed"] button.connection-action:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--bg-danger-soft) 84%, var(--danger));
+}
+
+/* Single-service card highlights its lone actionable CTA in solid pine */
+.connection-card > .connection-line:not([data-state="connected"]):not([data-state="failed"]) button.connection-action {
+  background-color: var(--pine);
+  color: var(--ink-on-pine);
+}
+
+.connection-card > .connection-line:not([data-state="connected"]):not([data-state="failed"]) button.connection-action:hover:not(:disabled) {
+  background-color: var(--pine-hover);
+  color: var(--ink-on-pine);
+}
+
+/* Keep focus rings visible inside overflow: hidden */
+.connection-card > details > summary:focus-visible {
+  outline-offset: -2px;
+}
+
+.connection-card button.connection-action:focus-visible,
+.connection-card button.connection-refresh:focus-visible {
+  outline-offset: -3px;
+}
+
+/* Optional discrete feedback, error, or loading state */
+.connection-card .link-hint {
+  margin: 0;
+  padding: 9px 14px 11px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+}
+
+.connection-card .link-hint:empty {
+  display: none;
+}
+
+.connection-card > .link-hint:first-child {
+  border-top: 0;
+  background: transparent;
+  padding: 13px 14px;
+  color: var(--ink-muted);
+}
+
+.connection-card .link-hint[role="alert"],
+.connection-card .link-hint[data-state="failed"] {
+  background: var(--bg-danger-soft);
+  color: var(--danger);
+}
+
+@media (max-width: 360px) {
+  .connection-card > header {
+    padding-inline: 12px;
+  }
+
+  .connection-card button.connection-refresh {
+    padding-inline: 7px;
+    margin-inline-end: -12px;
+  }
+
+  .connection-card > details > summary {
+    padding-inline: 12px;
+  }
+
+  .connection-card .connection-line {
+    margin-inline: 12px;
+    gap: 6px;
+  }
+
+  .connection-card button.connection-action {
+    padding-inline: 10px;
+  }
+
+  .connection-card .link-hint {
+    padding-inline: 12px;
+  }
+}

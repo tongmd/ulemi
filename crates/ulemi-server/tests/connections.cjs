@@ -55,7 +55,7 @@ async function start(children, dir, model, enabled) {
   const binary = process.env.ULEMI_BIN || resolve(__dirname, '../../../target/debug/ulemi');
   const child = spawn(binary, ['serve', '--host', '127.0.0.1', '--port', '0', '--db', join(dir, enabled + '.redb')], {
     stdio: ['ignore', 'ignore', 'pipe'],
-    env: {PATH: dir, HOME: dir, CANON_URL: model, OPENAI_BASE_URL: model + '/v1',
+    env: {PATH: dir, HOME: dir, OPENAI_BASE_URL: model + '/v1',
       OPENAI_API_KEY: 'fixture-model-key', ...(enabled && {ULEMI_CONNECTIONS: '1'})},
   });
   children.push(child);

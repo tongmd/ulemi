@@ -351,6 +351,7 @@ impl axum::extract::FromRef<Workspace> for State {
 impl State {
     pub fn provider_storage(mut self, path: PathBuf) -> Result<Self, &'static str> {
         let providers = Arc::get_mut(&mut self.providers).ok_or("Workspace already started")?;
+        let memory_path = path.with_extension("agent").join("MEMORY.md");
         providers.secret = Some(path);
         if let Some(saved) = self.store.snapshot().get(Table::Preferences, STORAGE) {
             let model = providers
@@ -358,6 +359,10 @@ impl State {
                 .map_err(|_| "Could not open model settings")?;
             providers.live.store(Arc::new(model));
         }
+        self.memory_file = Some(Arc::new(
+            memory::MemoryFile::open(&self.store, memory_path)
+                .map_err(|_| "Could not open workspace MEMORY.md")?,
+        ));
         Ok(self)
     }
 

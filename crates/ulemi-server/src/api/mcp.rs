@@ -222,6 +222,21 @@ pub(super) fn revisions(state: &State, db: &ulemi_store::StoreSnapshot) -> HashM
         .collect()
 }
 
+pub(super) fn statuses(state: &State) -> std::collections::BTreeMap<String, &'static str> {
+    let db = state.store.snapshot();
+    servers(state)
+        .iter()
+        .filter(|s| !s.url.is_empty())
+        .map(|s| {
+            let on = s.current(&db).is_some_and(|r| r["enabled"] == true);
+            (
+                format!("mcp:{}", s.id),
+                if on { "connected" } else { "disconnected" },
+            )
+        })
+        .collect()
+}
+
 pub(super) async fn list(Extract(state): Extract<State>) -> Json<Value> {
     let db = state.store.snapshot();
     let rows: Vec<_> = servers(&state)

@@ -46,7 +46,7 @@ async function start(t, handle) {
   const bin = process.env.ULEMI_BIN || resolve(__dirname, '../../../target/debug/ulemi');
   const child = spawn(bin, ['serve', '--port', '0', '--db', join(dir, 'test.redb')], {
     stdio: ['ignore', 'ignore', 'pipe'], env: {HOME: dir, PATH: process.env.PATH,
-      CANON_URL: origin, OPENAI_BASE_URL: origin + '/v1', OPENAI_API_KEY: 'fixture', ULEMI_MODEL: 'fixture-model'}
+      OPENAI_BASE_URL: origin + '/v1', OPENAI_API_KEY: 'fixture', ULEMI_MODEL: 'fixture-model'}
   });
   t.after(async () => {
     mock.closeAllConnections();

@@ -3738,3 +3738,111 @@ dialog#drawer::backdrop {
     transform: scale(1.18);
   }
 }
+
+/* Assistant name overflow protection & inline memory drawer */
+.brand { max-width: calc(100% - 132px); min-width: 0; }
+.sidebar-brand { max-width: 100%; min-width: 0; }
+.brand-label, .brand-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1.3; }
+.welcome-title, .phone-welcome h2 { max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
+
+.memory-panel { display: grid; gap: 14px; min-width: 0; }
+.memory-panel > * { min-width: 0; }
+#drawer-body .memory-panel form { gap: 8px; min-width: 0; }
+.memory-panel form label { font-size: 13px; font-weight: 600; color: var(--ink-secondary); }
+.memory-name, .memory-learning {
+  padding: 13px 14px;
+  border-radius: 18px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-xs);
+}
+.memory-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.memory-heading label { min-width: 0; overflow-wrap: anywhere; }
+.memory-heading .quiet { flex: none; min-height: 34px; padding: 0 12px; font-size: 12.5px; color: var(--ink-secondary); }
+.memory-line { display: flex; align-items: flex-end; gap: 8px; min-width: 0; }
+.memory-line > :first-child { flex: 1 1 0; min-width: 0; }
+.memory-line > button { flex: none; min-height: 44px; padding-inline: 16px; }
+#drawer-body .memory-panel :is(input:not([type="checkbox"]), textarea) {
+  min-height: 44px; padding: 10px 13px; font-size: 16px; line-height: 1.4;
+}
+#drawer-body .memory-name input:not([type="checkbox"]) { background-color: var(--bg-canvas); }
+#drawer-body .memory-add textarea:not(:focus) { box-shadow: var(--shadow-xs); }
+#drawer-body .memory-panel .memory-rule textarea { min-height: 76px; }
+#drawer-body .memory-panel :is(input:not([type="checkbox"]), textarea):disabled {
+  background-color: var(--bg-surface-soft); color: var(--ink-muted); cursor: not-allowed; opacity: 0.72;
+}
+.memory-learning {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  min-height: 54px; cursor: pointer; user-select: none;
+}
+.memory-learning > span { min-width: 0; font-size: 14.5px; font-weight: 560; color: var(--ink-primary); overflow-wrap: anywhere; }
+.memory-learning input[role="switch"] {
+  appearance: none; -webkit-appearance: none; position: relative; flex: none;
+  width: 44px; height: 26px; margin: 0; border: 0; border-radius: var(--radius-pill);
+  background: rgba(31, 36, 31, 0.16); cursor: pointer; transition: background-color 0.2s var(--ease);
+}
+.memory-learning input[role="switch"]::after {
+  content: ""; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%;
+  background: var(--bg-surface); box-shadow: 0 1px 3px rgba(31, 36, 31, 0.22); transition: transform 0.2s var(--ease);
+}
+.memory-learning input[role="switch"]:checked { background: var(--pine); }
+.memory-learning input[role="switch"]:checked::after { transform: translateX(18px); }
+.memory-learning input[role="switch"]:focus-visible { outline: 2px solid var(--pine); outline-offset: 2px; }
+.memory-learning input[role="switch"]:disabled { opacity: 0.45; cursor: not-allowed; }
+.memory-learning:has(input:disabled) { cursor: default; }
+.memory-learning:has(input:disabled) > span { color: var(--ink-muted); }
+.memory-add > label { padding-inline: 2px; }
+.memory-feedback { margin: -4px 2px 0; font-size: 13px; line-height: 1.45; color: var(--ink-muted); overflow-wrap: anywhere; }
+.memory-feedback:empty, .memory-list:empty { display: none; }
+.memory-feedback.is-error {
+  margin: 0; padding: 10px 12px; border-radius: 13px;
+  border: 1px solid rgba(182, 72, 56, 0.22); background: var(--bg-danger-soft); color: #8C2F22;
+}
+.memory-list { display: grid; gap: 10px; min-width: 0; }
+.memory-panel .memory-rule { gap: 10px; padding: 13px 14px; min-width: 0; }
+.memory-panel .memory-rule > p {
+  min-width: 0; font-size: 14.5px; line-height: 1.55; color: var(--ink-primary);
+  white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
+}
+.memory-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.memory-actions button { min-height: 36px; padding: 0 13px; font-size: 13px; }
+.memory-delete { color: var(--danger); }
+.memory-delete:hover:not(:disabled) { background: var(--bg-danger-soft); border-color: rgba(182, 72, 56, 0.18); color: var(--danger); }
+.memory-panel .quiet:disabled { color: var(--ink-muted); cursor: not-allowed; opacity: 0.52; }
+
+/* Compact optional disclosures for Ulemi memory panel */
+:is(.memory-persona, .memory-file) { min-width: 0; }
+.memory-persona { margin-top: 4px; padding-top: 2px; border-top: 1px solid var(--border-subtle); }
+.memory-persona:not([open]) { margin-bottom: -6px; }
+.memory-file { padding: 0 14px; border-radius: 16px; border: 1px solid var(--border-subtle); transition: background-color 0.2s var(--ease); }
+.memory-file[open] { padding-bottom: 13px; background: var(--bg-surface); }
+:is(.memory-persona, .memory-file) > summary {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  min-height: 44px; padding: 10px 0; border-radius: 10px; list-style: none; cursor: pointer;
+  font-size: 13.5px; font-weight: 560; line-height: 1.35; color: var(--ink-secondary);
+  user-select: none; overflow-wrap: anywhere; -webkit-tap-highlight-color: transparent;
+}
+.memory-file > summary { margin: 0 -14px; padding: 10px 14px; border-radius: 15px; }
+:is(.memory-persona, .memory-file) > summary::-webkit-details-marker { display: none; }
+:is(.memory-persona, .memory-file) > summary::after {
+  content: ""; flex: none; width: 7px; height: 7px; margin-right: 3px; opacity: 0.65;
+  border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg); transition: transform 0.2s var(--ease);
+}
+:is(.memory-persona, .memory-file)[open] > summary, :is(.memory-persona, .memory-file) > summary:hover { color: var(--ink-primary); }
+:is(.memory-persona, .memory-file)[open] > summary::after { transform: translateY(-2px) rotate(45deg); }
+:is(.memory-persona, .memory-file) :is(summary, pre, button):focus-visible { outline: 2px solid var(--pine); outline-offset: 2px; }
+:is(#drawer-body, body) .memory-persona textarea { display: block; box-sizing: border-box; width: 100%; min-height: 84px; margin-top: 6px; resize: vertical; }
+:is(#drawer-body, body) .memory-persona textarea:not(:disabled) { background-color: var(--bg-canvas); }
+.memory-persona .memory-actions { margin-top: 8px; }
+.memory-persona .memory-actions button, .memory-file .memory-heading .quiet { min-width: 44px; min-height: 44px; padding: 0 14px; }
+.memory-persona .memory-feedback { margin: 8px 2px 0; }
+.memory-persona .memory-feedback.is-error { margin: 8px 0 0; }
+.memory-file .memory-heading { margin-top: 2px; padding-top: 8px; border-top: 1px solid var(--border-subtle); }
+.memory-file .memory-heading > span { min-width: 0; font: 500 12.5px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--ink-muted); overflow-wrap: anywhere; }
+.memory-file pre {
+  margin: 8px 0 0; padding: 11px 12px; max-width: 100%; max-height: min(44vh, 360px); overflow: auto; overscroll-behavior: contain;
+  border-radius: 12px; border: 1px solid var(--border-subtle); background: var(--bg-canvas);
+  font: 13px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--ink-primary);
+  white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; tab-size: 2; user-select: text; -webkit-user-select: text;
+}
