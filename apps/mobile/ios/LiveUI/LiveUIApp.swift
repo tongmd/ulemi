@@ -644,7 +644,19 @@ struct ConnectionView: View {
 
     private var oauthSection: some View {
         VStack(spacing: 10) {
-            HStack(spacing: 12) { Divider(); Text(localText("or", "或")).font(.footnote).foregroundStyle(AppStyle.secondaryInk); Divider() }
+            HStack(spacing: 12) {
+                Rectangle()
+                    .fill(AppStyle.border)
+                    .frame(height: 1)
+                Text(localText("or", "或"))
+                    .font(.footnote)
+                    .foregroundStyle(AppStyle.secondaryInk)
+                    .fixedSize()
+                Rectangle()
+                    .fill(AppStyle.border)
+                    .frame(height: 1)
+            }
+            .padding(.vertical, 2)
             if model.google { providerButton("google", localText("Continue with Google", "使用 Google 继续"), "login-google") }
             if model.github { providerButton("github", localText("Continue with GitHub", "使用 GitHub 继续"), "login-github") }
         }
