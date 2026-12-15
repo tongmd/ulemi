@@ -45,6 +45,14 @@ struct PolicyCheck {
         precondition(LoginFeedback.message(for: AppLoginFailure.credentials).contains(localText("workspace password","工作区密码")))
         precondition(LoginFeedback.message(for: URLError(.notConnectedToInternet)).contains(localText("connection","网络")))
         precondition(!LoginFeedback.message(for: NSError(domain: "secret-url", code: 500)).contains("secret-url"))
+        precondition(EmailCredentials.validPassword(" 夹心🍪abc "))
+        precondition(EmailCredentials.validPassword(String(repeating: "字", count: 128)))
+        precondition(EmailCredentials.validPassword(String(repeating: "e\u{301}", count: 4)))
+        for invalid in ["1234567", "        ", String(repeating: "🍪", count: 129)] {
+            precondition(!EmailCredentials.validPassword(invalid))
+        }
+        precondition(EmailCredentials.validCode("012345"))
+        for invalid in ["12345","1234567","１２３４５６","12a456"] { precondition(!EmailCredentials.validCode(invalid)) }
         let loginCode = try? Connection.loginCode("  um-abcdef2345\n")
         precondition(loginCode == "UM-ABCDEF2345")
         precondition((try? Connection.loginCode("UM-0123456789")) == nil)

@@ -155,32 +155,53 @@ private final class LoginFixture: URLProtocol {
         let url = request.url!
         let secret = request.value(forHTTPHeaderField: "Authorization")
         let token = "ua_" + String(repeating: "a", count: 64)
-        let body: Data
-        let status: Int
+        var body = Data("{\"token\":\"\(token)\"}".utf8)
+        var status = 200
         XCTAssertEqual(url.scheme, "https")
         XCTAssertEqual(url.host, "ulemi.pages.dev")
-        switch url.path {
-        case "/auth/device/exchange":
-            XCTAssertEqual(request.httpMethod, "POST")
+        var fields: [String: Any] = [:]
+        if url.path != "/auth/options", url.path != "/auth/logout" {
             XCTAssertNil(secret)
+            XCTAssertEqual(request.httpMethod, "POST")
             XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Origin"), "https://ulemi.pages.dev")
             var payload = request.httpBody ?? Data()
             if let stream = request.httpBodyStream {
                 stream.open()
                 defer { stream.close() }
-                var buffer = [UInt8](repeating: 0, count: 128)
+                var buffer = [UInt8](repeating: 0, count: 2048)
                 let n = stream.read(&buffer, maxLength: buffer.count)
                 if n > 0 { payload = Data(buffer.prefix(n)) }
             }
-            let fields = try? JSONDecoder().decode([String: String].self, from: payload)
-            XCTAssertEqual(fields, ["code":"UM-ABCDEF2345"])
-            body = Data("{\"token\":\"\(token)\"}".utf8)
-            status = 200
-        case "/api/apps":
+            fields = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any] ?? [:]
+        }
+        switch url.path {
+        case "/auth/options":
             XCTAssertEqual(request.httpMethod, "GET")
-            XCTAssertEqual(secret, "Basic " + Data("stone:SampleAccess94".utf8).base64EncodedString())
-            body = Data("{\"apps\":[]}".utf8)
-            status = 200
+            XCTAssertNil(secret)
+            body = Data(#"{"google":true,"github":false,"email":true}"#.utf8)
+        case "/auth/device/exchange":
+            XCTAssertEqual(fields as? [String: String], ["code":"UM-ABCDEF2345"])
+        case "/auth/owner":
+            XCTAssertEqual(fields["native"] as? Bool, true)
+            XCTAssertEqual(fields["password"] as? String, "SampleAccess94")
+        case "/auth/email/start":
+            XCTAssertEqual(fields["email"] as? String, "test@example.invalid")
+            XCTAssertTrue(["register","reset"].contains(fields["purpose"] as? String ?? ""))
+            XCTAssertNil(fields["password"])
+            body = Data()
+            status = 204
+        case "/auth/email/login", "/auth/email/verify":
+            XCTAssertEqual(fields["native"] as? Bool, true)
+            XCTAssertEqual(fields["password"] as? String, " 夹心🍪abc ")
+            if url.path.hasSuffix("verify") {
+                XCTAssertNil(fields["email"])
+                if fields["code"] as? String == "999999" { status = 409 }
+                else { XCTAssertEqual(fields["code"] as? String, "012345") }
+            } else { XCTAssertEqual(fields["email"] as? String, "test@example.invalid") }
+        case "/auth/mobile/exchange":
+            XCTAssertEqual(fields["code"] as? String, String(repeating: "b", count: 64))
+            XCTAssertTrue(MobileChallenge.isHex64(fields["verifier"] as? String ?? ""))
         case "/auth/logout":
             XCTAssertEqual(request.httpMethod, "POST")
             XCTAssertEqual(secret, "Basic " + Data("stone:\(token)".utf8).base64EncodedString())
@@ -198,10 +219,14 @@ private final class LoginFixture: URLProtocol {
 }
 
 final class DeviceLoginTests: XCTestCase {
-    func testLoginCodeAndPasswordWithLocalTransport() async throws {
+    private func localSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [LoginFixture.self]
-        let session = URLSession(configuration: config)
+        return URLSession(configuration: config, delegate: LoginVerifier(), delegateQueue: nil)
+    }
+
+    func testLoginCodeAndPasswordWithLocalTransport() async throws {
+        let session = localSession()
         defer { session.invalidateAndCancel() }
         XCTAssertEqual(Connection.browserLoginURL.absoluteString, "https://ulemi.pages.dev/login?device=1")
         XCTAssertThrowsError(try Connection.loginCode("UM-0123456789"))
@@ -211,6 +236,49 @@ final class DeviceLoginTests: XCTestCase {
         XCTAssertEqual(guest.password.count, 67)
         try await LoginVerifier.revoke(guest, session: session)
         let owner = try await LoginVerifier.signIn("SampleAccess94", session: session)
-        XCTAssertEqual(owner.password, "SampleAccess94")
+        XCTAssertEqual(owner, guest)
+    }
+
+    func testEmailSignupLoginAndReset() async throws {
+        let session = localSession()
+        defer { session.invalidateAndCancel() }
+        let email = "test@example.invalid", raw = " 夹心🍪abc "
+        let token = try await LoginVerifier.login(email: email, password: raw, session: session)
+        XCTAssertTrue(token.password.hasPrefix("ua_"))
+        for purpose in [EmailPurpose.register, .reset] {
+            try await LoginVerifier.sendCode(to: email, purpose: purpose, session: session)
+            let verified = try await LoginVerifier.verify(code: "012345", password: raw, session: session)
+            XCTAssertEqual(verified, token)
+        }
+        do {
+            _ = try await LoginVerifier.verify(code: "999999", password: raw, session: session)
+            XCTFail("Conflict response accepted")
+        } catch AppLoginFailure.conflict {}
+    }
+
+    func testOAuthHandoff() async throws {
+        let session = localSession()
+        defer { session.invalidateAndCancel() }
+        let options = try await LoginVerifier.options(session: session)
+        XCTAssertTrue(options.google)
+        XCTAssertFalse(options.github)
+        let proof = MobileChallenge()
+        XCTAssertNotEqual(proof.verifier, MobileChallenge().verifier)
+        XCTAssertThrowsError(try proof.url(for: "../"))
+        for provider in ["google", "github"] {
+            let url = try proof.url(for: provider)
+            XCTAssertEqual(url.path, "/auth/" + provider)
+            XCTAssertFalse(url.absoluteString.contains(proof.verifier))
+            let challenge = url.query?.dropFirst("challenge=".count) ?? ""
+            XCTAssertTrue(MobileChallenge.isHex64(String(challenge)))
+        }
+        let code = String(repeating: "b", count: 64)
+        let good = "ulemi://signin?code=\(code)"
+        for bad in ["ulemi://signin?error=1", "ulemi://connect?code=\(code)", good + "&code=\(code)",
+                    good + "#fragment", "ulemi://signin?code=\(code.uppercased())", String(good.dropLast())] {
+            XCTAssertThrowsError(try MobileChallenge.code(from: URL(string: bad)!))
+        }
+        let connected = try await LoginVerifier.exchange(URL(string: good)!, challenge: proof, session: session)
+        XCTAssertTrue(connected.password.hasPrefix("ua_"))
     }
 }

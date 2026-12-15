@@ -87,6 +87,7 @@ test('browser challenges, single-use device codes and durable isolated workspace
   page.setDefaultTimeout(8000);
   await page.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
   await page.goto('/login?device=1');
+  await page.click('#register');
   await page.fill('#email',email);
   await page.click('#email-form button[type=submit]');
   await page.waitForSelector('#code');
@@ -98,6 +99,8 @@ test('browser challenges, single-use device codes and durable isolated workspace
   assert.ok(stolen.status()>=400 && stolen.status()<500);
   assert.equal((await owner.request.get('/api/apps')).status(),401);
   await page.fill('#code',mail.code);
+  const userPassword = randomUUID();
+  await page.fill('#new-password',userPassword);
   await page.click('#verify-form button[type=submit]');
   await page.click('#issue');
   await page.waitForFunction(()=>document.querySelector('#pair-code').textContent.trim());
@@ -105,6 +108,16 @@ test('browser challenges, single-use device codes and durable isolated workspace
   assert.match(code,/^UM-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{10}$/);
   assert.ok((await guest.cookies()).some(cookie=>cookie.name.endsWith('-session') && cookie.httpOnly && cookie.sameSite==='Lax'));
   await page.close();
+  const returning=await context();
+  const signIn=await returning.newPage();
+  await signIn.goto('/login');
+  await signIn.fill('#email',email);
+  await signIn.fill('#login-password',userPassword);
+  await signIn.click('#email-submit');
+  await signIn.waitForURL(origin+'/');
+  assert.equal((await (await returning.request.get('/api/phone')).json()).space,
+    (await (await guest.request.get('/api/phone')).json()).space);
+  await returning.close();
   const exchange=await onceOnly(()=>post(owner,'device/exchange',{code}));
   const {token}=await exchange.json();
   assert.match(token,/^ua_[0-9a-f]{64}$/);

@@ -82,7 +82,7 @@ cargo build --locked --release --bin ulemi
 | --- | --- | --- |
 | Google | `ULEMI_GOOGLE_CLIENT_ID` 和 `ULEMI_GOOGLE_CLIENT_SECRET` | `/auth/google/callback` |
 | GitHub | `ULEMI_GITHUB_CLIENT_ID` 和 `ULEMI_GITHUB_CLIENT_SECRET` | `/auth/github/callback` |
-| 邮箱 | `ULEMI_MAILER` 指向发信程序的绝对路径。程序从标准输入读取一行含 `to` 和 `code` 的 JSON，发信成功后以 0 退出 | 在原浏览器输入六位验证码，五分钟内有效 |
+| 邮箱和密码 | `ULEMI_MAILER` 指向发信程序的绝对路径。程序从标准输入读取一行含 `to` 和 `code` 的 JSON，发信成功后以 0 退出 | 注册或重设密码时，在发起操作的 App 或网页输入六位验证码，五分钟内有效 |
 
 可选的 `ULEMI_SIGNIN_EMAILS` 用逗号分隔允许接收验证码的邮箱。未设置时，发信程序会为所有申请登录的有效地址发信。
 
@@ -196,7 +196,13 @@ export ULEMI_MCP_SERVERS='[{"id":"office","label":"Office","url":"https://mcp.ex
 
 界面根据设备语言、地区和时区选择中文或英文。在菜单的“语言”中可手动选择，或切回“跟随地区”。用户输入的内容保留原文。iPhone 可以直接在 Safari 中打开 [个人工作区](https://ulemi.pages.dev)。
 
-[下载 Android APK](https://ulemi.pages.dev/ulemi.apk)。安装后在浏览器完成登录，生成一次性登录码，三分钟内回到客户端粘贴。也可以直接输入原工作区密码。应用包名为 `dev.ulemi.android`，要求 Android 8.0 及以上版本和可用的系统 WebView。可以在其他应用中分享文本到 Ulemi，编辑后再发送。密码通过 Android Keystore 加密保存，左上角菜单可退出登录。
+用邮箱和密码直接登录。首次使用请点「创建账号」，收到验证码后设置密码。忘记密码时可以通过邮箱重设，重设后其他会话将失效。使用原工作区时可输入工作区密码或三分钟内有效的一次性登录码。
+
+服务端启用 Google 或 GitHub 后，在手机上选择账号，通过系统浏览器授权并自动返回 Ulemi。要使用 Google 云端硬盘或访问 GitHub 仓库，再到「连接」选择相应服务并核对授权范围。断开连接也在这里操作。
+
+登录后可以在「连接」中为当前设备开启面容 ID、触控 ID 或 Android 强生物识别解锁。iOS 钥匙串或 Android Keystore 保护设备会话。重新打开或从后台返回时由系统验证身份。会话过期后需重新登录。
+
+[下载 Android APK](https://ulemi.pages.dev/ulemi.apk)。应用包名为 `dev.ulemi.android`，要求 Android 8.0 及以上版本和可用的系统 WebView。可以在其他应用中分享文本到 Ulemi，编辑后再发送。左上角菜单可退出登录。
 
 在 `apps/mobile/android` 下使用 JDK 17 和 Android SDK 35 运行 `./gradlew assembleDebug assembleRelease lintDebug`。调试包位于 `app/build/outputs/apk/debug/`。发布前用私有签名密钥签名并执行 `apksigner verify`。以后更新需使用同一签名。
 

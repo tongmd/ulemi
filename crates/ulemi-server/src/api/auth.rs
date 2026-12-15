@@ -1,5 +1,6 @@
 //! The public endpoint authenticates before selecting a private workspace.
-//! Only digest keys and opaque workspace IDs are persisted in the account store.
+//! No raw email addresses, passwords or session tokens enter the account store.
+mod password;
 use super::*;
 use axum::{
     extract::DefaultBodyLimit,
@@ -27,10 +28,12 @@ pub(super) struct Authenticated;
 pub(super) struct LinkContext {
     hub: Hub,
     workspace: String,
+    session: String,
 }
 
 struct Link {
     workspace: String,
+    mobile_proof: Option<String>,
     state: State,
     service: String,
     revision: Option<String>,
@@ -57,16 +60,27 @@ struct Pending {
 enum Challenge {
     Email {
         workspace: String,
+        purpose: Option<EmailPurpose>,
         proof: String,
         remaining: u8,
     },
-    Device(String),
+    Device {
+        workspace: String,
+        revision: Option<String>,
+    },
+    Mobile(String),
     Start(Box<Link>),
+    LinkReturn {
+        link: Box<Link>,
+        code: String,
+        verifier: String,
+    },
     OAuth {
         link: Option<Box<Link>>,
         name: String,
         verifier: String,
         next: String,
+        challenge: Option<String>,
     },
 }
 
@@ -201,43 +215,81 @@ impl Accounts {
         Ok(())
     }
     async fn identity(&self, headers: &HeaderMap) -> Api<String> {
+        self.identity_revision(headers).await.map(|(id, _)| id)
+    }
+    async fn identity_revision(&self, headers: &HeaderMap) -> Api<(String, Option<String>)> {
         let token = self.credential(headers).ok_or_else(denied)?;
         if headers.contains_key(header::AUTHORIZATION)
             && !(token.len() == 67 && token.starts_with("ua_"))
         {
             self.check_owner(headers, &token).await?;
-            return Ok(OWNER.into());
+            return Ok((OWNER.into(), None));
         }
         if token.len() != 67 || !token.starts_with("ua_") {
             return Err(denied());
         }
-        self.registry
-            .snapshot()
+        let snapshot = self.registry.snapshot();
+        let session = snapshot
             .get(Table::Accounts, &session_key(&token))
             .filter(|v| v["expires"].as_u64().is_some_and(|exp| exp > seconds()))
-            .and_then(|v| v["id"].as_str())
-            .map(str::to_owned)
-            .ok_or_else(denied)
+            .ok_or_else(denied)?;
+        let id = session["id"].as_str().ok_or_else(denied)?;
+        let revision = password::revision(snapshot.get(Table::Accounts, &password::key(id)));
+        if session["revision"].as_str() != revision {
+            return Err(denied());
+        }
+        Ok((id.to_owned(), revision.map(str::to_owned)))
     }
     async fn issue(&self, id: &str) -> Api<String> {
+        self.issue_checked(id, None, None).await
+    }
+    // Compare against the same record that was authenticated, even after
+    // waiting for a password hash. Reset and session rotation commit together.
+    async fn issue_checked(
+        &self,
+        id: &str,
+        expected: Option<Value>,
+        replacement: Option<Value>,
+    ) -> Api<String> {
         let token = format!("ua_{}", random());
         let key = session_key(&token);
+        let credential = password::key(id);
+        let revision = password::revision(replacement.as_ref().or(expected.as_ref()));
+        let session = json!({"id":id,"expires":seconds()+LIFETIME,"revision":revision});
+        let mut changes = vec![Change(Table::Accounts, key.clone(), Some(session))];
+        if let Some(record) = replacement {
+            changes.push(Change(Table::Accounts, credential.clone(), Some(record)));
+        }
         self.registry
             .write(Mutation {
-                guards: vec![Guard::Missing(Table::Accounts, key.clone())],
-                changes: vec![Change(
-                    Table::Accounts,
-                    key,
-                    Some(json!({"id":id,"expires":seconds()+LIFETIME})),
-                )],
+                guards: vec![
+                    Guard::Missing(Table::Accounts, key),
+                    Guard::Expected(Table::Accounts, credential, expected),
+                ],
+                changes,
                 ..Default::default()
             })
-            .await?;
+            .await
+            .map_err(|e| match e {
+                Error::Conflict => denied(),
+                other => other.into(),
+            })?;
         Ok(token)
     }
     async fn login(&self, workspace: &str, response: Response) -> Api<Response> {
         let token = self.issue(workspace).await?;
         Ok(self.set(response, "session", &token, LIFETIME))
+    }
+    fn email_response(&self, token: String, native: bool) -> Response {
+        if native {
+            return Json(json!({"token":token})).into_response();
+        }
+        self.set(
+            StatusCode::NO_CONTENT.into_response(),
+            "session",
+            &token,
+            LIFETIME,
+        )
     }
     fn cell(&self, id: &str) -> Arc<OnceCell<Router>> {
         if let Some(cell) = self.spaces.read().unwrap().get(id) {
@@ -416,6 +468,9 @@ pub async fn service(state: State, db: &FilePath) -> Result<Router, StartupError
         .route("/auth/logout", post(logout))
         .route("/auth/email/start", post(email_start))
         .route("/auth/email/verify", post(email_verify))
+        .route("/auth/email/login", post(password::login))
+        .route("/auth/mobile/exchange", post(mobile_exchange))
+        .route("/api/connections/{service}/complete", post(complete_link))
         .route("/auth/device", post(pair))
         .route("/auth/device/exchange", post(exchange))
         .route("/auth/link/{ticket}", get(begin_link))
@@ -504,9 +559,11 @@ async fn dispatch(Extract(h): Extract<Hub>, mut req: Request) -> Api<Response> {
     let app = h.workspace(&id).await?;
     req.extensions_mut().insert(Authenticated);
     if req.uri().path().ends_with("/authorize") {
+        let session = digest(&h.credential(req.headers()).ok_or_else(denied)?);
         req.extensions_mut().insert(LinkContext {
             hub: h,
             workspace: id,
+            session,
         });
     }
     req.headers_mut().remove(header::AUTHORIZATION);
@@ -526,6 +583,8 @@ async fn options(Extract(h): Extract<Hub>, headers: HeaderMap) -> Json<Value> {
 #[derive(Deserialize)]
 struct Password {
     password: String,
+    #[serde(default)]
+    native: bool,
 }
 async fn owner(
     Extract(h): Extract<Hub>,
@@ -533,6 +592,9 @@ async fn owner(
     Json(input): Json<Password>,
 ) -> Api<Response> {
     h.check_owner(&headers, &input.password).await?;
+    if input.native {
+        return Ok(Json(json!({"token": h.issue(OWNER).await?})).into_response());
+    }
     h.login(OWNER, StatusCode::NO_CONTENT.into_response()).await
 }
 
@@ -560,7 +622,7 @@ struct Code {
 }
 
 async fn pair(Extract(h): Extract<Hub>, headers: HeaderMap) -> Api<Json<Value>> {
-    let id = h.identity(&headers).await?;
+    let (id, revision) = h.identity_revision(&headers).await?;
     let mut pending = h.pending.lock().await;
     pending.limit(format!("pair/{id}"), 10, 60)?;
     const ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -572,8 +634,15 @@ async fn pair(Extract(h): Extract<Hub>, headers: HeaderMap) -> Api<Json<Value>> 
         .collect();
     pending
         .challenges
-        .retain(|_, (_, c)| !matches!(c,Challenge::Device(who) if who==&id));
-    pending.add(digest(&code), Challenge::Device(id), 180)?;
+        .retain(|_, (_, c)| !matches!(c,Challenge::Device{workspace,..} if workspace==&id));
+    pending.add(
+        digest(&code),
+        Challenge::Device {
+            workspace: id,
+            revision,
+        },
+        180,
+    )?;
     Ok(Json(json!({"code":code})))
 }
 
@@ -588,16 +657,34 @@ async fn exchange(
     if !code.starts_with("UM-") || code.len() != 13 {
         return Err(denied());
     }
-    let Challenge::Device(id) = pending.take(&digest(&code))? else {
+    let Challenge::Device {
+        workspace,
+        revision,
+    } = pending.take(&digest(&code))?
+    else {
         return Err(denied());
     };
     drop(pending);
-    Ok(Json(json!({"token":h.issue(&id).await?})))
+    let credential = password::record(&h, &workspace);
+    if password::revision(credential.as_ref()) != revision.as_deref() {
+        return Err(denied());
+    }
+    Ok(Json(
+        json!({"token":h.issue_checked(&workspace,credential,None).await?}),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum EmailPurpose {
+    Register,
+    Reset,
 }
 
 #[derive(Deserialize)]
 struct Address {
     email: String,
+    purpose: Option<EmailPurpose>,
 }
 
 fn valid_address(value: &str) -> bool {
@@ -703,6 +790,7 @@ async fn email_start(
         digest(&browser),
         Challenge::Email {
             workspace,
+            purpose: input.purpose,
             proof: digest(&format!("{browser}:{digits}")),
             remaining: 5,
         },
@@ -716,18 +804,32 @@ async fn email_start(
     ))
 }
 
+#[derive(Deserialize)]
+struct VerifyEmail {
+    code: String,
+    password: Option<String>,
+    #[serde(default)]
+    native: bool,
+}
+
 async fn email_verify(
     Extract(h): Extract<Hub>,
     headers: HeaderMap,
-    Json(input): Json<Code>,
+    Json(input): Json<VerifyEmail>,
 ) -> Api<Response> {
+    if let Some(value) = &input.password {
+        password::validate(value)?;
+    }
     let browser = h.cookie(&headers, "email").ok_or_else(denied)?;
     let key = digest(browser);
     let mut pending = h.pending.lock().await;
     let Some((
         end,
         Challenge::Email {
-            proof, remaining, ..
+            proof,
+            remaining,
+            purpose,
+            ..
         },
     )) = pending.challenges.get_mut(&key)
     else {
@@ -736,18 +838,54 @@ async fn email_verify(
     if *end <= seconds() || *remaining == 0 {
         return Err(denied());
     }
-    *remaining -= 1;
+    if purpose.is_some() != input.password.is_some() {
+        return Err(Fault::bad("Password does not match verification purpose"));
+    }
     if !equal(&digest(&format!("{browser}:{}", input.code)), proof) {
+        *remaining -= 1;
         return Err(denied());
     }
-    let Challenge::Email { workspace, .. } = pending.take(&key)? else {
+    // Do not burn a valid code when the password workers are busy.
+    let reset = input
+        .password
+        .map(|value| password::reserve().map(|slot| (value, slot)))
+        .transpose()?;
+    let Challenge::Email {
+        workspace, purpose, ..
+    } = pending.take(&key)?
+    else {
         return Err(denied());
     };
     drop(pending);
-    let response = h
-        .login(&workspace, StatusCode::NO_CONTENT.into_response())
-        .await?;
-    Ok(h.set(response, "email", "", 0))
+    let expected = password::record(&h, &workspace);
+    // Reveal registration state only after checking the email code. A verified
+    // OTP-only account may set its first password without losing its workspace.
+    match purpose {
+        Some(EmailPurpose::Register) if password::revision(expected.as_ref()).is_some() => {
+            return Err(Fault(
+                StatusCode::CONFLICT,
+                "Account already has a password".into(),
+            ));
+        }
+        Some(EmailPurpose::Reset)
+            if expected.is_none() && !h.spaces.read().unwrap().contains_key(&workspace) =>
+        {
+            return Err(Fault(StatusCode::CONFLICT, "No account to reset".into()));
+        }
+        _ => {}
+    }
+    let replacement = match reset {
+        Some((value, slot)) => Some(password::create(value, slot).await?),
+        None if expected.is_none() => Some(json!({"verified":true})),
+        None => None,
+    };
+    let token = h.issue_checked(&workspace, expected, replacement).await?;
+    let response = h.email_response(token, input.native);
+    Ok(if input.native {
+        response
+    } else {
+        h.set(response, "email", "", 0)
+    })
 }
 
 #[derive(Deserialize, Default)]
@@ -756,22 +894,26 @@ struct OAuthQuery {
     next: String,
     state: String,
     code: String,
+    challenge: Option<String>,
 }
 
-// Native apps launch the system browser with a single-use handoff, never a
-// session token. The same workspace must be signed in at start AND callback.
+// Browser links verify the workspace at start and callback. Native links
+// can finish only in the initiating app session, even if Safari is signed
+// into a different workspace. The browser never receives an app session.
 impl LinkContext {
     pub(super) async fn issue(
         self,
         state: State,
         service: String,
         revision: Option<String>,
+        mobile: bool,
     ) -> Api<Json<Value>> {
         let ticket = random();
         let mut pending = self.hub.pending.lock().await;
         pending.limit(format!("links/{}", self.workspace), 30, 60)?;
         let link = Link {
             workspace: self.workspace,
+            mobile_proof: mobile.then(|| digest(&format!("{}:{ticket}", self.session))),
             state,
             service,
             revision,
@@ -792,18 +934,29 @@ async fn begin_link(
     Extract(h): Extract<Hub>,
     headers: HeaderMap,
     Path(ticket): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> Api<Response> {
     let path = format!("/auth/link/{ticket}");
     if !link_path(&path) {
         return Err(Fault::missing());
     }
-    let Ok(workspace) = h.identity(&headers).await else {
-        return Ok(Redirect::to(&format!("/login?next={path}")).into_response());
+    let mobile = params.get("mobile").is_some_and(|v| v == "1");
+    let workspace = if mobile {
+        None
+    } else {
+        let Ok(id) = h.identity(&headers).await else {
+            return Ok(Redirect::to(&format!("/login?next={path}")).into_response());
+        };
+        Some(id)
     };
     let mut pending = h.pending.lock().await;
     let key = digest(&ticket);
-    if !matches!(pending.challenges.get(&key),Some((_,Challenge::Start(l))) if l.workspace==workspace)
+    if !matches!(pending.challenges.get(&key),Some((_,Challenge::Start(l)))
+        if l.mobile_proof.is_some() == mobile && workspace.as_ref().is_none_or(|w| w == &l.workspace))
     {
+        if mobile {
+            return Ok(Redirect::to("ulemi://connect?error=1").into_response());
+        }
         return Ok(Redirect::to("/?connected=error").into_response());
     }
     let Challenge::Start(link) = pending.take(&key)? else {
@@ -821,6 +974,7 @@ async fn begin_link(
             verifier,
             next: "/".into(),
             link: Some(link),
+            challenge: None,
         },
         600,
     )?;
@@ -833,6 +987,13 @@ async fn authorize(
     Path(name): Path<String>,
     Query(params): Query<OAuthQuery>,
 ) -> Api<Response> {
+    if params
+        .challenge
+        .as_deref()
+        .is_some_and(|value| !mobile_hex(value))
+    {
+        return Err(Fault::bad("Invalid mobile challenge"));
+    }
     let next =
         if params.next == "/login?device=1" || cell_link(&params.next) || link_path(&params.next) {
             params.next
@@ -852,6 +1013,7 @@ async fn authorize(
             name,
             verifier,
             next,
+            challenge: params.challenge,
         },
         600,
     )?;
@@ -871,11 +1033,30 @@ async fn callback(
         name,
         verifier,
         next,
+        challenge,
     }) = h.pending.lock().await.take(&key)
     else {
         return Ok(Redirect::to("/login?error=1").into_response());
     };
     if let Some(link) = link {
+        if let Some(proof) = &link.mobile_proof {
+            let mut location = "ulemi://connect?error=1".to_owned();
+            if !params.code.is_empty() && params.code.len() <= 2048 {
+                let handoff = random();
+                let key = link_key(&link.workspace, &link.service, proof, &handoff);
+                h.pending.lock().await.add(
+                    key,
+                    Challenge::LinkReturn {
+                        link,
+                        code: params.code,
+                        verifier,
+                    },
+                    90,
+                )?;
+                location = format!("ulemi://connect?code={handoff}");
+            }
+            return Ok(h.set(Redirect::to(&location).into_response(), "oauth", "", 0));
+        }
         let result = async {
             if h.identity(&headers).await? != link.workspace {
                 return Err(denied());
@@ -897,6 +1078,26 @@ async fn callback(
         return Ok(h.set(response, "oauth", "", 0));
     }
     let result = oauth::finish(&name, &h.origin, &params.code, &verifier).await;
+    if let Some(challenge) = challenge {
+        let mut location = "ulemi://signin?error=1".to_owned();
+        if let Ok(subject) = result {
+            let code = random();
+            let workspace = digest(&format!("{name}:{subject}"));
+            if h.pending
+                .lock()
+                .await
+                .add(
+                    mobile_key(&code, &challenge),
+                    Challenge::Mobile(workspace),
+                    90,
+                )
+                .is_ok()
+            {
+                location = format!("ulemi://signin?code={code}");
+            }
+        }
+        return Ok(h.set(Redirect::to(&location).into_response(), "oauth", "", 0));
+    }
     let response = match result {
         Ok(subject) => {
             h.login(
@@ -913,4 +1114,83 @@ async fn callback(
         .into_response(),
     };
     Ok(h.set(response, "oauth", "", 0))
+}
+
+#[derive(Deserialize)]
+struct CompleteLink {
+    ticket: String,
+    code: String,
+}
+
+fn link_key(workspace: &str, service: &str, proof: &str, code: &str) -> String {
+    digest(&format!("link:{workspace}:{service}:{proof}:{code}"))
+}
+
+async fn complete_link(
+    Extract(h): Extract<Hub>,
+    headers: HeaderMap,
+    Path(service): Path<String>,
+    Json(input): Json<CompleteLink>,
+) -> Api<StatusCode> {
+    let workspace = h.identity(&headers).await?;
+    if !mobile_hex(&input.ticket)
+        || !mobile_hex(&input.code)
+        || oauth::for_service(&service).is_none()
+    {
+        return Err(denied());
+    }
+    let session = digest(&h.credential(&headers).ok_or_else(denied)?);
+    let proof = digest(&format!("{session}:{}", input.ticket));
+    let key = link_key(&workspace, &service, &proof, &input.code);
+    let Challenge::LinkReturn {
+        link,
+        code,
+        verifier,
+    } = h.pending.lock().await.take(&key)?
+    else {
+        return Err(denied());
+    };
+    let record = oauth::finish_link(&service, &h.origin, &code, &verifier).await?;
+    if h.identity(&headers).await? != link.workspace {
+        return Err(denied());
+    }
+    connections::linked(&link.state, &service, link.revision, record).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn mobile_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+// The browser receives only a one-use code, bound to the initiating app's
+// verifier. A different verifier cannot consume the legitimate handoff.
+fn mobile_key(code: &str, challenge: &str) -> String {
+    digest(&format!("mobile:{code}:{challenge}"))
+}
+
+#[derive(Deserialize)]
+struct MobileExchange {
+    code: String,
+    verifier: String,
+}
+
+async fn mobile_exchange(
+    Extract(h): Extract<Hub>,
+    headers: HeaderMap,
+    Json(input): Json<MobileExchange>,
+) -> Api<Json<Value>> {
+    let mut pending = h.pending.lock().await;
+    pending.limit(ip_limit(&headers, "mobile"), 30, 60)?;
+    if !mobile_hex(&input.code) || !mobile_hex(&input.verifier) {
+        return Err(denied());
+    }
+    let key = mobile_key(&input.code, &digest(&input.verifier));
+    let Challenge::Mobile(workspace) = pending.take(&key)? else {
+        return Err(denied());
+    };
+    drop(pending);
+    Ok(Json(json!({"token": h.issue(&workspace).await?})))
 }

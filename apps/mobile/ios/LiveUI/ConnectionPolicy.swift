@@ -98,7 +98,21 @@ struct LoginAttempt {
     func isCurrent(_ ticket: UUID) -> Bool { current == ticket }
 }
 
-enum AppLoginFailure: Error { case code, credentials, unavailable }
+enum LoginStep { case login, register, reset, verify, workspace }
+
+enum EmailPurpose: String { case register, reset }
+
+enum EmailCredentials {
+    static func validPassword(_ value: String) -> Bool {
+        (8...128).contains(value.unicodeScalars.count) && !value.allSatisfy(\.isWhitespace)
+    }
+
+    static func validCode(_ code: String) -> Bool {
+        code.utf8.count == 6 && code.utf8.allSatisfy { (48...57).contains($0) }
+    }
+}
+
+enum AppLoginFailure: Error { case code, credentials, email, otp, send, conflict, provider, limited, unavailable }
 
 enum LoginFeedback {
     static func message(for error: Error) -> String {
@@ -106,6 +120,12 @@ enum LoginFeedback {
             switch failure {
             case .code: return localText("Invalid or used login code. Get a new code and try again.", "登录码无效或已用过，请重新获取")
             case .credentials: return localText("Check your workspace password, then try again.", "请检查工作区密码后重试。")
+            case .email: return localText("Check your email and password or reset your password.", "请检查邮箱和密码，或重置密码。")
+            case .otp: return localText("Check the code or request a new one.", "请检查验证码，或重新获取。")
+            case .send: return localText("Could not send a code. Check your email address and try again.", "验证码发送失败，请检查邮箱后重试。")
+            case .conflict: return localText("Check your email and try again.", "请检查邮箱后重试。")
+            case .provider: return localText("Sign-in didn't finish. Try again or use email.", "登录未完成，请重试或使用邮箱登录。")
+            case .limited: return localText("Too many attempts. Wait a minute and try again.", "操作过于频繁，请稍后重试。")
             case .unavailable: return localText("Unable to sign in right now. Please try again.", "暂时无法登录，请稍后重试。")
             }
         }

@@ -323,6 +323,8 @@ async fn replace(state: &State, id: &str, old: Option<Value>, next: Option<Value
 #[derive(Deserialize)]
 pub(super) struct Authorize {
     expected: String,
+    #[serde(default)]
+    mobile: bool,
 }
 
 pub(super) async fn authorize(
@@ -342,7 +344,7 @@ pub(super) async fn authorize(
     context
         .ok_or_else(Fault::missing)?
         .0
-        .issue(state, id, revision)
+        .issue(state, id, revision, req.mobile)
         .await
 }
 

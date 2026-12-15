@@ -32,7 +32,7 @@
     <!-- Calm warm ink hierarchy -->
     <color name="ulemi_ink_primary">#1F241F</color>
     <color name="ulemi_ink_secondary">#5F665E</color>
-    <color name="ulemi_ink_hint">#8E938B</color>
+    <color name="ulemi_ink_hint">#7C827A</color>
     <color name="ulemi_icon_muted">#747C73</color>
 
     <!-- Signature Ulemi botanical pine primary action -->
@@ -57,4 +57,14 @@
     <color name="ulemi_error_surface">#FCF1EE</color>
     <color name="ulemi_error_stroke">#EED2CA</color>
     <color name="ulemi_error_ink">#9B3F33</color>
+
+    <!-- Provider, link, and subdued auth actions -->
+    <color name="ulemi_provider_surface">#FCFBF8</color>
+    <color name="ulemi_provider_surface_pressed">#F2EFE7</color>
+    <color name="ulemi_provider_surface_disabled">#F4F2EC</color>
+    <color name="ulemi_provider_stroke">#DFDAD0</color>
+    <color name="ulemi_provider_stroke_pressed">#D3CDC1</color>
+    <color name="ulemi_link_pressed">#122D5A43</color>
+    <color name="ulemi_subdued_pressed">#F3F0E7</color>
+    <color name="ulemi_subdued_ripple">#145F665E</color>
 </resources>

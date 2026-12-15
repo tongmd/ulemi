@@ -360,8 +360,14 @@ test('account tools require opt-in, isolate private reads, and execute approved 
 async function checkPhone(page,origin,send,drawer){
   await page.addInitScript(()=>{
     window.calls=[];
-    const postMessage=async({id,action})=>{
-      const data={status:{calendar:'granted',contacts:'granted'},'calendar.list':[],'contacts.find':[],
+    const status={calendar:'granted',contacts:'granted',biometricAvailable:true,biometricEnabled:false,biometricName:'Face ID'};
+    const postMessage=async({id,action,args})=>{
+      if(action==='biometric'){
+        calls.push(args.enabled);
+        status.biometricEnabled=args.enabled;
+        return {phone:id,ok:true,data:status};
+      }
+      const data={status,'calendar.list':[],'contacts.find':[],
         sms:{status:'sent'},'calendar.add':{id:'saved'}};
       if(action==='calendar.add'||action==='sms')calls.push(action);
       return {phone:id,ok:action in data,data:data[action]};
@@ -394,4 +400,16 @@ async function checkPhone(page,origin,send,drawer){
   await drawer.getByText(/已加入日历/).waitFor();
   assert.match(await drawer.innerText(),/短信已发送/);
   assert.deepEqual(await page.evaluate(()=>calls),['sms','calendar.add']);
+  await page.click('#close-drawer');
+  await page.click('#menu');
+  await page.click('#connections');
+  const toggle=drawer.locator('#biometric-toggle');
+  await toggle.waitFor();
+  assert.equal(await toggle.getAttribute('aria-pressed'),'false');
+  assert.match(await toggle.getAttribute('aria-label'),/Face ID/);
+  await toggle.click();
+  await drawer.locator('#biometric-toggle[aria-pressed=true]').waitFor();
+  await toggle.click();
+  await drawer.locator('#biometric-toggle[aria-pressed=false]').waitFor();
+  assert.deepEqual(await page.evaluate(()=>calls),['sms','calendar.add',true,false]);
 }

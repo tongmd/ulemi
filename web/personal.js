@@ -212,7 +212,7 @@ async function phoneRequest(action,args={}){
   else{
     if(!nativePhone || !phonePort)throw new Error(tr('请在手机里重新打开 Ulemi。','Reopen Ulemi on your phone.'));
     result=await new Promise((resolve,reject)=>{
-      const timer=setTimeout(()=>{phoneRequests.delete(id);reject(new Error(tr('未收到手机回执，请先检查操作结果。','No response. Check your phone before trying again.')));},120000);
+      const timer=setTimeout(()=>{phoneRequests.delete(id);reject(new Error(tr('未收到手机回执，请先检查操作结果。','No response. Check your phone before trying again.')));},action==='linkAccount'?600000:120000);
       phoneRequests.set(id,res=>{clearTimeout(timer);phoneRequests.delete(id);resolve(res);});
       phonePort.postMessage(JSON.stringify({id,action,args}));
     });
@@ -319,6 +319,18 @@ async function connectionsDrawer(){
   loading.remove();loadDevice(info);
   if (nativePhone){
     const local=group(rowItem(tr('这台手机','This phone'),deviceGrants.key?tr('查看或撤销权限','Review or revoke access'):t('navPhone'),()=>phoneDetails(status)));
+    if(status?.biometricAvailable || status?.biometricEnabled){
+      const name=status.biometricName || tr('生物识别','biometrics');
+      const enabled=status.biometricEnabled;
+      const toggle=actionButton(enabled?tr('关闭','Turn off'):tr('开启','Enable'),async()=>{
+        await phoneRequest('biometric',{enabled:!enabled});
+        if(drawerMode==='connections')await connectionsDrawer();
+      });
+      toggle.id='biometric-toggle';
+      toggle.setAttribute('aria-pressed',String(enabled));
+      toggle.setAttribute('aria-label',tr(name+'解锁','Unlock with '+name));
+      local.append(rowItem(tr(name+'解锁','Unlock with '+name),tr('仅限这台手机','On this phone only'),null,toggle));
+    }
     if (iosPhone)local.append(rowItem(tr('设备与传感器','Devices & sensors'),'',()=>phoneRequest('devices')),
       rowItem(tr('图片工具','Image tools'),'',()=>phoneRequest('images')));
     body.append(local);
@@ -332,7 +344,7 @@ async function connectionsDrawer(){
   const on=group(),off=group();
   for(const r of services){
     if(!r.account&&!r.available?.length&&!r.oauth)continue;
-    (r.account?on:off).append(rowItem(t('service_'+r.id),r.account,()=>serviceDetail(r,false)));
+    (r.account?on:off).append(rowItem(t('service_'+r.id),r.account,()=>serviceDetail(r,false,status?.nativeLink)));
   }
   for(const r of servers){
     if(r.local)continue;
@@ -344,7 +356,7 @@ async function connectionsDrawer(){
   if(off.childElementCount)body.append(element('h3','',tr('可用','Available')),off);
   if(!body.childElementCount)body.append(element('p','',t('connectionEmpty')));
 }
-function serviceDetail(r,external){
+function serviceDetail(r,external,nativeLink){
   const body=titled(external?r.label:t('service_'+r.id)),linked=external?r.enabled:!!r.account;
   body.append(goConnections());
   const endpoint=(external?'/api/mcp/':'/api/connections/')+encodeURIComponent(r.id);
@@ -380,10 +392,15 @@ function serviceDetail(r,external){
       body.append(element('p','',r.oauth==='github'?tr('GitHub 会请求仓库读写权限。发布内容需要单独确认。','GitHub requests repository access. Publishing requires separate confirmation.'):
         tr('在 Google 核对当前服务需要的权限。','Review permissions for this service with Google.')));
       body.append(actionButton(tr('登录并连接','Sign in to connect'),async()=>{
-        const {url}=await api(endpoint+'/authorize','POST',{expected:''});
+        const {url}=await api(endpoint+'/authorize','POST',{expected:'',mobile:!!nativeLink});
         const target=new URL(url,location.origin);
         if(target.origin!==location.origin||!/^\/auth\/link\/[a-f0-9]{64}$/.test(target.pathname))throw new Error(t('failed'));
-        if(nativePhone)await phoneRequest(iosPhone?'openSafari':'openBrowser',{path:target.pathname});
+        if(nativeLink){
+          const {code}=await phoneRequest('linkAccount',{path:target.pathname});
+          if(!code)return;
+          await api(endpoint+'/complete','POST',{code,ticket:target.pathname.split('/').pop()});
+          if(body.isConnected && $('#drawer').open)await connectionsDrawer();
+        }else if(nativePhone)await phoneRequest(iosPhone?'openSafari':'openBrowser',{path:target.pathname});
         else location.assign(target);
       },'primary'));
     }

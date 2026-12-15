@@ -191,11 +191,38 @@ final class PhoneBridge: NSObject, WKScriptMessageHandlerWithReply, WKScriptMess
         }
     }
 
+    private var deviceStatus: [String: Any] {
+        var status = PhoneAccess.status()
+        status["nativeLink"] = true
+        status.merge(model.biometricStatus) { _, new in new }
+        return status
+    }
+
     private func handle(_ action: String, _ args: [String: Any]) async throws -> Any {
-        if action == "status" { return PhoneAccess.status() }
+        if action == "status" { return deviceStatus }
         guard let webView = model.webView, let window = webView.window,
               window.windowScene?.activationState == .foregroundActive else { throw PhoneIssue.unavailable }
         switch action {
+        case "biometric", "linkAccount":
+            guard !connecting else { throw PhoneIssue.busy }
+            guard let tap = gesture, tap.duration(to: .now) < .seconds(5) else { throw PhoneIssue.permission }
+            gesture = nil
+            connecting = true
+            defer { if !Task.isCancelled { connecting = false } }
+            if action == "biometric" {
+                guard let value = args["enabled"] as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID()
+                else { throw PhoneIssue.badRequest }
+                try await model.setBiometric(value.boolValue)
+                return deviceStatus
+            }
+            let path = try PhonePolicy.text(args, "path", max: 128)
+            guard path.hasPrefix("/auth/link/"), let target = PhonePolicy.externalLink(path),
+                  let url = URL(string: target.absoluteString + "?mobile=1") else { throw PhoneIssue.badRequest }
+            let callback = try await SystemAuthSession().open(url)
+            if callback.absoluteString == "ulemi://connect?error=1" { return ["cancelled": true] }
+            guard callback.absoluteString.range(of: #"\Aulemi://connect\?code=[a-f0-9]{64}\z"#, options: .regularExpression) != nil
+            else { throw PhoneIssue.badRequest }
+            return ["code": String(callback.absoluteString.suffix(64))]
         case "connect":
             guard let scopes = args["scopes"] as? [String], !scopes.isEmpty, scopes.count <= 3,
                   scopes.allSatisfy({ ["calendar", "contacts", "reminders"].contains($0) })
@@ -210,7 +237,7 @@ final class PhoneBridge: NSObject, WKScriptMessageHandlerWithReply, WKScriptMess
                 guard model.connection == connection, model.webView === webView else { throw PhoneIssue.permission }
                 await PhoneAccess.request(scope)
             }
-            return PhoneAccess.status()
+            return deviceStatus
         case "contacts.find":
             let name = try PhonePolicy.text(args, "name", max: 80)
             guard name.contains(where: { $0.isLetter || $0.isNumber }) else { throw PhoneIssue.badRequest }

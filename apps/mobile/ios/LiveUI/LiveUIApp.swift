@@ -1,5 +1,6 @@
 import SwiftUI
 import WebKit
+import LocalAuthentication
 
 @main
 @MainActor
@@ -10,7 +11,111 @@ struct LiveUIApp: App {
 
 @MainActor
 final class BrowserModel: ObservableObject {
-    @Published var connection = CredentialStore.loadForApp()
+    @Published var connection: Connection?
+    @Published private(set) var biometricEnabled = CredentialStore.protected
+    @Published private var context: LAContext?
+    private var cover: UIView?
+    var locked: Bool { biometricEnabled && connection == nil }
+    var unlocking: Bool { context != nil }
+
+    init() {
+        if !biometricEnabled { connection = CredentialStore.loadForApp() }
+    }
+
+    var biometricName: String? {
+        let check = LAContext()
+        guard check.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil) else { return nil }
+        switch check.biometryType {
+        case .faceID: return localText("Face ID", "面容 ID")
+        case .touchID: return localText("Touch ID", "触控 ID")
+        default: return nil
+        }
+    }
+
+    var biometricStatus: [String: Any] {
+        let name = biometricName
+        var result: [String: Any] = ["biometricAvailable":name != nil, "biometricEnabled":biometricEnabled]
+        result["biometricName"] = name
+        return result
+    }
+
+    private func authenticate(_ prompt: String, then action: (LAContext) throws -> Void) async throws {
+        guard context == nil, UIApplication.shared.applicationState == .active else { throw CancellationError() }
+        let check = LAContext()
+        check.localizedFallbackTitle = ""
+        context = check
+        defer {
+            check.invalidate()
+            if context === check { context = nil }
+        }
+        guard try await check.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: prompt),
+              context === check, !Task.isCancelled, UIApplication.shared.applicationState != .background
+        else { throw CancellationError() }
+        check.interactionNotAllowed = true
+        try action(check)
+    }
+
+    func setBiometric(_ enabled: Bool) async throws {
+        guard let current = connection, authenticated, workspaceReady else { throw AppLoginFailure.unavailable }
+        guard enabled != biometricEnabled else { return }
+        let reason = enabled ? localText("Require authentication to open Ulemi", "打开 Ulemi 时验证身份")
+                             : localText("Turn off the Ulemi app lock", "关闭 Ulemi 应用锁")
+        try await authenticate(reason) { check in
+            guard current == connection, authenticated, workspaceReady else { throw CancellationError() }
+            try CredentialStore.setProtection(enabled, for: current, context: check)
+            biometricEnabled = enabled
+        }
+    }
+
+    func unlock() {
+        guard locked, !unlocking else { return }
+        message = nil
+        Task {
+            do {
+                guard locked else { return }
+                try await authenticate(localText("Unlock Ulemi", "解锁 Ulemi")) { check in
+                    guard locked, let saved = CredentialStore.loadForApp(context: check) else {
+                        throw CredentialStore.StoreError.failed
+                    }
+                    connection = saved
+                }
+            } catch {
+                guard locked, !(error is CancellationError), (error as? LAError)?.code != .userCancel,
+                      (error as? LAError)?.code != .appCancel else { return }
+                message = localText("Couldn't unlock. Try again or sign in again.", "解锁失败，请重试或重新登录。")
+            }
+        }
+    }
+
+    func cancelUnlock() {
+        context?.invalidate()
+        context = nil
+    }
+
+    func protectScene(_ phase: ScenePhase) {
+        if phase == .active {
+            cover?.removeFromSuperview()
+            cover = nil
+            return
+        }
+        // Hide the workspace and presented native sheets from the app switcher.
+        if biometricEnabled, cover == nil,
+           let window = webView?.window ?? UIApplication.shared.connectedScenes
+            .compactMap({ ($0 as? UIWindowScene)?.keyWindow }).first {
+            let shield = UIView(frame: window.bounds)
+            shield.backgroundColor = UIColor(AppStyle.background)
+            shield.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            shield.accessibilityViewIsModal = true
+            window.addSubview(shield)
+            cover = shield
+        }
+        guard phase == .background else { return }
+        cancelUnlock()
+        guard biometricEnabled, connection != nil else { return }
+        closeWorkspace()
+        message = nil
+    }
+
     @Published var message: String?
     @Published var imageTools = false
     @Published var devices = false
@@ -46,8 +151,9 @@ final class BrowserModel: ObservableObject {
         try? FileManager.default.removeItem(at: FileManager.default.temporaryDirectory.appendingPathComponent("LiveUI-Downloads"))
     }
     func signOut() {
-        guard let current = connection else { return }
+        let current = connection
         disconnect()
+        guard let current else { return }
         Task {
             do { try await LoginVerifier.revoke(current) }
             catch {
@@ -57,8 +163,8 @@ final class BrowserModel: ObservableObject {
             }
         }
     }
-    func disconnect(message: String? = nil) {
-        clearing = true
+    private func closeWorkspace() {
+        webView?.window?.rootViewController?.dismiss(animated: false)
         webView?.stopLoading()
         cancelDownloads()
         share = nil
@@ -71,8 +177,18 @@ final class BrowserModel: ObservableObject {
         workspaceReady = false
         workspaceError = nil
         loading = true
-        self.message = message
-        CredentialStore.remove()
+    }
+    func disconnect(message: String? = nil) {
+        cancelUnlock()
+        clearing = true
+        closeWorkspace()
+        if CredentialStore.remove() {
+            biometricEnabled = false
+            self.message = message
+        } else {
+            biometricEnabled = true
+            self.message = localText("Unlock your device and sign out again.", "请解锁设备后再次退出登录。")
+        }
         URLCredentialStorage.shared.allCredentials.forEach { space, credentials in
             credentials.values.forEach { URLCredentialStorage.shared.remove($0, for: space) }
         }
@@ -82,7 +198,7 @@ final class BrowserModel: ObservableObject {
         }
     }
     func accept(_ candidate: Connection) throws {
-        guard candidate.isAppConnection else { throw AppLoginFailure.unavailable }
+        guard connection == nil, !locked, !clearing, candidate.isAppConnection else { throw AppLoginFailure.unavailable }
         try CredentialStore.save(candidate)
         workspaceReady = false
         workspaceError = nil
@@ -220,13 +336,17 @@ struct PrimaryButtonStyle: ButtonStyle {
         configuration.label
             .font(.headline)
             .multilineTextAlignment(.center)
-            .foregroundStyle(Color.white.opacity(enabled ? 1 : 0.92))
+            .foregroundStyle(enabled ? Color.white : AppStyle.pine)
             .padding(.horizontal, 20)
             .padding(.vertical, 16)
             .frame(maxWidth: .infinity, minHeight: 54)
             .background(
-                enabled ? (pressed ? AppStyle.pinePressed : AppStyle.pine) : AppStyle.pine.opacity(0.38),
+                enabled ? (pressed ? AppStyle.pinePressed : AppStyle.pine) : AppStyle.pineMist,
                 in: Capsule(style: .continuous)
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .stroke(enabled ? Color.clear : AppStyle.pine.opacity(0.14), lineWidth: 1)
             )
             .shadow(
                 color: enabled ? AppStyle.pine.opacity(pressed ? 0.08 : 0.18) : .clear,
@@ -255,6 +375,8 @@ struct RootView: View {
                 Group {
                     if browser.clearing {
                         VStack(spacing: 28) { BrandMotion(); Text(localText("Signing out…", "正在退出…")).font(.callout).foregroundStyle(.secondary) }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if browser.locked {
+                        LockedView()
                     } else if let connection = browser.connection {
                         workspace(connection)
                     } else { ConnectionView() }
@@ -301,6 +423,7 @@ struct RootView: View {
         .onAppear { setAwake(phase) }
         .onChange(of: phase) { phase in
             setAwake(phase)
+            browser.protectScene(phase)
             if phase == .active { language = .current }
         }
         .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in language = .current }
@@ -321,7 +444,7 @@ struct RootView: View {
         guard starting else { return }
         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) { starting = false }
         #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("--preview-devices") {
+        if !browser.locked, ProcessInfo.processInfo.arguments.contains("--preview-devices") {
             browser.devices = true
         }
         #endif
@@ -358,166 +481,334 @@ struct RootView: View {
 @MainActor
 struct ConnectionView: View {
     @EnvironmentObject private var browser: BrowserModel
-    @State private var password = ""
-    @State private var busy = false
-    @State private var error: String?
-    @State private var loginTask: Task<Void, Never>?
-    @State private var attempt = LoginAttempt()
-    @FocusState private var focused: Bool
+    @StateObject private var model = LoginModel()
+    @FocusState private var field: Field?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    private enum Field: Hashable { case email, password, code }
+
+    private var activeMessage: String? {
+        [model.error, browser.message].compactMap { $0 }.first { !$0.isEmpty }
+    }
+
+    var body: some View {
+        let info = copy
+        AuthScreen(
+            title: info.title,
+            subtitle: info.subtitle,
+            back: model.step == .login ? nil : { open(.login) },
+            backDisabled: model.busy
+        ) {
+            VStack(alignment: .leading, spacing: 10) { stepFields }
+                .disabled(model.busy)
+                .opacity(model.busy ? 0.72 : 1)
+            if let message = activeMessage {
+                authErrorBanner(message).accessibilityIdentifier("login-error")
+            }
+            actions(submitTitle: info.submit)
+            if model.step == .login {
+                loginLinks
+                if model.google || model.github { oauthSection }
+            }
+        } footer: {
+            if model.step == .login {
+                Button(localText("Use a login code or workspace password", "使用登录码或工作区密码")) { open(.workspace) }
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(AppStyle.secondaryInk)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(minHeight: 44)
+                    .padding(.top, 8)
+                    .opacity(model.busy ? 0.45 : 1)
+                    .disabled(model.busy)
+                    .accessibilityIdentifier("login-workspace")
+            }
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: model.step)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: model.busy)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                if field == .code {
+                    Button(localText("Next", "下一步")) { field = .password }.foregroundStyle(AppStyle.pine)
+                }
+                Spacer()
+                Button(localText("Done", "完成")) { field = nil }.fontWeight(.medium).foregroundStyle(AppStyle.pine)
+            }
+        }
+        .onChange(of: model.step) { _ in field = nil }
+        .task { await model.loadOptions() }
+        .onDisappear { model.cancel() }
+    }
+
+    @ViewBuilder
+    private var stepFields: some View {
+        switch model.step {
+        case .login:
+            emailField(.next) { field = .password }
+            passwordField(localText("Password", "密码"), contentType: .password)
+        case .register, .reset:
+            emailField(.send) { submit() }
+        case .verify:
+            if !model.email.isEmpty {
+                Label(model.email, systemImage: "envelope")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(AppStyle.pine)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            let codePlaceholder = localText("6-digit code", "6 位验证码")
+            TextField(codePlaceholder, text: $model.code, prompt: Text(codePlaceholder).foregroundColor(AppStyle.secondaryInk))
+                .font(.body.monospacedDigit())
+                .keyboardType(.numberPad)
+                .textContentType(.oneTimeCode)
+                .focused($field, equals: .code)
+                .accessibilityIdentifier("login-code")
+                .authFieldStyle(focused: field == .code)
+            passwordField(localText("New password", "新密码"), contentType: .newPassword)
+            Text(localText("Use 8–128 characters.", "请使用 8–128 位字符。"))
+                .font(.footnote)
+                .foregroundStyle(AppStyle.secondaryInk)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 4)
+        case .workspace:
+            passwordField(localText("Login code or workspace password", "登录码或工作区密码"), contentType: .password)
+        }
+    }
+
+    private func emailField(_ submitLabel: SubmitLabel, onSubmit: @escaping () -> Void) -> some View {
+        let placeholder = localText("Email", "邮箱")
+        return TextField(placeholder, text: $model.email, prompt: Text(placeholder).foregroundColor(AppStyle.secondaryInk))
+            .textContentType(.username)
+            .keyboardType(.emailAddress)
+            .focused($field, equals: .email)
+            .submitLabel(submitLabel)
+            .onSubmit(onSubmit)
+            .accessibilityIdentifier("login-email")
+            .authFieldStyle(focused: field == .email)
+    }
+
+    private func passwordField(_ placeholder: String, contentType: UITextContentType) -> some View {
+        SecureField(placeholder, text: $model.password, prompt: Text(placeholder).foregroundColor(AppStyle.secondaryInk))
+            .textContentType(contentType)
+            .focused($field, equals: .password)
+            .submitLabel(.go)
+            .onSubmit { submit() }
+            .accessibilityIdentifier("login-password")
+            .authFieldStyle(focused: field == .password)
+    }
+
+    private func actions(submitTitle: String) -> some View {
+        VStack(spacing: 10) {
+            authPrimaryButton(submitTitle, busy: model.busy, disabled: !model.canSubmit || model.busy, id: "login-submit", action: submit)
+            if model.step == .workspace {
+                Link(destination: Connection.browserLoginURL) {
+                    Label(localText("Get a login code in browser", "用浏览器获取登录码"), systemImage: "arrow.up.right")
+                        .authPill(tint: AppStyle.pine, fill: AppStyle.field, border: AppStyle.border, fullWidth: true)
+                }
+                .opacity(model.busy ? 0.5 : 1)
+                .disabled(model.busy)
+                .accessibilityIdentifier("login-browser")
+            }
+            if model.step == .verify {
+                let canResend = model.canResend && !model.busy
+                Button(model.canResend ? localText("Resend code", "重新发送验证码") : localText("Resend available soon", "稍后可重新发送")) {
+                    field = nil
+                    model.resend(browser)
+                }
+                .authPill(
+                    tint: canResend ? AppStyle.pine : AppStyle.secondaryInk.opacity(0.7),
+                    fill: canResend ? AppStyle.pineMist : AppStyle.field,
+                    border: canResend ? AppStyle.pine.opacity(0.22) : AppStyle.border
+                )
+                .disabled(!canResend)
+                .accessibilityIdentifier("login-resend")
+            }
+            if model.busy { authCancelButton(id: "login-cancel") { model.cancel() } }
+        }
+    }
+
+    private var loginLinks: some View {
+        let create = Button(localText("Create account", "创建账号")) { open(.register) }
+            .font(.subheadline.weight(.medium)).foregroundStyle(AppStyle.pine)
+            .frame(minHeight: 44).disabled(model.busy).accessibilityIdentifier("login-create")
+        let forgot = Button(localText("Forgot password?", "忘记密码？")) { open(.reset) }
+            .font(.subheadline).foregroundStyle(AppStyle.secondaryInk)
+            .frame(minHeight: 44).disabled(model.busy).accessibilityIdentifier("login-forgot")
+        return Group {
+            if dynamicTypeSize >= .xxLarge { VStack(spacing: 0) { create; forgot } }
+            else { HStack(spacing: 12) { create; Spacer(minLength: 8); forgot }.padding(.horizontal, 4) }
+        }
+        .opacity(model.busy ? 0.5 : 1)
+    }
+
+    private var oauthSection: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 12) { Divider(); Text(localText("or", "或")).font(.footnote).foregroundStyle(AppStyle.secondaryInk); Divider() }
+            if model.google { providerButton("google", localText("Continue with Google", "使用 Google 继续"), "login-google") }
+            if model.github { providerButton("github", localText("Continue with GitHub", "使用 GitHub 继续"), "login-github") }
+        }
+    }
+
+    private func providerButton(_ provider: String, _ title: String, _ id: String) -> some View {
+        Button(title) { field = nil; model.provider(provider, browser) }
+            .buttonStyle(SecondaryButtonStyle()).disabled(model.busy).accessibilityIdentifier(id)
+    }
+
+    private var copy: (title: String, subtitle: String?, submit: String) {
+        switch model.step {
+        case .login: return (localText("Hi, I'm Ulemi", "你好，我是 Ulemi"), nil, localText("Sign in", "登录"))
+        case .register: return (localText("Create account", "创建账号"), localText("We'll email you a verification code.", "我们会向你的邮箱发送验证码。"), localText("Send code", "发送验证码"))
+        case .reset: return (localText("Reset password", "重设密码"), localText("Enter your email to get a reset code.", "输入邮箱以接收重设验证码。"), localText("Send code", "发送验证码"))
+        case .verify: return model.resetting
+            ? (localText("Set new password", "设置新密码"), localText("Enter the code and choose a new password.", "输入验证码并设置新密码。"), localText("Reset password", "重设密码"))
+            : (localText("Verify email", "验证邮箱"), localText("Enter the code from your email.", "输入邮箱收到的验证码。"), localText("Create account", "创建账号"))
+        case .workspace: return (localText("Workspace login", "工作区登录"), localText("Paste a browser login code, or enter your workspace password.", "在浏览器获取登录码后粘贴，或输入工作区密码。"), localText("Sign in", "登录"))
+        }
+    }
+
+    private func open(_ step: LoginStep) { field = nil; model.open(step) }
+    private func submit() { guard model.canSubmit && !model.busy else { return }; field = nil; model.submit(browser) }
+}
+
+@MainActor
+struct LockedView: View {
+    @EnvironmentObject private var browser: BrowserModel
+    @State private var confirmSignOut = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        AuthScreen(
+            title: localText("Ulemi is locked", "Ulemi 已锁定"),
+            subtitle: browser.biometricName != nil
+                ? localText("Unlock to continue.", "解锁以继续使用。")
+                : localText("Biometric unlock isn't available on this device. Sign in again to continue.", "此设备不支持生物识别解锁。请重新登录以继续。")
+        ) {
+            if let message = browser.message, !message.isEmpty { authErrorBanner(message) }
+            VStack(spacing: 10) {
+                if let biometric = browser.biometricName {
+                    authPrimaryButton(localText("Unlock with \(biometric)", "使用 \(biometric) 解锁"), busy: browser.unlocking, disabled: browser.unlocking, id: "unlock-submit", action: browser.unlock)
+                }
+                if browser.unlocking { authCancelButton(id: "unlock-cancel", action: browser.cancelUnlock) }
+                if browser.biometricName != nil { signInAgainButton.buttonStyle(SecondaryButtonStyle()) }
+                else { signInAgainButton.buttonStyle(PrimaryButtonStyle()) }
+            }
+        } footer: { EmptyView() }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: browser.unlocking)
+        .alert(localText("Sign in again?", "重新登录？"), isPresented: $confirmSignOut) {
+            Button(localText("Sign out", "退出登录"), role: .destructive, action: browser.signOut).accessibilityIdentifier("unlock-confirm")
+            Button(localText("Cancel", "取消"), role: .cancel) {}
+        } message: {
+            Text(localText("This signs out on this device so you can sign in again.", "这会在本机退出登录，以便你重新登录。"))
+        }
+    }
+
+    private var signInAgainButton: some View {
+        Button(localText("Sign in again", "重新登录")) { confirmSignOut = true }
+            .disabled(browser.unlocking).accessibilityIdentifier("unlock-signin")
+    }
+}
+
+private struct AuthScreen<Card: View, Footer: View>: View {
+    let title: String
+    var subtitle: String? = nil
+    var back: (() -> Void)? = nil
+    var backDisabled = false
+    @ViewBuilder let card: Card
+    @ViewBuilder let footer: Footer
 
     var body: some View {
         GeometryReader { proxy in
             ScrollView {
                 VStack(spacing: 0) {
-                    Spacer(minLength: 20)
-
-                    VStack(spacing: 18) {
-                        BrandMark(size: 108, framed: true)
-
-                        VStack(spacing: 8) {
-                            Text(localText("Hi, I'm Ulemi", "你好，我是 Ulemi"))
-                                .font(.system(.title, design: .rounded).weight(.semibold))
-                                .foregroundStyle(AppStyle.ink)
-                                .multilineTextAlignment(.center)
-                                .fixedSize(horizontal: false, vertical: true)
-
-                            Text(localText("Paste a browser login code, or enter your workspace password.", "在浏览器获取登录码后粘贴，或输入工作区密码。"))
-                                .font(.subheadline)
-                                .foregroundStyle(AppStyle.secondaryInk)
-                                .multilineTextAlignment(.center)
-                                .lineSpacing(3)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .padding(.horizontal, 12)
+                    Spacer(minLength: 14)
+                    VStack(spacing: 8) {
+                        BrandMark(size: back == nil ? 80 : 56, framed: true)
+                        Text(title)
+                            .font(.system(back == nil ? .title : .title2, design: .rounded).weight(.semibold))
+                            .foregroundStyle(AppStyle.ink).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                        if let subtitle {
+                            Text(subtitle)
+                                .font(.subheadline).foregroundStyle(AppStyle.secondaryInk)
+                                .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
                         }
                     }
-                    .padding(.bottom, 28)
-
-                    VStack(spacing: 16) {
-                        VStack(alignment: .leading, spacing: 12) {
-                            SecureField(localText("Login code or workspace password", "登录码或工作区密码"), text: $password)
-                                .font(.body)
-                                .foregroundStyle(AppStyle.ink)
-                                .tint(AppStyle.pine)
-                                .textContentType(.password)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .focused($focused)
-                                .submitLabel(.go)
-                                .onSubmit { signIn() }
-                                .accessibilityIdentifier("login-password")
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 16)
-                                .background(AppStyle.field, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                        .stroke(focused ? AppStyle.pine.opacity(0.65) : AppStyle.border, lineWidth: focused ? 1.5 : 1)
-                                )
-
-                            if let message = error ?? browser.message {
-                                Text(message)
-                                    .font(.callout)
-                                    .foregroundStyle(AppStyle.danger)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 11)
-                                    .background(AppStyle.dangerSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                    .accessibilityIdentifier("login-error")
-                            }
-                        }
-                        .disabled(busy)
-
-                        VStack(spacing: 12) {
-                            Button { signIn() } label: {
-                                HStack(spacing: 10) {
-                                    if busy { ProgressView().tint(.white) }
-                                    Text(busy ? localText("Signing in…", "正在登录…") : localText("Sign in", "登录"))
-                                }
-                            }
-                            .buttonStyle(PrimaryButtonStyle())
-                            .disabled(busy || password.isEmpty)
-                            .accessibilityIdentifier("login-submit")
-
-                            Link(destination: Connection.browserLoginURL) {
-                                HStack(spacing: 6) {
-                                    Text(localText("Get a login code in browser", "用浏览器获取登录码"))
-                                        .multilineTextAlignment(.center)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                    Image(systemName: "arrow.up.right")
-                                        .font(.footnote.weight(.semibold))
-                                        .accessibilityHidden(true)
-                                }
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(AppStyle.pine)
-                                .padding(.horizontal, 18)
-                                .padding(.vertical, 14)
-                                .frame(maxWidth: .infinity, minHeight: 50)
-                                .background(AppStyle.field, in: Capsule(style: .continuous))
-                                .overlay(Capsule(style: .continuous).stroke(AppStyle.border, lineWidth: 1))
-                                .contentShape(Capsule(style: .continuous))
-                            }
-                            .opacity(busy ? 0.5 : 1)
-                            .disabled(busy)
-                            .accessibilityIdentifier("login-browser")
-
-                            if busy {
-                                Button(localText("Cancel", "取消")) { cancelLogin() }
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(AppStyle.secondaryInk)
-                                    .frame(minHeight: 44)
-                            }
-                        }
-                    }
-                    .padding(22)
-                    .background(AppStyle.surface, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 28, style: .continuous)
-                            .stroke(AppStyle.border, lineWidth: 0.75)
-                    )
-                    .shadow(color: AppStyle.cardShadow, radius: 22, x: 0, y: 10)
-
-                    Spacer(minLength: 24)
+                    .padding(.bottom, 14)
+                    VStack(spacing: 12) { card }
+                        .padding(18)
+                        .background(AppStyle.surface, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous).stroke(AppStyle.border, lineWidth: 0.75))
+                        .shadow(color: AppStyle.cardShadow, radius: 20, x: 0, y: 8)
+                    footer
+                    Spacer(minLength: 14)
                 }
-                .padding(.horizontal, 22)
+                .padding(.horizontal, 20)
                 .frame(maxWidth: 420, minHeight: proxy.size.height)
                 .frame(maxWidth: .infinity)
             }
-            .scrollIndicators(.hidden)
-            .scrollDismissesKeyboard(.interactively)
+            .scrollIndicators(.hidden).scrollDismissesKeyboard(.interactively)
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let back {
+                HStack {
+                    Button(action: back) {
+                        Label(localText("Back", "返回"), systemImage: "chevron.left")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(AppStyle.pine)
+                            .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .disabled(backDisabled)
+                    .opacity(backDisabled ? 0.45 : 1)
+                    .accessibilityIdentifier("login-back")
+                    Spacer()
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 4)
+                .frame(maxWidth: 420)
+                .frame(maxWidth: .infinity)
+                .background(AppStyle.background)
+            }
         }
         .background(AppStyle.background)
-        .onDisappear { cancelLogin() }
+    }
+}
+
+private func authPrimaryButton(_ title: String, busy: Bool, disabled: Bool, id: String, action: @escaping () -> Void) -> some View {
+    Button(action: action) { if busy { ProgressView().tint(disabled ? AppStyle.pine : .white) } else { Text(title) } }
+        .buttonStyle(PrimaryButtonStyle()).disabled(disabled)
+        .accessibilityLabel(busy ? localText("Working", "处理中") : title)
+        .accessibilityIdentifier(id)
+}
+
+private func authErrorBanner(_ message: String) -> some View {
+    Text(message)
+        .font(.callout).foregroundStyle(AppStyle.danger)
+        .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .background(AppStyle.dangerSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+}
+
+private func authCancelButton(id: String, action: @escaping () -> Void) -> some View {
+    Button(localText("Cancel", "取消"), action: action)
+        .font(.subheadline.weight(.medium)).foregroundStyle(AppStyle.secondaryInk)
+        .frame(minHeight: 44).accessibilityIdentifier(id)
+}
+
+private extension View {
+    func authFieldStyle(focused: Bool) -> some View {
+        foregroundStyle(AppStyle.ink).tint(AppStyle.pine)
+            .textInputAutocapitalization(.never).autocorrectionDisabled()
+            .padding(.horizontal, 16).padding(.vertical, 13)
+            .background(AppStyle.field, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(focused ? AppStyle.pine.opacity(0.65) : AppStyle.border, lineWidth: focused ? 1.5 : 1))
     }
 
-    private func cancelLogin() {
-        attempt.cancel()
-        loginTask?.cancel()
-        loginTask = nil
-        busy = false
-    }
-    private func signIn() {
-        guard !busy, !password.isEmpty else { return }
-        focused = false
-        busy = true; error = nil; browser.message = nil
-        let ticket = attempt.begin()
-        let input = password
-        loginTask = Task {
-            do {
-                let candidate = try await LoginVerifier.signIn(input)
-                try Task.checkCancellation()
-                guard attempt.isCurrent(ticket) else { return }
-                try browser.accept(candidate)
-                password = ""
-            } catch {
-                guard !Task.isCancelled, attempt.isCurrent(ticket) else { return }
-                if error is CredentialStore.StoreError {
-                    self.error = localText("Your sign-in could not be saved securely. Unlock your device and try again.", "无法安全保存登录信息。请解锁设备后重试。")
-                } else { self.error = LoginFeedback.message(for: error) }
-            }
-            guard attempt.isCurrent(ticket) else { return }
-            busy = false
-            loginTask = nil
-        }
+    func authPill(tint: Color, fill: Color, border: Color, fullWidth: Bool = false) -> some View {
+        font(.subheadline.weight(.medium)).foregroundStyle(tint).padding(.horizontal, 16)
+            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: fullWidth ? 48 : 44)
+            .background(fill, in: Capsule(style: .continuous))
+            .overlay(Capsule(style: .continuous).stroke(border, lineWidth: 1))
     }
 }
 

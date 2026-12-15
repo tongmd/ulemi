@@ -3,6 +3,10 @@
 <plist version="1.0"><dict>
 <key>CFBundleDevelopmentRegion</key><string>en</string>
 <key>CFBundleLocalizations</key><array><string>en</string><string>zh</string></array>
+<key>CFBundleURLTypes</key><array><dict>
+<key>CFBundleURLName</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+<key>CFBundleURLSchemes</key><array><string>ulemi</string></array>
+</dict></array>
 <key>CFBundleDisplayName</key><string>Ulemi</string>
 <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 <key>CFBundleName</key><string>$(PRODUCT_NAME)</string>
@@ -21,6 +25,7 @@
 <key>NSRemindersUsageDescription</key><string>Create alerts you request in the Reminders app.</string>
 <key>NSRemindersFullAccessUsageDescription</key><string>Create alerts you request in the Reminders app.</string>
 <key>NSContactsUsageDescription</key><string>Find a contact by name to prepare a message. You choose when to send it.</string>
+<key>NSFaceIDUsageDescription</key><string>Use Face ID to unlock Ulemi when you open the app or return to it.</string>
 <key>NSCameraUsageDescription</key><string>Use the camera when you take a photo or start camera capture in an Ulemi app.</string>
 <key>NSPhotoLibraryUsageDescription</key><string>Choose photos or videos when you attach them to an Ulemi app.</string>
 <key>NSMicrophoneUsageDescription</key><string>Use the microphone when you start audio or video recording in an Ulemi app.</string>

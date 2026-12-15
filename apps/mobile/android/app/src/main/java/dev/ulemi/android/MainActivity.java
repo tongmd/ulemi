@@ -13,8 +13,8 @@ import android.os.Bundle;
 import android.view.WindowInsets;
 import static dev.ulemi.android.Transport.*;
 import android.view.View;
-import android.view.inputmethod.EditorInfo;
-import android.view.inputmethod.InputMethodManager;
+import android.view.WindowManager;
+import java.util.function.Consumer;
 import android.webkit.*;
 import android.widget.*;
 import java.util.Locale;
@@ -29,10 +29,11 @@ public final class MainActivity extends Activity {
     private Credentials credentials;
     private PhoneTools phone;
     private int navigation;
-    private View login, progress;
-    private Button submit, browserLogin;
-    private EditText password;
-    private TextView message;
+    private SignIn form;
+    private boolean locked, autoUnlock, connecting, resumed;
+    private Consumer<String> pendingLink;
+    private String linkCode;
+    private final Runnable cancelLink = () -> finishLink(null);
     private String secret;
     private boolean ready;
     private Locale language;
@@ -56,46 +57,125 @@ public final class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
-        if (!language.equals(regionalLanguage())) recreate();
+        resumed = true;
+        if (!language.equals(regionalLanguage())) { recreate(); return; }
+        form.resumed();
+        if (pendingLink != null && linkCode == null) finishLink(null);
+        if (locked && autoUnlock) { autoUnlock = false; unlock(); }
+    }
+
+    @Override protected void onStop() {
+        resumed = false;
+        credentials.cancel();
+        if (!locked && credentials.protectedSession()) {
+            if (!ready) {
+                connecting = false;
+                web.removeCallbacks(timeout);
+                web.stopLoading();
+                disconnect();
+            } else {
+                transport.suspend();
+                web.onPause();
+            }
+            secret = null;
+            web.setVisibility(View.GONE);
+            locked = autoUnlock = true;
+            form.lock();
+        }
+        super.onStop();
     }
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         setContentView(R.layout.main);
-        login = findViewById(R.id.login);
-        progress = findViewById(R.id.progress);
-        submit = findViewById(R.id.submit);
-        browserLogin = findViewById(R.id.browser_login);
-        browserLogin.setOnClickListener(view -> openBrowser(Uri.parse(BROWSER_LOGIN)));
-        password = findViewById(R.id.password);
-        password.setSaveEnabled(false);
-        message = findViewById(R.id.message);
+        form = new SignIn(this);
         web = findViewById(R.id.web);
         icons = new HomeIcons(this, status -> {
-            if (ready) web.evaluateJavascript("window.pinResult?.('" + status + "')", null);
+            if (ready && !locked) web.evaluateJavascript("window.pinResult?.('" + status + "')", null);
         });
         configure(findViewById(R.id.root));
         credentials = new Credentials(this);
         WebSettings settings = web.getSettings();
         settings.setUserAgentString(settings.getUserAgentString() + " UlemiAndroid/3 UlemiPhone/1 UlemiLocale/" + language.getLanguage());
         web.setWebViewClient(new Workspace());
-        submit.setOnClickListener(view -> connect());
-        password.setOnEditorActionListener((view, action, event) -> {
-            if (action != EditorInfo.IME_ACTION_GO) return false;
-            if (submit.isEnabled()) connect();
-            return true;
-        });
-        secret = credentials.read();
-        if (secret != null) connect();
+        locked = autoUnlock = credentials.protectedSession();
+        secureWindow();
+        if (locked) form.lock();
+        else {
+            secret = credentials.read();
+            if (secret != null) openWorkspace(secret);
+            else if (form.returned(getIntent())) form.providers();
+            else form.login(0);
+        }
+        if (Intent.ACTION_VIEW.equals(getIntent().getAction())) setIntent(new Intent());
     }
 
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        if (Intent.ACTION_SEND.equals(intent.getAction()) || HomeIcons.target(intent) != null) {
+        if (Intent.ACTION_VIEW.equals(intent.getAction())) {
+            String code = NativeAuth.returned(intent.getData(), "connect");
+            if (code != null && pendingLink != null) {
+                if (locked && !code.isEmpty()) linkCode = code;
+                else finishLink(code);
+            } else if (!locked && secret == null) form.returned(intent);
+        } else if (Intent.ACTION_SEND.equals(intent.getAction()) || HomeIcons.target(intent) != null) {
             setIntent(intent);
-            if (ready) deliverIntent();
+            if (ready && !locked) deliverIntent();
         }
+    }
+
+    boolean biometricEnabled() { return credentials.protectedSession(); }
+    boolean biometricAvailable() { return credentials.available(); }
+
+    private void secureWindow() {
+        if (biometricEnabled()) getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+    }
+
+    void biometric(boolean enabled, Consumer<Boolean> done) {
+        if (locked || !ready || secret == null) { done.accept(false); return; }
+        if (biometricEnabled() == enabled) { done.accept(true); return; }
+        credentials.authenticate(enabled ? secret : null, !enabled, result -> {
+            secureWindow();
+            done.accept(result != null);
+        });
+    }
+
+    void unlock() {
+        if (!locked || !resumed) return;
+        form.loading();
+        credentials.authenticate(null, false, result -> {
+            if (!locked) return;
+            if (result == null || !resumed) { form.failed(R.string.unlock_failed); return; }
+            locked = false;
+            web.onResume();
+            if (!ready) { disconnect(); openWorkspace(result); return; }
+            secret = result;
+            transport.resume(result);
+            web.setVisibility(View.VISIBLE);
+            form.opened();
+            if (linkCode != null) finishLink(linkCode);
+            deliverIntent();
+        });
+    }
+
+    void linkAccount(String path, Consumer<String> reply) {
+        if (locked || pendingLink != null || !path.matches("/auth/link/[0-9a-f]{64}")) {
+            reply.accept(null);
+            return;
+        }
+        pendingLink = reply;
+        if (!openBrowser(Uri.parse(HOME + path.substring(1) + "?mobile=1"))) finishLink(null);
+        else web.postDelayed(cancelLink, 110_000);
+    }
+
+    private void finishLink(String code) {
+        web.removeCallbacks(cancelLink);
+        Consumer<String> reply = pendingLink;
+        pendingLink = null;
+        linkCode = null;
+        if (reply != null) reply.accept(code);
     }
 
     private void deliverIntent() {
@@ -114,46 +194,29 @@ public final class MainActivity extends Activity {
             web.evaluateJavascript("receiveText(" + JSONObject.quote(text.toString()) + ")", null);
     }
 
-    private void openBrowser(Uri uri) {
-        try { startActivity(new Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE)); }
-        catch (ActivityNotFoundException ex) {
-            Toast.makeText(this, R.string.no_browser, Toast.LENGTH_SHORT).show();
+    boolean openBrowser(Uri uri) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE));
+            return true;
+        } catch (ActivityNotFoundException | SecurityException e) {
+            return false;
         }
     }
 
-    private void connect() {
-        String pass = secret != null ? secret : password.getText().toString().trim();
-        if (pass.isEmpty()) { failure(R.string.empty_password); return; }
-        getSystemService(InputMethodManager.class).hideSoftInputFromWindow(password.getWindowToken(), 0);
-        browserLogin.setEnabled(false);
-        submit.setEnabled(false);
-        password.setEnabled(false);
-        progress.setVisibility(View.VISIBLE);
-        message.setVisibility(View.GONE);
-        password.getText().clear();
-        if (secret == null && pass.regionMatches(true, 0, "UM-", 0, 3)) {
-            new Thread(() -> {
-                try {
-                    String token = Transport.exchange(pass);
-                    runOnUiThread(() -> { if (!isDestroyed()) openWorkspace(token); });
-                } catch (java.io.IOException e) {
-                    runOnUiThread(() -> {
-                        if (!isDestroyed()) failure(e instanceof Transport.InvalidCode ? R.string.invalid_code : R.string.network_error);
-                    });
-                }
-            }).start();
-        } else openWorkspace(pass);
-    }
+    void retry() { if (secret != null) openWorkspace(secret); }
 
-    private void openWorkspace(String pass) {
+    void openWorkspace(String pass) {
+        connecting = true;
+        form.loading();
         secret = pass;
         transport = new Transport(pass);
-        phone = new PhoneTools(this, this::signOut);
+        phone = new PhoneTools(this);
         web.postDelayed(timeout, 30000);
         web.loadUrl(HOME);
     }
 
     private void disconnect() {
+        finishLink(null);
         if (phone != null) phone.close();
         phone = null;
         if (transport != null) transport.close();
@@ -161,37 +224,33 @@ public final class MainActivity extends Activity {
     }
 
     private void failure(int reason) {
-        ready = false;
+        ready = connecting = false;
         web.removeCallbacks(timeout);
         web.stopLoading();
         disconnect();
+        web.setVisibility(View.GONE);
         if (reason == R.string.wrong_password || reason == 0) {
             credentials.forget();
             secret = null;
-            password.getText().clear();
-        }
-        login.setVisibility(View.VISIBLE);
-        web.setVisibility(View.GONE);
-        progress.setVisibility(View.GONE);
-        password.setVisibility(secret == null ? View.VISIBLE : View.GONE);
-        password.setEnabled(true);
-        browserLogin.setEnabled(true);
-        browserLogin.setVisibility(secret == null ? View.VISIBLE : View.GONE);
-        submit.setEnabled(true);
-        submit.setText(secret == null ? R.string.submit : R.string.retry);
-        message.setVisibility(reason == 0 ? View.GONE : View.VISIBLE);
-        if (reason != 0) message.setText(reason);
+            locked = autoUnlock = false;
+            secureWindow();
+            form.login(reason);
+        } else form.retry(reason);
     }
 
-    private void signOut() {
-        if (secret == null) return;
+    void signOut() {
         String previous = secret;
+        if (locked) web.onResume();
         failure(0);
         WebStorage.getInstance().deleteAllData();
         CookieManager.getInstance().removeAllCookies(null);
         web.loadUrl("about:blank");
         web.clearHistory();
         web.clearCache(true);
+        if (previous == null) {
+            Toast.makeText(this, R.string.logout_unconfirmed, Toast.LENGTH_LONG).show();
+            return;
+        }
         new Thread(() -> {
             try { Transport.logout(previous); }
             catch (java.io.IOException e) {
@@ -211,6 +270,9 @@ public final class MainActivity extends Activity {
     private final class Workspace extends WebViewClient {
         @Override public void onPageStarted(WebView view, String url, android.graphics.Bitmap icon) {
             navigation++;
+            // A reload creates a fresh document that needs its own private port.
+            if (!locked && secret != null && shell(Uri.parse(url))) connecting = true;
+            finishLink(null);
             ready = false;
             if (transport != null) transport.detach();
             if (phone != null) phone.detach();
@@ -227,37 +289,38 @@ public final class MainActivity extends Activity {
         @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
             Uri uri = request.getUrl();
             if (request.isForMainFrame() ? shell(uri) : workspace(uri)) return false;
-            if (!request.isForMainFrame() || !request.hasGesture() || !ready) return true;
+            if (!request.isForMainFrame() || !request.hasGesture() || !ready || locked) return true;
             if ("ulemi".equals(uri.getScheme()) && "pin".equals(uri.getEncodedAuthority())) {
                 icons.request(uri);
             } else if ("ulemi://logout".equals(uri.toString())) {
                 signOut();
-            } else if ("https".equals(uri.getScheme()) && uri.getUserInfo() == null) openBrowser(uri);
+            } else if ("https".equals(uri.getScheme()) && uri.getUserInfo() == null && !openBrowser(uri))
+                Toast.makeText(MainActivity.this, R.string.no_browser, Toast.LENGTH_SHORT).show();
             return true;
         }
 
         @Override public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-            if (request.isForMainFrame() && transport != null) failure(R.string.network_error);
+            if (request.isForMainFrame() && transport != null && !locked) failure(R.string.network_error);
         }
 
         @Override public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse response) {
-            if (request.isForMainFrame() && transport != null)
+            if (request.isForMainFrame() && transport != null && !locked)
                 failure(response.getStatusCode() == 401 ? R.string.wrong_password : R.string.network_error);
         }
 
         @Override public void onPageFinished(WebView view, String url) {
-            if (!shell(Uri.parse(url)) || secret == null || ready || submit.isEnabled()) return;
+            if (!shell(Uri.parse(url)) || secret == null || ready || !connecting) return;
             int current = navigation;
             web.evaluateJavascript("!!(document.getElementById('goal') && typeof askDesk==='function')", loaded -> {
-                if (isDestroyed() || submit.isEnabled() || ready || navigation != current
+                if (isDestroyed() || !connecting || ready || navigation != current
                         || web.getUrl() == null || !shell(Uri.parse(web.getUrl()))) return;
                 if (!"true".equals(loaded)) { failure(R.string.network_error); return; }
                 web.removeCallbacks(timeout);
                 transport.attach(web, phone);
                 ready = true;
                 credentials.remember(secret);
-                progress.setVisibility(View.GONE);
-                login.setVisibility(View.GONE);
+                connecting = false;
+                form.opened();
                 web.setVisibility(View.VISIBLE);
                 web.requestFocus();
                 deliverIntent();
@@ -292,7 +355,7 @@ public final class MainActivity extends Activity {
         web.setWebChromeClient(new WebChromeClient() {
             @Override public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> result,
                                                         FileChooserParams params) {
-                if (!ready || picker != null) return false;
+                if (!ready || locked || picker != null) return false;
                 picker = result;
                 try {
                     startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
@@ -317,7 +380,7 @@ public final class MainActivity extends Activity {
     @Override public void onBackPressed() { handleBack(); }
 
     private void handleBack() {
-        if (!ready) { finish(); return; }
+        if (!ready || locked) { if (!form.back()) finish(); return; }
         web.evaluateJavascript("workspaceBack()", handled -> {
             if (!"true".equals(handled)) moveTaskToBack(true);
         });
@@ -325,6 +388,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         web.removeCallbacks(timeout);
+        credentials.cancel();
         if (picker != null) picker.onReceiveValue(null);
         disconnect();
         icons.close();

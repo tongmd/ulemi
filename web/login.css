@@ -40,12 +40,18 @@
 html {
   min-height: 100%;
   background: var(--bg);
+  scroll-padding-top: max(16px, env(safe-area-inset-top));
+  scroll-padding-bottom: max(24px, env(safe-area-inset-bottom));
 }
 
 body {
   min-height: 100dvh;
   margin: 0;
-  padding: max(14px, env(safe-area-inset-top)) 16px max(28px, env(safe-area-inset-bottom));
+  padding:
+    max(14px, env(safe-area-inset-top))
+    max(16px, env(safe-area-inset-right))
+    max(28px, env(safe-area-inset-bottom))
+    max(16px, env(safe-area-inset-left));
   display: flex;
   flex-direction: column;
   background:
@@ -96,6 +102,7 @@ img {
   width: 100%;
   max-width: 1080px;
   margin: 0 auto 12px;
+  flex: none;
   display: flex;
   justify-content: flex-end;
   align-items: center;
@@ -136,6 +143,7 @@ img {
   width: 100%;
   max-width: 416px;
   margin: auto;
+  flex: none;
   padding: 34px 30px 30px;
   border-radius: 26px;
   border: 1px solid var(--line);
@@ -309,7 +317,9 @@ img {
 }
 
 .oauth-group:not(:has(button:not([hidden]))),
-.oauth-group:not(:has(button:not([hidden]))) + .divider {
+.divider:has(+ .oauth-group[hidden]),
+.divider:has(+ .oauth-group:not(:has(button:not([hidden])))),
+#signin:not(:has(#email-form:not([hidden]), #verify-form:not([hidden]))) .divider {
   display: none;
 }
 
@@ -326,10 +336,25 @@ img {
   gap: 6px;
 }
 
+.field-label-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+
 .field-label {
   font-size: 13px;
   font-weight: 600;
   color: var(--ink-secondary);
+  line-height: 1.3;
+}
+
+.field-hint {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
   line-height: 1.3;
 }
 
@@ -343,6 +368,7 @@ img {
   background: var(--bg);
   color: var(--ink);
   font-size: 15px;
+  scroll-margin-block: 16px;
   -webkit-appearance: none;
   appearance: none;
   outline: none;
@@ -468,12 +494,66 @@ img {
   }
 }
 
-.signup-note {
-  text-align: center;
-  font-size: 12.5px;
-  line-height: 1.55;
-  color: var(--muted);
-  text-wrap: balance;
+.auth-form > .btn-primary {
+  margin-top: 2px;
+}
+
+.auth-links {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-top: -2px;
+}
+
+.auth-links:has(> button:not([hidden]) ~ button:not([hidden])) {
+  justify-content: space-between;
+}
+
+.auth-links:not(:has(> button:not([hidden]))) {
+  display: none;
+}
+
+.auth-link-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 36px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 13.5px;
+  font-weight: 540;
+  line-height: 1.3;
+  transition: background-color 0.14s var(--ease), color 0.14s var(--ease);
+}
+
+.auth-link-primary {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+@media (hover: hover) {
+  .auth-link-btn:hover:not(:disabled) {
+    background: var(--soft);
+    color: var(--ink);
+  }
+
+  .auth-link-primary:hover:not(:disabled) {
+    background: var(--accent-soft);
+    color: var(--accent-hover);
+  }
+}
+
+.auth-link-btn:active:not(:disabled) {
+  background: var(--soft);
+}
+
+.auth-link-primary:active:not(:disabled) {
+  background: var(--accent-soft);
 }
 
 /* Foldable workspace password login */
@@ -669,7 +749,11 @@ img {
 /* Mobile & narrow screens */
 @media (max-width: 480px) {
   body {
-    padding: max(10px, env(safe-area-inset-top)) 14px max(22px, env(safe-area-inset-bottom));
+    padding:
+      max(10px, env(safe-area-inset-top))
+      max(14px, env(safe-area-inset-right))
+      max(22px, env(safe-area-inset-bottom))
+      max(14px, env(safe-area-inset-left));
   }
 
   .auth-card {
@@ -695,12 +779,18 @@ img {
 
 @media (max-width: 350px) {
   body {
-    padding-inline: 10px;
+    padding-left: max(10px, env(safe-area-inset-left));
+    padding-right: max(10px, env(safe-area-inset-right));
   }
 
   .auth-card {
     padding: 24px 16px 20px;
     border-radius: 20px;
+  }
+
+  .auth-link-btn {
+    padding: 0 8px;
+    font-size: 13px;
   }
 
   #code {
@@ -711,15 +801,23 @@ img {
 
 /* Short viewports and open mobile keyboards */
 @media (max-height: 640px) {
+  .page-bar {
+    margin-bottom: 8px;
+  }
+
   .brand-avatar {
-    width: 68px;
-    height: 68px;
+    width: 64px;
+    height: 64px;
     margin-bottom: 8px;
   }
 
   .auth-card {
     padding-top: 22px;
     padding-bottom: 20px;
+    gap: 13px;
+  }
+
+  .auth-section {
     gap: 13px;
   }
 }

@@ -20,7 +20,6 @@ import org.json.JSONObject;
 // arbitrary Android interface is exposed to scripts or sandboxed app frames.
 final class Transport {
     static final String HOME = "https://ulemi.pages.dev/";
-    static final String BROWSER_LOGIN = HOME + "login?device=1";
     static boolean trusted(Uri uri) {
         return "https".equals(uri.getScheme()) && "ulemi.pages.dev".equals(uri.getEncodedAuthority());
     }
@@ -39,7 +38,7 @@ final class Transport {
         return "/".equals(path) || (path != null && path.matches("/mini/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}/"));
     }
 
-    private final String auth;
+    private volatile String auth;
     private final ExecutorService writes = new ThreadPoolExecutor(4, 6, 30, TimeUnit.SECONDS,
         new ArrayBlockingQueue<>(64));
     private final Set<HttpsURLConnection> open = ConcurrentHashMap.newKeySet();
@@ -53,7 +52,7 @@ final class Transport {
         return "Basic " + Base64.encodeToString(bytes, Base64.NO_WRAP);
     }
 
-    private static HttpsURLConnection connection(Uri uri, String method) throws IOException {
+    static HttpsURLConnection connection(Uri uri, String method) throws IOException {
         if (!trusted(uri)) throw new IOException();
         HttpsURLConnection c = (HttpsURLConnection) new URL(uri.toString()).openConnection();
         c.setInstanceFollowRedirects(false);
@@ -81,19 +80,8 @@ final class Transport {
             int status = c.getResponseCode();
             if (status == 400 || status == 401 || status == 403 || status == 410) throw new InvalidCode();
             if (status != 200) throw new IOException();
-            byte[] response = new byte[4096];
-            int length = 0;
-            try (InputStream in = c.getInputStream()) {
-                int n;
-                while (length < response.length && (n = in.read(response, length, response.length - length)) > 0)
-                    length += n;
-            }
-            if (length == response.length) throw new IOException();
-            String token = new JSONObject(new String(response, 0, length, StandardCharsets.UTF_8)).optString("token");
-            if (!token.matches("ua_[0-9a-fA-F]{64}")) throw new IOException();
-            return token;
-        } catch (org.json.JSONException invalid) { throw new IOException(); }
-        finally { c.disconnect(); }
+            return NativeAuth.token(c);
+        } finally { c.disconnect(); }
     }
 
     static void logout(String secret) throws IOException {
@@ -109,9 +97,10 @@ final class Transport {
     }
 
     private HttpsURLConnection request(Uri uri, String method) throws IOException {
-        if (closed || !workspace(uri)) throw new IOException();
+        String bearer = auth;
+        if (closed || bearer == null || !workspace(uri)) throw new IOException();
         HttpsURLConnection c = connection(uri, method);
-        c.setRequestProperty("Authorization",auth);
+        c.setRequestProperty("Authorization",bearer);
         open.add(c);
         return c;
     }
@@ -170,7 +159,7 @@ final class Transport {
         port.setWebMessageCallback(new WebMessagePort.WebMessageCallback() {
             @Override public void onMessage(WebMessagePort sender, WebMessage message) {
                 try {
-                    if (closed || port != sender || !shell(Uri.parse(view.getUrl()))) return;
+                    if (closed || auth == null || port != sender || !shell(Uri.parse(view.getUrl()))) return;
                     JSONObject q = new JSONObject(message.getData());
                     int id = q.getInt("id");
                     if (id <= 0) return;
@@ -178,11 +167,11 @@ final class Transport {
                         java.util.function.Consumer<String> reply = answer -> {
                             if (!closed && port == sender) sender.postMessage(new WebMessage(answer));
                         };
-                        if ("connect".equals(q.optString("action"))) {
+                        if (q.optString("action").matches("connect|biometric|linkAccount")) {
                             // A status check, restored tab or generated app must never
                             // trigger the system permission sheet on its own.
                             view.evaluateJavascript("navigator.userActivation?.isActive === true", active -> {
-                                if (!closed && port == sender) phone.request(id, q, reply, "true".equals(active));
+                                if (!closed && auth != null && port == sender) phone.request(id, q, reply, "true".equals(active));
                             });
                         } else phone.request(id, q, reply, false);
                         return;
@@ -230,7 +219,11 @@ final class Transport {
         finally { release(c); }
     }
 
+    void suspend() { auth = null; }
+    void resume(String pass) { auth = basic(pass); }
+
     void close() {
+        auth = null;
         closed = true;
         detach();
         writes.shutdownNow();

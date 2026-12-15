@@ -3,7 +3,6 @@ package dev.ulemi.android;
 import static android.Manifest.permission.*;
 import static android.content.pm.PackageManager.PERMISSION_GRANTED;
 
-import android.app.Activity;
 import android.content.*;
 import android.net.Uri;
 import android.provider.CalendarContract;
@@ -17,8 +16,7 @@ import org.json.*;
 /** Native operations are reachable only over the current shell's private port. */
 final class PhoneTools {
     private static final int CONNECT = 721;
-    private final Activity activity;
-    private final Runnable signOut;
+    private final MainActivity activity;
     private final SharedPreferences asked;
     private final PhoneRecords records;
     private final ThreadPoolExecutor worker = new ThreadPoolExecutor(
@@ -26,9 +24,8 @@ final class PhoneTools {
     private Reply permissionReply;
     private volatile int generation;
 
-    PhoneTools(Activity activity, Runnable signOut) {
+    PhoneTools(MainActivity activity) {
         this.activity = activity;
-        this.signOut = signOut;
         asked = activity.getSharedPreferences("device-access", Context.MODE_PRIVATE);
         records = new PhoneRecords(activity.getApplicationContext());
         worker.allowCoreThreadTimeOut(true);
@@ -85,6 +82,9 @@ final class PhoneTools {
         try {
             String cal = access(CalendarContract.AUTHORITY, READ_CALENDAR, WRITE_CALENDAR);
             reply.ok(new JSONObject().put("calendar", cal)
+                .put("biometricAvailable", activity.biometricAvailable())
+                .put("biometricEnabled", activity.biometricEnabled())
+                .put("nativeLink", true)
                 .put("contacts", access(ContactsContract.AUTHORITY, READ_CONTACTS))
                 .put("sms", supports(Intent.ACTION_SENDTO, "smsto:"))
                 .put("maps", supports(Intent.ACTION_VIEW, "geo:0,0?q=map"))
@@ -140,7 +140,24 @@ final class PhoneTools {
                     if (userInitiated) connect(args.getJSONArray("scopes"), reply);
                     else reply.fail(R.string.phone_foreground);
                 }
-                case "signOut" -> { reply.ok(new JSONObject()); signOut.run(); }
+                case "biometric" -> {
+                    if (!userInitiated || !(args.opt("enabled") instanceof Boolean enabled)) {
+                        reply.fail(R.string.phone_foreground);
+                        return;
+                    }
+                    activity.biometric(enabled, ok -> {
+                        if (ok) status(reply); else reply.fail(R.string.unlock_failed);
+                    });
+                }
+                case "linkAccount" -> {
+                    if (!userInitiated) { reply.fail(R.string.phone_foreground); return; }
+                    activity.linkAccount(args.getString("path"), code -> {
+                        if (code == null || code.isEmpty()) { reply.fail(R.string.link_cancelled); return; }
+                        try { reply.ok(new JSONObject().put("code", code)); }
+                        catch (JSONException impossible) { throw new AssertionError(impossible); }
+                    });
+                }
+                case "signOut" -> { reply.ok(new JSONObject()); activity.signOut(); }
                 case "calendar.list", "calendar.add", "contacts.find", "reminder" ->
                     worker.execute(() -> {
                         if (generation != reply.document) return;

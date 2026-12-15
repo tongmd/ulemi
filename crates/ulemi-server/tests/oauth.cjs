@@ -100,9 +100,11 @@ test('same-account OAuth, PKCE, refresh and isolated grants survive restart', as
         assert.equal(target, origin + '/auth/' + (g ? 'google' : 'github') + '/callback');
         assert.equal(sp.get('code_challenge_method'), 'S256');
         const scope = sp.get('scope');
-        if (g) {
-          assert.ok(scope.includes('/auth/calendar.events'));
-          assert.ok(!scope.includes('drive'));
+        if (g && scope !== 'openid') {
+          if (scope.includes('drive')) {
+            assert.ok(scope.includes('/auth/drive.readonly') && scope.includes('/auth/drive.file'));
+            assert.ok(!scope.includes('calendar'));
+          } else assert.ok(scope.includes('/auth/calendar.events'));
           assert.equal(sp.get('access_type'), 'offline');
         }
         pending.set(id, { scope, target, challenge: sp.get('code_challenge') });
@@ -278,6 +280,77 @@ test('same-account OAuth, PKCE, refresh and isolated grants survive restart', as
     await api(guest, 'connections/calendar', 'PUT', { account: '', expected: cal.account }, 204);
     assert.equal((await grant('cal3')).status, 'failed');
     assert.equal(metrics.cal, 2);
+    // A system browser authenticates the user, but receives no workspace session.
+    // Only the originating native app can redeem the deep link.
+    const mobile = await browser.newContext({ baseURL: origin });
+    const get = async url => mobile.request.get(url, { maxRedirects: 0 });
+    const guestSpace = (await api(guest, 'phone')).space;
+    for (const name of ['google', 'github']) {
+      const verifier = createHash('sha256').update(randomUUID()).digest('hex');
+      const challenge = createHash('sha256').update(verifier).digest('hex');
+      const route = '/auth/' + name + '?challenge=';
+      for (const bad of ['', 'A'.repeat(64), challenge.slice(1)]) {
+        assert.equal((await get(route + bad)).status(), 422);
+      }
+      const cancelled = new URL((await get(route + challenge)).headers().location);
+      const denial = '/auth/' + name + '/callback?error=access_denied&state=' + cancelled.searchParams.get('state');
+      assert.equal((await get(denial)).headers().location, 'ulemi://signin?error=1');
+      const authorize = new URL((await get(route + challenge)).headers().location);
+      assert.equal(authorize.origin, provider);
+      assert.ok(!authorize.href.includes(challenge));
+      const callback = (await get(authorize.href)).headers().location;
+      assert.equal(new URL(callback).origin, origin);
+      const other = await owner.request.get(callback, { maxRedirects: 0 });
+      assert.equal(other.headers().location, '/login?error=1');
+      const result = (await get(callback)).headers().location;
+      assert.match(result, /^ulemi:\/\/signin\?code=[0-9a-f]{64}$/);
+      assert.equal((await get(callback)).headers().location, '/login?error=1');
+      assert.equal((await get('/api/apps')).status(), 401);
+      const code = new URL(result).searchParams.get('code');
+      const redeem = (v, source = origin) => mobile.request.post('/auth/mobile/exchange', {
+        headers: { origin: source }, data: { code, verifier: v },
+      });
+      assert.equal((await redeem(verifier, 'https://wrong.example')).status(), 403);
+      assert.equal((await redeem('0'.repeat(64))).status(), 401);
+      assert.equal((await redeem(verifier.toUpperCase())).status(), 401);
+      const attempts = await Promise.all(Array.from({ length: 6 }, () => redeem(verifier)));
+      assert.deepEqual(attempts.map(r => r.status()).sort(), [200, 401, 401, 401, 401, 401]);
+      assert.equal((await redeem(verifier)).status(), 401);
+      const { token } = await attempts.find(r => r.ok()).json();
+      assert.match(token, /^ua_[0-9a-f]{64}$/);
+      const session = await mobile.request.get('/api/phone', { headers: { authorization: 'Bearer ' + token } });
+      assert.equal(session.status(), 200);
+      assert.equal((await session.json()).space === guestSpace, name === 'github');
+      assert.equal((await get('/api/apps')).status(), 401);
+    }
+    // Native linking does not depend on browser cookies. A callback on its
+    // own, or a different device signed into the same account, cannot use it.
+    for (const id of ['drive', 'github']) {
+      const path = '/api/connections/' + id;
+      const { url } = await api(owner, 'connections/' + id + '/authorize', 'POST', { expected: '', mobile: true });
+      const ticket = url.split('/').pop();
+      assert.equal((await owner.request.get(url, { maxRedirects: 0 })).headers().location, '/?connected=error');
+      const auth = (await get(url + '?mobile=1')).headers().location;
+      const callback = (await get(auth)).headers().location;
+      const result = (await get(callback)).headers().location;
+      assert.match(result, /^ulemi:\/\/connect\?code=[0-9a-f]{64}$/);
+      const code = new URL(result).searchParams.get('code');
+      const redeem = (ctx, body = { ticket, code }) => ctx.request.post(path + '/complete', { data: body });
+      assert.equal((await redeem(mobile)).status(), 401);
+      assert.equal((await redeem(guest)).status(), 401);
+      await mobile.request.post('/auth/owner', { data: { password: pass } });
+      assert.equal((await redeem(mobile)).status(), 401);
+      await mobile.request.post('/auth/logout');
+      assert.equal((await redeem(owner, { ticket: '0'.repeat(64), code })).status(), 401);
+      assert.ok(!(await api(owner, 'connections')).find(s => s.id === id).account);
+      const attempts = await Promise.all(Array.from({ length: 6 }, () => redeem(owner)));
+      assert.deepEqual(attempts.map(r => r.status()).sort(), [204, 401, 401, 401, 401, 401]);
+      const account = (await api(owner, 'connections')).find(s => s.id === id).account;
+      assert.ok(account);
+      await api(owner, 'connections/' + id, 'PUT', { account: '', expected: account }, 204);
+      assert.ok(!(await api(owner, 'connections')).find(s => s.id === id).account);
+    }
+    await mobile.close();
     assert.deepEqual(errors, []);
   } finally {
     await stop();
