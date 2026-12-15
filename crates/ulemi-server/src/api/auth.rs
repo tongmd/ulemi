@@ -939,7 +939,15 @@ struct OAuthQuery {
     next: String,
     state: String,
     code: String,
+    error: String,
     challenge: Option<String>,
+}
+
+// Only static stage labels. Never format URLs, request fields or provider errors.
+fn drive_stage(service: &str, stage: &'static str) {
+    if service == "drive" {
+        eprintln!("[drive-link] {stage}");
+    }
 }
 
 // Browser links verify the workspace at start and callback. Native links
@@ -956,6 +964,14 @@ impl LinkContext {
         let ticket = random();
         let mut pending = self.hub.pending.lock().await;
         pending.limit(format!("links/{}", self.workspace), 30, 60)?;
+        drive_stage(
+            &service,
+            if mobile {
+                "authorize.mobile"
+            } else {
+                "authorize.web"
+            },
+        );
         let link = Link {
             workspace: self.workspace,
             mobile_proof: mobile.then(|| digest(&format!("{}:{ticket}", self.session))),
@@ -1022,6 +1038,7 @@ async fn begin_link(
         .to_owned();
     let (browser, state, verifier) = (random(), random(), random());
     let url = oauth::begin_link(&link.service, &h.origin, &state, &verifier)?;
+    drive_stage(&link.service, "begin.redirect");
     pending.add(
         digest(&format!("{name}:{browser}:{state}")),
         Challenge::OAuth {
@@ -1100,9 +1117,27 @@ async fn callback(
         return identities::callback(&h, &headers, binding, params.code, verifier).await;
     }
     if let Some(link) = link {
+        let accepted = params.error.is_empty()
+            && !params.code.is_empty()
+            && params.code.len()
+                <= if link.mobile_proof.is_some() {
+                    2048
+                } else {
+                    4096
+                };
+        drive_stage(
+            &link.service,
+            if accepted {
+                "callback.code"
+            } else if params.error == "access_denied" {
+                "callback.denied"
+            } else {
+                "callback.failed"
+            },
+        );
         if let Some(proof) = &link.mobile_proof {
             let mut location = "ulemi://connect?error=1".to_owned();
-            if !params.code.is_empty() && params.code.len() <= 2048 {
+            if accepted {
                 let handoff = random();
                 let key = link_key(&link.workspace, &link.service, proof, &handoff);
                 h.pending.lock().await.add(
@@ -1119,21 +1154,21 @@ async fn callback(
             return Ok(h.set(Redirect::to(&location).into_response(), "oauth", "", 0));
         }
         let result = async {
-            if h.identity(&headers).await? != link.workspace {
+            if !accepted || h.identity(&headers).await? != link.workspace {
                 return Err(denied());
             }
-            let record =
-                oauth::finish_link(&link.service, &h.origin, &params.code, &verifier).await?;
-            if h.identity(&headers).await? != link.workspace {
-                return Err(denied());
-            }
-            connections::linked(&link.state, &link.service, link.revision.clone(), record).await
+            save_link(&h, &headers, &link, &params.code, &verifier).await
         }
         .await;
-        let status = if result.is_ok() {
-            link.service.as_str()
-        } else {
-            "error"
+        let status = match result {
+            Ok(()) => link.service.as_str(),
+            Err(Fault(_, error)) if error == oauth::DRIVE_SCOPE_REQUIRED => {
+                "error&reason=drive_scope_required"
+            }
+            Err(Fault(_, error)) if error == oauth::DRIVE_EXCHANGE_FAILED => {
+                "error&reason=drive_exchange_failed"
+            }
+            Err(_) => "error",
         };
         let response = Redirect::to(&format!("/?connected={status}")).into_response();
         return Ok(h.set(response, "oauth", "", 0));
@@ -1186,13 +1221,65 @@ fn link_key(workspace: &str, service: &str, proof: &str, code: &str) -> String {
     digest(&format!("link:{workspace}:{service}:{proof}:{code}"))
 }
 
+async fn save_link(
+    h: &Hub,
+    headers: &HeaderMap,
+    link: &Link,
+    code: &str,
+    verifier: &str,
+) -> Api<()> {
+    let service = &link.service;
+    let record = oauth::finish_link(service, &h.origin, code, verifier)
+        .await
+        .inspect_err(|e| {
+            drive_stage(
+                service,
+                if e.1 == oauth::DRIVE_SCOPE_REQUIRED {
+                    "exchange.scope_required"
+                } else {
+                    "exchange.failed"
+                },
+            );
+        })?;
+    if h.identity(headers).await? != link.workspace {
+        return Err(denied());
+    }
+    let result = connections::linked(&link.state, service, link.revision.clone(), record).await;
+    drive_stage(
+        service,
+        if result.is_ok() {
+            "save.ok"
+        } else {
+            "save.failed"
+        },
+    );
+    result
+}
+
 async fn complete_link(
     Extract(h): Extract<Hub>,
     headers: HeaderMap,
     Path(service): Path<String>,
     Json(input): Json<CompleteLink>,
-) -> Api<StatusCode> {
+) -> Api<Response> {
+    // This endpoint bypasses dispatch. WKWebView needs the same challenge
+    // here when it has not yet sent credentials for this protection space.
+    if h.credential(&headers).is_none()
+        && !headers.contains_key(header::AUTHORIZATION)
+        && headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ua| ua.contains("UlemiMobile/") || ua.contains("UlemiAndroid/"))
+    {
+        drive_stage(&service, "complete.challenge");
+        return Ok((
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, r#"Basic realm="Ulemi""#)],
+        )
+            .into_response());
+    }
     let workspace = h.identity(&headers).await?;
+    drive_stage(&service, "complete.received");
     if !mobile_hex(&input.ticket)
         || !mobile_hex(&input.code)
         || oauth::for_service(&service).is_none()
@@ -1210,12 +1297,8 @@ async fn complete_link(
     else {
         return Err(denied());
     };
-    let record = oauth::finish_link(&service, &h.origin, &code, &verifier).await?;
-    if h.identity(&headers).await? != link.workspace {
-        return Err(denied());
-    }
-    connections::linked(&link.state, &service, link.revision, record).await?;
-    Ok(StatusCode::NO_CONTENT)
+    save_link(&h, &headers, &link, &code, &verifier).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 fn mobile_hex(value: &str) -> bool {

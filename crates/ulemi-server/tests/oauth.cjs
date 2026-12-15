@@ -60,7 +60,7 @@ test('same-account OAuth, PKCE, refresh and isolated grants survive restart', as
   const pending = new Map(),
     errors = [],
     metrics = { cal: 0, mcp: 0, refresh: 0, googleAuth: 0, githubAuth: 0, githubRead: 0 };
-  let activeScope = '',
+  let audit = '', activeScope = '',
     owner,
     guest,
     child,
@@ -136,6 +136,11 @@ test('same-account OAuth, PKCE, refresh and isolated grants survive restart', as
         assert.equal(form.get('client_secret'), g ? (grant.client === googleLogin ? loginSecret : agentSecret) : 'mock');
         assert.equal(form.get('redirect_uri'), grant.target);
         assert.equal(createHash('sha256').update(form.get('code_verifier')).digest('base64url'), grant.challenge);
+        if (grant.actor === 'broken-drive') return send({ error: 'invalid_grant', error_description: secrets[4] });
+        if (grant.actor === 'partial-drive') {
+          const scope = grant.scope.split(' ').filter(s => !s.endsWith('/drive.file')).join(' ');
+          return send({ scope, access_token: secrets[0], refresh_token: secrets[1], expires_in: 3600 });
+        }
         if (grant.actor) {
           const token = randomUUID();
           actors.set('Bearer ' + token, grant.actor);
@@ -228,6 +233,7 @@ test('same-account OAuth, PKCE, refresh and isolated grants survive restart', as
     await new Promise((resolve, reject) => {
       let output = '';
       child.stderr.on('data', c => {
+        audit += c;
         output += c;
         if (output.includes('Ulemi listening on')) resolve();
       });
@@ -375,6 +381,59 @@ test('same-account OAuth, PKCE, refresh and isolated grants survive restart', as
       await api(owner, 'connections/' + id, 'PUT', { account: '', expected: account }, 204);
       assert.ok(!(await api(owner, 'connections')).find(s => s.id === id).account);
     }
+    // WKWebView may have to challenge and resend the original JSON body.
+    // No provider callback, credential failure or stale save should create access.
+    const native = await mobile.request.post('/auth/owner', { data: { password: pass, native: true } });
+    const session = (await native.json()).token;
+    const ua = { 'User-Agent': 'UlemiMobile/1 UlemiLocale/zh' };
+    const headers = { ...ua, Authorization: 'Basic ' + Buffer.from('stone:' + session).toString('base64') };
+    const drive = '/api/connections/drive';
+    const driveAttempt = async actor => {
+      const issued = await mobile.request.post(drive + '/authorize', { headers, data: { expected: '', mobile: true } });
+      assert.equal(issued.status(), 200);
+      const { url } = await issued.json();
+      const start = new URL((await get(url + '?mobile=1')).headers().location);
+      if (actor === 'deny') {
+        const cancelled = await get('/auth/google/callback?error=access_denied&state=' + start.searchParams.get('state'));
+        assert.equal(cancelled.headers().location, 'ulemi://connect?error=1');
+        return;
+      }
+      if (actor) start.searchParams.set('fixture', actor);
+      const callback = (await get(start.href)).headers().location;
+      const result = new URL((await get(callback)).headers().location);
+      const data = { ticket: url.split('/').pop(), code: result.searchParams.get('code') };
+      assert.match(data.code, /^[0-9a-f]{64}$/);
+      const complete = h => mobile.request.post(drive + '/complete', { headers: h, data });
+      const challenge = await complete(ua);
+      assert.equal(challenge.status(), 401);
+      assert.equal(challenge.headers()['www-authenticate'], 'Basic realm="Ulemi"');
+      return () => complete(headers);
+    };
+    await driveAttempt('deny');
+    for (const [actor, status, error] of [['partial-drive', 403, 'drive_scope_required'], ['broken-drive', 502, 'drive_exchange_failed']]) {
+      const finish = await driveAttempt(actor);
+      const failure = await finish();
+      assert.equal(failure.status(), status);
+      assert.deepEqual(await failure.json(), { error });
+      assert.equal((await finish()).status(), 401);
+      assert.ok(!(await api(owner, 'connections')).find(s => s.id === 'drive').account);
+      const { url } = await api(owner, 'connections/drive/authorize', 'POST', { expected: '' });
+      const step = async url => (await owner.request.get(url, { maxRedirects: 0 })).headers().location;
+      const auth = new URL(await step(url));
+      auth.searchParams.set('fixture', actor);
+      assert.equal(await step(await step(auth.href)), '/?connected=error&reason=' + error);
+    }
+    const first = await driveAttempt(), stale = await driveAttempt();
+    assert.equal((await first()).status(), 204);
+    assert.equal((await stale()).status(), 409);
+    const linked = (await api(owner, 'connections')).find(s => s.id === 'drive');
+    assert.equal(linked.account, 'guest@example.test');
+    await api(owner, 'connections/drive', 'PUT', { account: '', expected: linked.account }, 204);
+    const stages = ['authorize.mobile','authorize.web','begin.redirect','callback.code','callback.denied',
+      'complete.challenge','complete.received','exchange.scope_required','exchange.failed','save.failed','save.ok'];
+    const events = audit.split('\n').filter(line => line.includes('[drive-link]'));
+    assert.deepEqual(new Set(events), new Set(stages.map(stage => '[drive-link] ' + stage)));
+    assert.ok(![...secrets, session, pass, linked.account].some(s => audit.includes(s)));
     await mobile.close();
     await identityChecks({ api, browser, origin, provider, dir, owner, guest, start, stop });
     // Sign-in and account tools can be configured independently. Missing

@@ -340,6 +340,9 @@ fn process(service: &str, user: &Value, token: Value) -> Api<Value> {
     Ok(json!({"account":account,"subject":subject,"credentials":credentials}))
 }
 
+pub(super) const DRIVE_SCOPE_REQUIRED: &str = "drive_scope_required";
+pub(super) const DRIVE_EXCHANGE_FAILED: &str = "drive_exchange_failed";
+
 fn credential(service: &str, token: &Value, old: Option<&Value>) -> Api<Value> {
     // The user may grant only a subset. Never activate an operation whose
     // scope was missing at authorization time.
@@ -358,6 +361,12 @@ fn credential(service: &str, token: &Value, old: Option<&Value>) -> Api<Value> {
             .split([',', ' '])
             .any(|s| s == need || need.ends_with("/userinfo.email") && s == "email")
         {
+            if old.is_none()
+                && service == "drive"
+                && need.starts_with("https://www.googleapis.com/auth/drive.")
+            {
+                return Err(Fault(StatusCode::FORBIDDEN, DRIVE_SCOPE_REQUIRED.into()));
+            }
             return Err(denied());
         }
     }
@@ -383,15 +392,22 @@ pub(super) async fn finish_link(
     code: &str,
     verifier: &str,
 ) -> Api<Value> {
-    let (user, token) = exchange(
+    let result = exchange(
         for_service(service).ok_or_else(denied)?,
         ClientRole::Connection,
         origin,
         code,
         verifier,
     )
-    .await?;
-    process(service, &user, token)
+    .await
+    .and_then(|(user, token)| process(service, &user, token));
+    result.map_err(|fault| {
+        if service == "drive" && fault.1 != DRIVE_SCOPE_REQUIRED {
+            Fault(StatusCode::BAD_GATEWAY, DRIVE_EXCHANGE_FAILED.into())
+        } else {
+            fault
+        }
+    })
 }
 
 pub(super) async fn renew(service: &str, old: &Value) -> Api<Value> {

@@ -81,7 +81,7 @@ function initPersonal(){
   });
   document.addEventListener('visibilitychange',()=>{
     if(document.hidden)return;
-    if(drawerMode==='connections')void safe(connectionsDrawer)();
+    if(drawerMode==='connections'&&!driveLinking)void safe(connectionsDrawer)();
     if(phoneSpace)void taskSnapshot();
   });
   setInterval(()=>{if(!document.hidden&&phoneSpace)void taskSnapshot();},60000);
@@ -141,10 +141,16 @@ async function restoreWorkspace(){
     history.replaceState(null,'',location.pathname+location.hash);
     return safe(loginMethods)(null,linked==='error'?tr('绑定未完成，请重试。','Linking was not completed. Please try again.'):null);
   }
-  if (new URLSearchParams(location.search).has('connected')) {
-    const ok=new URLSearchParams(location.search).get('connected')!=='error';
+  const callback=new URLSearchParams(location.search);
+  if (callback.has('connected')) {
+    const service=callback.get('connected'),reason=callback.get('reason');
     history.replaceState(null,'',location.pathname+location.hash);
-    if(!ok) notice(tr('账号未连接，请重试。','Connection failed. Please retry.'));
+    if(service==='drive'||(service==='error'&&['drive_scope_required','drive_exchange_failed'].includes(reason))){
+      const services=await connectionsDrawer();
+      if(drawerMode==='connections')driveFeedback(service==='error'?reason:verifiedDrive(services)?'connected':'unverified');
+      return;
+    }
+    if(service==='error') notice(tr('账号未连接，请重试。','Connection failed. Please retry.'));
     return safe(connectionsDrawer)();
   }
   if(nativePhone && !location.hash && !storedValue('onboarded',false) && !goal.value && !$('#drawer').open) welcomePhone();
@@ -428,10 +434,15 @@ function titled(title){
 const methodsURL='/api/login-methods';
 const providerName=id=>id==='google'?'Google':'GitHub';
 const loginTitle=()=>tr('登录方式','Sign-in methods');
-async function authorizeAccount(endpoint,payload,mobile){
+async function accountLink(endpoint,payload,mobile){
   const {url}=await api(endpoint+'/authorize','POST',{...payload,mobile});
   const target=new URL(url,location.origin);
-  if(target.origin!==location.origin||!/^\/auth\/link\/[a-f0-9]{64}$/.test(target.pathname))throw new Error(t('failed'));
+  if(target.origin!==location.origin||target.username||target.password||target.search||target.hash||
+     !/^\/auth\/link\/[a-f0-9]{64}$/.test(target.pathname))throw new Error(t('failed'));
+  return target;
+}
+async function authorizeAccount(endpoint,payload,mobile){
+  const target=await accountLink(endpoint,payload,mobile);
   if(mobile){
     const {code}=await phoneRequest('linkAccount',{path:target.pathname});
     if(!code)return false;
@@ -441,6 +452,72 @@ async function authorizeAccount(endpoint,payload,mobile){
   if(nativePhone)await phoneRequest(iosPhone?'openSafari':'openBrowser',{path:target.pathname});
   else location.assign(target);
   return false;
+}
+let driveLinking=false, preparedDrive;
+function verifiedDrive(services){
+  return services?.find(row=>row.id==='drive'&&row.account&&row.source==='oauth');
+}
+function driveFeedback(reason){
+  const message={
+    connected:tr('Google 云端硬盘已连接。','Google Drive connected.'),
+    retryTap:tr('授权已准备好，请再点一次连接。','Tap Connect again to continue with Google.'),
+    cancelled:tr('Google 授权已取消或未完成，请重新连接。','Google authorization was cancelled or interrupted. Try connecting again.'),
+    unverified:tr('未能确认 Google 云端硬盘的连接，请刷新连接状态。','Could not verify Google Drive. Refresh your connections.'),
+    drive_scope_required:tr('请重新连接，并在 Google 同意页面勾选两项云端硬盘权限。','Reconnect and allow both Drive permissions on the Google consent screen.'),
+    drive_exchange_failed:tr('Google 账号验证失败，请重新连接。','Google could not verify your account. Reconnect to try again.'),
+    404:tr('暂时无法连接 Google 云端硬盘。','Google Drive is currently unavailable.'),
+    409:tr('账号已更改，请刷新连接状态。','The account changed. Refresh your connections.'),
+    429:tr('请求过多，请稍后重试。','Too many requests. Please try again later.')
+  }[reason]||tr('Google 云端硬盘授权未完成，请重试。','Google Drive authorization did not finish. Please try again.');
+  const body=$('#drawer[open] #drawer-body');
+  if(!body){notice(message,reason==='connected');return;}
+  body.querySelector('[data-drive-feedback]')?.remove();
+  const ok=reason==='connected'||reason==='retryTap';
+  const note=element('p',ok?'':'inline-error',message);
+  note.dataset.driveFeedback='';
+  note.setAttribute('role',ok?'status':'alert');
+  body.prepend(note);body.scrollTop=0;
+}
+async function connectDrive(event,nativeLink){
+  const button=event.currentTarget;
+  if(!event.isTrusted||window!==window.top||document.hidden||!button.isConnected||driveLinking)return;
+  const mobile=!!iosPhone||!!nativeLink, endpoint='/api/connections/drive';
+  const started=Date.now(),space=phoneSpace,original=button.textContent;
+  driveLinking=true;
+  ++connectionRevision;
+  clearTimeout(connectionTimer);
+  button.textContent=t('working');
+  try{
+    const ready=preparedDrive;
+    preparedDrive=null;
+    const target=mobile&&ready?.space===space&&ready?.expires>started?ready.target:
+      await accountLink(endpoint,{expected:''},mobile);
+    if(!button.isConnected||phoneSpace!==space)return;
+    if(!mobile){
+      if(nativePhone)return await phoneRequest('openBrowser',{path:target.pathname});
+      location.assign(target);
+      return;
+    }
+    // Native checks a fresh gesture. Keep only an unopened, session-bound
+    // ticket in memory if creating it consumed most of the five-second window.
+    if(Date.now()-started>4000||document.hidden){
+      preparedDrive={target,space,expires:started+540000};
+      return driveFeedback('retryTap');
+    }
+    const reply=await phoneRequest('linkAccount',{path:target.pathname}).catch(()=>null);
+    if(!/^[a-f0-9]{64}$/.test(reply?.code||''))return driveFeedback('cancelled');
+    await api(endpoint+'/complete','POST',{code:reply.code,ticket:target.pathname.split('/').pop()});
+    const service=verifiedDrive(await api('/api/connections').catch(()=>null));
+    if(!service)return driveFeedback('unverified');
+    if(button.isConnected&&button.closest('dialog[open]'))serviceDetail(service,false,true);
+    driveFeedback('connected');
+  }catch(error){
+    driveFeedback(['drive_scope_required','drive_exchange_failed'].includes(error.message)?error.message:error.status);
+  }finally{
+    button.textContent=original;
+    driveLinking=false;
+    refreshConnectionCards();
+  }
 }
 async function loginMethods(info,warning){
   const body=titled(loginTitle());
@@ -517,7 +594,7 @@ async function connectionsDrawer(){
   const body=titled('connections');
   const loading=element('p','',t('working'));body.append(loading);
   const [services,servers,status,info,methods]=await Promise.all([
-    api('/api/connections'),api('/api/mcp'),nativePhone?phoneRequest('status').catch(()=>null):null,api('/api/phone'),
+    api('/api/connections'),api('/api/mcp'),readDeviceStatus(2500),api('/api/phone'),
     api(methodsURL).catch(()=>null)
   ]).catch(e=>{loading.textContent=e.message;return [];});
   if(!info||!loading.isConnected)return;
@@ -562,6 +639,7 @@ async function connectionsDrawer(){
   if(on.childElementCount)body.append(element('h3','',tr('已连接','Connected')),on);
   if(off.childElementCount)body.append(element('h3','',tr('可用','Available')),off);
   if(!body.childElementCount)body.append(element('p','',t('connectionEmpty')));
+  return services;
 }
 function serviceDetail(r,external,nativeLink){
   const body=titled(external?r.label:t('service_'+r.id)),linked=external?r.enabled:!!r.account;
@@ -598,7 +676,8 @@ function serviceDetail(r,external,nativeLink){
     if(r.oauth){
       body.append(element('p','',r.oauth==='github'?tr('GitHub 会请求仓库读写权限。发布内容需要单独确认。','GitHub requests repository access. Publishing requires separate confirmation.'):
         tr('在 Google 核对当前服务需要的权限。','Review permissions for this service with Google.')));
-      body.append(actionButton(tr('登录并连接','Sign in to connect'),async()=>{
+      body.append(actionButton(tr('登录并连接','Sign in to connect'),async event=>{
+        if(r.id==='drive')return connectDrive(event,nativeLink);
         if(await authorizeAccount(endpoint,{expected:''},!!nativeLink) && body.isConnected && $('#drawer').open)
           await connectionsDrawer();
       },'primary'));
@@ -1158,7 +1237,7 @@ function renderConnectionCard(turn,row){
   refreshConnectionCards();
 }
 function refreshConnectionCards(){
-  if(window!==window.top || document.hidden || !document.querySelector('.connection-card'))return;
+  if(driveLinking||window!==window.top || document.hidden || !document.querySelector('.connection-card'))return;
   const revision=++connectionRevision;
   clearTimeout(connectionTimer);
   connectionTimer=setTimeout(async()=>{
@@ -1172,7 +1251,7 @@ function refreshConnectionCards(){
     const [accounts,extensions,status,info]=await Promise.all([
       services?api('/api/connections').catch(()=>null):[],
       servers?api('/api/mcp').catch(()=>null):[],
-      nativePhone&&(phone||services)?readDeviceStatus(2500):null,
+      nativePhone&&(phone||services&&(!iosPhone||ids.some(id=>id!=='drive')))?readDeviceStatus(2500):null,
       phone?api('/api/phone').catch(()=>null):null
     ]);
     if(revision!==connectionRevision||document.hidden)return;
@@ -1209,7 +1288,7 @@ function paintConnection(card,accounts,servers,status,info){
       const el=event.currentTarget;
       if(!event.isTrusted || window!==window.top || document.hidden || !el.isConnected || el.disabled)return;
       el.disabled=true;
-      try{await work();}
+      try{await work(event);}
       catch{notice(tr('操作未完成，请重试。','Could not complete this action. Try again.'),true);}
       finally{el.disabled=false;refreshConnectionCards();}
     });
@@ -1244,6 +1323,7 @@ function paintConnection(card,accounts,servers,status,info){
       const title=serviceName(r.id)||r.id;
       if(!r.account&&!r.oauth&&!r.available?.length)return line(title,'unsupported');
       const direct=!r.account&&r.oauth&&!r.available?.length;
+      if(direct&&r.id==='drive')return line(title,'off',connect,event=>connectDrive(event,status?.nativeLink));
       return line(title,r.account?'connected':'off',r.account?manage:connect,direct?
         ()=>authorizeAccount('/api/connections/'+encodeURIComponent(r.id),{expected:''},!!status?.nativeLink):
         ()=>serviceDetail(r,false,status?.nativeLink));
