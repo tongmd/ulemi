@@ -154,8 +154,8 @@ async function renderA2ui(page, context) {
 // in Node. Each run uses the same opaque-origin iframe and storage bridge as
 // the app, with a private in-memory store that is thrown away afterwards.
 async function exercise(page, frame, check) {
-  if (!Array.isArray(check) || check.length < 2 || check.length > 10)
-    throw Error('check needs 2–10 user steps');
+  if (!Array.isArray(check) || check.length < 2 || check.length > 16)
+    throw Error('check needs 2–16 user steps, got '+check?.length);
   const size = async (width, height) => {
     await page.locator('iframe').evaluate((el, [w,h]) => {el.width=w;el.height=h;}, [width,height]);
     await page.waitForTimeout(60);
@@ -192,22 +192,38 @@ async function exercise(page, frame, check) {
     return (el.matches('input,textarea,select')?el.value:el.innerText)?.slice(0,4096);
   }),check.map(step=>Array.isArray(step)&&step[0]==='see'&&typeof step[1]==='string'?step[1]:''));
   const original=await page.evaluate(()=>[...window.memory]);
-  const filled=new Set();
+  const changedRecords=()=>page.evaluate(initial=>{
+    const before=new Map(initial);
+    return [...window.memory].filter(([k,v])=>before.get(k)!==v).length;
+  },original);
+  const filled=new Set(), moved=new Map();
+  const position=el=>el.evaluate(e=>{
+    const r=e.getBoundingClientRect();
+    return {x:r.left+scrollX,y:r.top+scrollY};
+  });
+  const distance=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
   let acted=false, verified=0, reopened=false, writes=0;
   for (const [index,step] of check.entries()) {
     if (!Array.isArray(step) || step.some(s=>typeof s!=='string'||!s.length||s.length>160)) throw Error('Use arrays of short strings in check');
     const [op,id,value]=step;
     const failure=msg=>Error('Check '+(index+1)+' '+op+' '+(id||'')+': '+msg);
     if (op==='reopen'||op==='stored') {
-      await page.waitForTimeout(80);
-      writes=await page.evaluate(initial=>{
-        const before=new Map(initial);
-        return [...window.memory].filter(([k,v])=>before.get(k)!==v).length;
-      },original);
+      if(!acted)throw failure('act before checking saved data');
+      // A previous edit may already be in storage while the last one is debounced.
+      await page.waitForTimeout(op==='stored'?350:400);
+      writes=await changedRecords();
       if (!writes) throw failure('no records changed in localStorage after user input');
       if (op==='reopen') {
+        // A new document cannot echo the previous editor's live input.
+        await frame.goto('about:blank');
         await frame.goto(host+'app');
         await page.waitForTimeout(90);
+        filled.clear();
+        for(const [key,expected] of moved){
+          const target=frame.locator('[id="'+key+'"]');
+          if(!await target.isVisible() || distance(expected,await position(target))>5)
+            throw failure(key+' did not restore the dragged position');
+        }
         reopened=true;verified=0;
       }
       continue;
@@ -222,6 +238,25 @@ async function exercise(page, frame, check) {
         if(!text.includes(value)){await page.waitForTimeout(180);text=await read();}
         if(!text.includes(value))throw Error('expected '+value+' but found '+text.slice(0,110));
         if (acted && !filled.has(id) && text.slice(0,4096)!==initial[index]) verified++;
+      } else if(reopened && !verified) {
+        throw Error('use see to verify the restored result before another action');
+      } else if(op==='drag'){
+        const dx=Number(value),dy=Number(step[3]);
+        if(![dx,dy].every(n=>Number.isInteger(n)&&Math.abs(n)<=400) || Math.hypot(dx,dy)<10)
+          throw Error('use drag with two pixel offsets, e.g. ["drag","grip","30","45"]');
+        await el.scrollIntoViewIfNeeded();
+        const box=await el.boundingBox();
+        if(!box)throw Error('drag handle is hidden');
+        const x=box.x+box.width/2,y=box.y+box.height/2;
+        const start=await position(el);
+        await page.mouse.move(x,y);
+        await page.mouse.down();
+        try {await page.mouse.move(x+dx,y+dy,{steps:8});}
+        finally {await page.mouse.up();}
+        await page.waitForTimeout(130);
+        const end=await position(el);
+        if(distance(start,end)<6)throw Error('drag did not move the element');
+        moved.set(id,end);acted=true;
       } else if(op==='click'){
         await el.click({timeout:1150});acted=true;
       } else if((op==='fill'||op==='select')&&value) {
@@ -232,6 +267,8 @@ async function exercise(page, frame, check) {
     } catch (e) {throw failure(e.message.slice(0,225));}
   }
   if(!verified)throw Error('Verify an actual visible change from the initial screen'+(reopened?' after reopen':'')+' using see');
+  if(!reopened && (writes || await changedRecords()))
+    throw Error('Records changed: use stored, reopen and see to verify the saved result');
   await size(320,480);
   return {method:'browser',interaction:check.map(s=>s[0]).join('+'),widths:[320,375,1024],reopened,writes};
 }

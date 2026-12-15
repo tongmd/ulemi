@@ -825,7 +825,7 @@ async fn generate(
             Some(spec) => versions::revise(spec, &value),
             None => AppSpec::parse(value),
         }?;
-        if old.is_none() && matches!(spec, AppSpec::Html { .. }) && !check.is_array() {
+        if matches!(spec, AppSpec::Html { .. }) && !check.is_array() {
             return Err("Supply a check array that exercises the primary interaction and verifies the result in the browser".to_string());
         }
         Ok::<_, String>((spec, check))
