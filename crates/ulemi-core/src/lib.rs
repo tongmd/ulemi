@@ -19,10 +19,42 @@ pub enum AppSpec {
         title: String,
         html: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<AppIcon>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         agent: Option<Agent>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         actions: Vec<Action>,
     },
+}
+
+// The launcher renders these primitives outside the app sandbox. No SVG
+// markup, external references, styles, or event attributes are accepted.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppIcon {
+    bg: String,
+    paths: Vec<(String, String)>,
+}
+
+impl AppIcon {
+    fn valid(&self) -> bool {
+        color(&self.bg)
+            && (1..=6).contains(&self.paths.len())
+            && self
+                .paths
+                .iter()
+                .any(|(fill, _)| !fill.eq_ignore_ascii_case(&self.bg))
+            && self.paths.iter().all(|(fill, d)| {
+                let d = d.trim();
+                color(fill)
+                    && (6..=420).contains(&d.len())
+                    && d.starts_with(['M', 'm'])
+                    && d.ends_with(['Z', 'z'])
+                    && d.bytes().all(|c| {
+                        c.is_ascii_digit() || b"MmLlHhVvCcSsQqTtAaZz., +-\n\r\t".contains(&c)
+                    })
+            })
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -72,10 +104,14 @@ impl AppSpec {
             Self::Html {
                 title,
                 html,
+                icon,
                 agent,
                 actions,
             } => {
                 label(title)?;
+                if icon.as_ref().is_some_and(|i| !i.valid()) {
+                    return Err("Invalid icon. Use #RRGGBB colors and 1–6 filled SVG paths, each M…Z and at most 420 characters.".into());
+                }
                 if html.trim().is_empty() || html.len() > 480_000 {
                     return Err("invalid HTML length".into());
                 }
@@ -211,8 +247,8 @@ impl Node {
     }
 }
 
-pub const GENERATE: &str = r#"Return one compact JSON object in the user's language. Default to mode html: build a complete working personal application inside a sandboxed iframe. A2UI is only for explicitly requested fixed forms or simple workflows completely expressed by its components and steps. Never use a model for clicks, scoring, timers, calculations or record management. Do not simulate user data, features or tool results.
-Start with the user's main action, respond immediately, and put the useful result on screen. Think through the complete workflow including edge cases. Implement the domain rules in JavaScript. Provide usable initial values, specific labels, appropriate input modes, a meaningful empty state, inline validation, correction and undo or confirmation for destructive actions. For records support adding, revisiting, editing and removing. Persist meaningful changes immediately with localStorage.setItem, restore on load and storage events; never reset on reload. The localStorage bridge saves to the Ulemi workspace, not just this device. Do not promise device-only storage or claim that a server write succeeded. Preserve storage keys and data on revision. Render user values using textContent. Keep code concise. One classic inline script at the end; no imports, network requests, eval, navigation, alert, prompt, confirm or form submission. Use explicit getElementById and stable IDs. Sandbox cannot open external pages. Use Date.now() for clocks, local dates for daily tasks.
+pub const GENERATE: &str = r##"Return one compact JSON object in the user's language. Default to mode html: build a complete working personal application inside a sandboxed iframe. A2UI is only for explicitly requested fixed forms or simple workflows completely expressed by its components and steps. Never use a model for clicks, scoring, timers, calculations or record management. Do not simulate user data, features or tool results.
+Start with the user's main action, respond immediately, and put the useful result on screen. Think through the complete workflow including edge cases. Implement the domain rules in JavaScript. Provide usable initial values, specific labels, appropriate input modes, a meaningful empty state, inline validation, correction and undo or confirmation for destructive actions. For records support adding, revisiting, editing and removing. Persist meaningful changes immediately with localStorage.setItem, restore on load and storage events; never reset on reload. The localStorage bridge saves to the Ulemi workspace, not just this device. Do not promise device-only storage or claim that a server write succeeded. Preserve storage keys and data on revision. Render user values using textContent. Keep code concise. One classic inline script at the end; no imports, network requests, eval, navigation, alert, prompt, confirm or form submission. Use explicit getElementById and stable IDs. Associate labels with fields. Name every icon button and interactive control for screen readers using meaningful text or aria-label in the user’s language. Sandbox cannot open external pages. Use Date.now() for clocks, local dates for daily tasks.
 mini.css loads first in the sandboxed iframe (300 to 1200px wide, 500 to 700px tall). Every rule uses :where() for zero specificity so your styles override cleanly. Put semantic HTML inside one main element; body has zero margin, and native controls default to 16px text and 44px touch targets.
 
 Tune mood on :root with --bg, --paper, --ink, --accent, --accent-ink, --radius, --gap, --measure, --display (use var(--serif) for literary or crafted warmth), --ok, --warn, --danger. Derived tokens (--wash, --line, --muted, --accent-soft) adapt automatically to light or dark palettes (add color-scheme: dark for dark themes).
@@ -225,12 +261,13 @@ Type and visuals: .serif, .mono, .num, .big, .muted, .art.
 
 Art direction:
 Skip redundant app titles and filler subtitles because the Ulemi shell already displays the title. Open directly into the living object or bespoke inline SVG (dial, vessel, board, ledger, specimen styled with theme variables). Prefer calm negative space, hairline lists, tabular figures, and concise copy over nested cards, heavy shadows, or stacked buttons. Vary palette, radius, typography, and layout to fit each subject. Avoid emoji in headings. Never use the middle dot character; separate metadata with space or natural phrasing.
+For a new HTML app, design its own launcher icon. Include top-level "icon":{"bg":"#RRGGBB","paths":[["#RRGGBB","M...Z"],...]} alongside html. Provide 1–6 filled paths in a 64 by 64 viewBox, each starting M and ending Z (420 characters max per path). Use actual 6-digit colors. No SVG tags, strokes, text or external assets. Warm editorial flat icon: soft cream, sage, or sand background with muted organic colors (forest green, terracotta, ochre, slate) and clear contrast. Depict one recognizable object centered inside 12 to 52 with generous margins; bold simple shapes, readable small, no text or clutter. Preserve the icon on revisions unless asked to change it.
 For each generated or revised HTML app include an extra top-level "check" array beside "html". It is stripped before saving and executed in a disposable browser. Write a small REAL happy-path test, prefer 4–8 steps (2 to 16 allowed): ["fill","id","value"] for fields, ["click","id"] for enabled controls, ["select","id","value"] for native selects, ["see","id","substring"] to check visible result text or field value, ["reopen"] to reload, ["stored"] to verify persistent changes. Use plain element ids without #. Verify a visibly changed result after acting. Checking just the field you typed into is insufficient until a fresh reopen. For durable data include stored, reopen, then see the actual saved result before making another change. Use stable IDs across reloads, including for editable items. For objects users can freely move, support touch via Pointer Events with pointer capture and touch-action:none on the handle. Exercise movement with ["drag","handleId","35","45"] using signed pixel offsets as strings. The handle must move with its object, remain at the new position on release, and retain position on reopen for durable boards. Test normal user actions starting empty, with simple concrete values, never test-only logic. No external services are called during validation. No example records left in the app. Example check for a list: [["fill","item","Mint"],["click","add"],["see","list","Mint"],["stored"],["reopen"],["see","list","Mint"]].
 A2UI example: {"mode":"a2ui","title":"Packing","agent":{"instructions":"Help pack for the trip.","tools":["get_app_state","save_note"]},"actions":[{"id":"remaining","label":"Save items to pack","steps":[{"op":"unchecked","field":"pack"},{"op":"save_note","title":"To pack"}]}],"root":{"id":"root","type":"Stack","children":[{"id":"pack","type":"Checklist","props":{"items":["Passport","Charger"]}},{"id":"save-list","type":"Button","props":{"label":"Save items to pack","action":"remaining"}}]}}.
 Each node needs a unique stable ASCII id. At most 60 nodes and 12 levels. Only Stack, Grid, Card, Tabs can have children. Legal props by type: Text/Heading/Badge(text), Image(src HTTPS,alt), Stack(), Grid(columns integer 1–4), Card(title), List/Checklist(items array of strings,label), Input(label,placeholder,value,multiline boolean for long text), Button(label,action), Metric(label,value), Divider(), Tabs(labels array of strings matching children), Chart(labels array,values number array,label). Optional color/background are #rrggbb. Checkboxes start unchecked. The selected source reads List items chosen by the user, falling back to checked items when no List item is selected. Button action is a declared action ID, "save" for a timestamp, or "ai" with a prompt for open-ended requests.
-HTML schema (also supply check for a new app): {"mode":"html","title":"Name","html":"self-contained HTML","agent":{"instructions":"...","tools":[]},"actions":[]}. Use localStorage, window.ulemi.run(actionId,{selected:["text"]}) for declared actions or window.ulemi.ai(prompt,context) for chat. Call window.ulemi.setContext({selected:["text"],page:"current page"}) when the selection or page changes. Listen for the window storage event and update the view when the agent writes an app storage key. No external scripts. Use get_app_state and set_field if the assistant should edit app records. No repeated AI calls for local interactions.
+HTML schema (also supply icon and check for a new app): {"mode":"html","title":"Name","html":"self-contained HTML","agent":{"instructions":"...","tools":[]},"actions":[]}. Use localStorage, window.ulemi.run(actionId,{selected:["text"]}) for declared actions or window.ulemi.ai(prompt,context) for chat. Call window.ulemi.setContext({selected:["text"],page:"current page"}) when the selection or page changes. Listen for the window storage event and update the view when the agent writes an app storage key. No external scripts. Use get_app_state and set_field if the assistant should edit app records. No repeated AI calls for local interactions.
 Never hardcode a current date, forecast, unavailable-data warning or other time-sensitive result into the UI. Provide a real action or a specific AI button and the required tool, such as get_weather for weather.
-Both modes: include brief domain-specific agent.instructions and the minimum agent.tools needed from get_app_state, set_field, save_note, list_notes, read_note, fetch_page, analyze, calculate, statistics, convert_units, format_json, encode_text, get_weather, exchange_rate, github_repo, search_papers, web_search, search_sources, read_article. The five local utilities and public lookups are chat tools only. Use an ai button with an explicit prompt for these. Only enable external lookups the user requests. Never send app data or secrets. For a requested connected-account feature add just the relevant read permissions to agent.tools from github_profile, github_repositories, github_search_issues, github_issue, github_pull_request, github_commits, github_runs, github_file, drive_search, drive_list, drive_get, docs_read, sheets_read, calendar_list, calendar_events, calendar_search, calendar_freebusy, tasks_lists, tasks_list, gmail_search, gmail_messages, gmail_get, gmail_thread, contacts_search, chat_spaces, chat_messages, slides_list, slides_read. Connected reads are available only in direct user chat when the account is connected. Never bind them to a button, HTML script or scheduled action. Never request account write tools or embed credentials. Prefer reusable actions for repeated tasks. Define at most 12 actions, each with a stable ASCII id (letters, digits, ._-), label describing effects, and 1–12 steps. Begin with exactly one source: {"op":"input","field":"inputId"}, {"op":"checked","field":"checklistId"}, {"op":"unchecked","field":"checklistId"} (all need get_app_state), {"op":"selected"} for explicit user selection, or {"op":"fetch_page","url":"https://..."} only with an exact user-supplied URL. In HTML use input with a localStorage key. Apply optional line operations {"op":"filter","contains":"text"}, {"op":"dedup"}, {"op":"sort","descending":false}, {"op":"map","prefix":"- ","suffix":""}, {"op":"count"}, {"op":"sum"} for numeric lines, or a single {"op":"analyze","prompt":"..."} for model analysis. The result is returned automatically. To persist, use {"op":"set_field","field":"outputId"} once per Input or HTML storage key, or one {"op":"save_note","title":"..."}. Include each fetch_page, analyze, set_field and save_note permission used. Only use these props and operations. On revision preserve existing actions and agent settings unless asked to change them."#;
+Both modes: include brief domain-specific agent.instructions and the minimum agent.tools needed from get_app_state, set_field, save_note, list_notes, read_note, fetch_page, analyze, calculate, statistics, convert_units, format_json, encode_text, get_weather, exchange_rate, github_repo, search_papers, web_search, search_sources, read_article. The five local utilities and public lookups are chat tools only. Use an ai button with an explicit prompt for these. Only enable external lookups the user requests. Never send app data or secrets. For a requested connected-account feature add just the relevant read permissions to agent.tools from github_profile, github_repositories, github_search_issues, github_issue, github_pull_request, github_commits, github_runs, github_file, drive_search, drive_list, drive_get, docs_read, sheets_read, calendar_list, calendar_events, calendar_search, calendar_freebusy, tasks_lists, tasks_list, gmail_search, gmail_messages, gmail_get, gmail_thread, contacts_search, chat_spaces, chat_messages, slides_list, slides_read. Connected reads are available only in direct user chat when the account is connected. Never bind them to a button, HTML script or scheduled action. Never request account write tools or embed credentials. Prefer reusable actions for repeated tasks. Define at most 12 actions, each with a stable ASCII id (letters, digits, ._-), label describing effects, and 1–12 steps. Begin with exactly one source: {"op":"input","field":"inputId"}, {"op":"checked","field":"checklistId"}, {"op":"unchecked","field":"checklistId"} (all need get_app_state), {"op":"selected"} for explicit user selection, or {"op":"fetch_page","url":"https://..."} only with an exact user-supplied URL. In HTML use input with a localStorage key. Apply optional line operations {"op":"filter","contains":"text"}, {"op":"dedup"}, {"op":"sort","descending":false}, {"op":"map","prefix":"- ","suffix":""}, {"op":"count"}, {"op":"sum"} for numeric lines, or a single {"op":"analyze","prompt":"..."} for model analysis. The result is returned automatically. To persist, use {"op":"set_field","field":"outputId"} once per Input or HTML storage key, or one {"op":"save_note","title":"..."}. Include each fetch_page, analyze, set_field and save_note permission used. Only use these props and operations. On revision preserve existing actions and agent settings unless asked to change them."##;
 
 pub fn demo(name: &str, zh: bool) -> Option<Value> {
     let (en, cn, items, chinese) = match name {
@@ -320,6 +357,31 @@ pub fn demo(name: &str, zh: bool) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn launcher_art_is_bounded_and_preserved_by_edits() {
+        let art = json!({"bg":"#f5eedd","paths":[["#134422","M12 14H52V50H12Z"]]});
+        let parse = |icon: Value| {
+            AppSpec::parse(json!({"mode":"html","title":"Box","html":"<p>Notes</p>","icon":icon}))
+        };
+        let renamed = parse(art.clone())
+            .unwrap()
+            .revised(json!([{"op":"replace","path":"/title","value":"Log"}]))
+            .unwrap();
+        assert_eq!(json!(renamed)["icon"], art);
+        for (fill, path) in [
+            ("url(x)", "M1 2H3Z"),
+            ("#134422", "M1 2<script>Z"),
+            ("#134422", "M1 2H3"),
+            ("#F5EEDD", "M1 2H3Z"),
+        ] {
+            assert!(parse(json!({"bg":"#f5eedd","paths":[[fill,path]]})).is_err());
+        }
+        assert!(parse(json!({"paths":[], "bg":"#123456"})).is_err());
+        assert!(
+            parse(json!({"paths":vec![json!(["#fff000","M1 2H3Z"]);7], "bg":"#123456"})).is_err()
+        );
+    }
+
     #[test]
     fn revision_validates_and_preserves_unedited_nodes() {
         let original = demo("reading", false).unwrap();

@@ -250,6 +250,7 @@ test('home shortcuts reopen the same workspace app, including from another tab',
   assert.equal(tab.url(), origin + path + '#app/' + id);
   assert.equal(await tab.locator('.pin-help input').inputValue(), origin + path);
   assert.equal(await tab.locator('link[rel=manifest]').getAttribute('href'), path + 'app.webmanifest');
+  assert.equal(await tab.locator('link[rel=apple-touch-icon]').getAttribute('href'), path + 'icon.png');
   assert.equal(await journal(tab).getByLabel('我的回答').inputValue(), answer);
 
   const response = await fetch(origin + path + 'app.webmanifest');

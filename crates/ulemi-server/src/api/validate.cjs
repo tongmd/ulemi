@@ -181,6 +181,15 @@ async function exercise(page, frame, check) {
       if (!count) return 'no visible interactive controls';
     });
     if (issue) throw Error('At '+width+'px: '+issue);
+    // Resolve names through the browser's role model, including labels
+    // associated by for= or aria-labelledby. Repeat with populated data.
+    if (width===320) {
+      const roles=['button','slider','textbox','spinbutton','combobox','checkbox','radio','tab','link','searchbox'];
+      const unnamed=await Promise.all(roles.map(role=>frame.getByRole(role,{name:'',exact:true})
+        .evaluateAll(items=>items.map(el=>el.id||el.tagName.toLowerCase()))));
+      const ids=unnamed.flat();
+      if(ids.length)throw Error('Missing accessible name for '+ids.slice(0,5).join(', ')+'. Add a label or aria-label.');
+    }
   };
   await size(320,480);
   await size(1024,700);
@@ -283,6 +292,27 @@ async function validate() {
     });
     const page = await context.newPage();
     page.setDefaultTimeout(2200);
+    // Draw the same bounded path data at a phone launcher size. A valid
+    // color string alone doesn't guarantee a recognizable, visible mark.
+    if (input.icon) {
+      const visible = await page.evaluate(({bg,paths})=>{
+        const canvas = document.createElement('canvas');
+        canvas.width=canvas.height=32;
+        const c=canvas.getContext('2d');
+        c.scale(.5,.5);
+        c.fillStyle=bg;
+        c.fillRect(0,0,64,64);
+        const base=c.getImageData(0,0,1,1).data;
+        for(const [color,d] of paths){c.fillStyle=color;c.fill(new Path2D(d));}
+        const pixels=c.getImageData(0,0,32,32).data;
+        let count=0;
+        for(let i=0;i<pixels.length;i+=4){
+          if(Math.hypot(pixels[i]-base[0],pixels[i+1]-base[1],pixels[i+2]-base[2])>62)count++;
+        }
+        return count>=48;
+      },input.icon);
+      if(!visible)throw Error('Blank or low contrast icon. Replace /icon with a distinct, bold filled shape in the 64x64 viewBox.');
+    }
     let error;
     page.on('pageerror', e => { error ??= e.message; });
     if (spec) {

@@ -53,7 +53,7 @@ function renderNavigation(){
   recent.append(element('small','',tr('常用应用','Frequently used')));
   for (const a of list) {
     const item=button('','nav-item',()=>openPinnedApp(a.id));
-    item.append(appIcon(a.title,Number(recordHash(a.id,10))),element('span','nav-label',a.title));
+    item.append(appIcon(a.title,a.icon),element('span','nav-label',a.title));
     if(a.id===current?.id)item.setAttribute('aria-current','page');
     recent.append(item);
   }
@@ -563,7 +563,7 @@ async function watchEditor(initial,hour=8,minute=0){
 function scopedCard(title){
   const body=titled(title),box=element('section','personal-card');body.append(box);return box;
 }
-function eventEditor(action,initial='',at,minutes=30,resume){
+function eventEditor(action,initial='',at,minutes=30,resume,backLabel=tr('返回短信草稿','Back to draft')){
   const reminder=action==='reminder';
   const body=titled(reminder?tr('添加提醒','Add reminder'):tr('添加日程','Add an event'));
   const name=formInput(body,tr('名称','Title'),initial);
@@ -571,6 +571,7 @@ function eventEditor(action,initial='',at,minutes=30,resume){
   const end=reminder?null:formInput(body,tr('结束时间','End'),localStamp(new Date(Date.parse(when.value)+minutes*60000)),'datetime-local');
   when.onchange=()=>{if(end && when.value)end.value=localStamp(new Date(Date.parse(when.value)+minutes*60000));};
   const place=reminder?null:formInput(body,tr('地点（选填）','Location (optional)'));
+  const back=resume&&actionButton(backLabel,()=>resume());
   body.append(actionButton(tr('保存到手机','Save on phone'),async()=>{
     if(!name.value.trim())return name.focus();
     if(!when.value||!Number.isFinite(Date.parse(when.value)))return when.focus();
@@ -580,7 +581,11 @@ function eventEditor(action,initial='',at,minutes=30,resume){
     const card=scopedCard(t('navPhone'));
     try{
       await useScope(action,card,async()=>{
-        await saveAppointment(action,payload);
+        if(!card.isConnected||!$('#drawer').open)return;
+        if(back)back.disabled=true;
+        try{await saveAppointment(action,payload);}
+        finally{if(back)back.disabled=false;}
+        if(!card.isConnected||!$('#drawer').open)return;
         if(resume)return resume(payload);
         card.replaceChildren(element('h3','',reminder?tr('已添加提醒','Reminder added'):tr('已加入日历','Event saved')),
           element('p','',payload.title+'  '+new Date(payload.start).toLocaleString(locale)));
@@ -589,9 +594,10 @@ function eventEditor(action,initial='',at,minutes=30,resume){
         if(!reminder)card.append(actionButton(tr('写短信告知','Write a text'),()=>smsEditor('',payload.title+' '+new Date(payload.start).toLocaleString(locale))));
       });
     }catch(e){card.textContent=e.message;}
-    if(resume && card.isConnected)card.append(actionButton(tr('返回短信草稿','Back to draft'),()=>resume()));
+    // Permission prompts replace their own contents on denial and recheck.
+    if(back && card.isConnected)card.after(back);
   },'primary'));
-  if(resume)body.append(actionButton(tr('返回短信草稿','Back to draft'),()=>resume()));
+  if(back)body.append(back);
 }
 async function calendarToday(prompt,day=0,days=1){
   const card=localTurn(prompt);
@@ -638,13 +644,31 @@ function contactEditor(initial='',message='',plan){
   body.append(actionsLine(search,actionButton(tr('手动填写号码','Type a number'),()=>smsEditor('',message,'',plan))),result);
   if(initial)search.click();
 }
+function reviewMeeting(plan,resume,backLabel){
+  return actionButton(tr('核对日程','Review event'),()=>{
+    eventEditor('calendar.add',plan.title,plan.start,plan.minutes,saved=>{
+      if(saved)markSaved(plan,saved);
+      return resume(saved);
+    },backLabel);
+  });
+}
+function smsReceipt(label,plan){
+  const body=titled(tr('短信','Messages'));
+  body.append(element('p','',label));
+  if(!plan)return;
+  body.append(element('p','',plan.summary));
+  if(!plan.saved)body.append(reviewMeeting(plan,()=>smsReceipt(label,plan),tr('返回短信结果','Back to message status')));
+}
 async function smsEditor(phone='',message='',name='',plan){
   const body=titled(tr('短信草稿','Draft text'));
   if(plan){
     const state=element('p','',plan.summary);
     body.append(state);
-    if(plan.auto && phone){
-      plan.auto=false;
+    // Only the first entry with a resolved recipient may save automatically.
+    // Manual entry and returning from review must never consume a pending write.
+    const auto=plan.auto && phone;
+    plan.auto=false;
+    if(auto){
       state.textContent=t('working');
       await savePlan(plan);
       if(!state.isConnected||!$('#drawer').open)return;
@@ -658,27 +682,20 @@ async function smsEditor(phone='',message='',name='',plan){
   const open=actionButton(tr('打开短信','Open Messages'),async()=>{
     if(!note.value.trim())return note.focus();
     const res=await phoneRequest('sms',{phone:number.value.trim(),body:note.value});
+    if(!open.isConnected||!$('#drawer').open)return;
     const label={
       opened:tr('已打开短信编辑器，请在手机上确认。','Opened Messages. Review on your phone.'),
       sent:tr('短信已发送。','Message sent.'),cancelled:tr('已取消发送，草稿仍保留。','Cancelled. The draft is still here.'),saved:tr('已存入系统草稿。','Saved to drafts.')
     }[res.status];
-    if(res.status==='sent'||res.status==='saved'){
-      body.replaceChildren(element('p','',label));
-      if(plan?.saved)body.append(element('p','',plan.summary));
-    }
-    else {result.textContent=label||tr('未确认发送结果。','Delivery not confirmed.');}
+    if(res.status==='sent'||res.status==='saved')return smsReceipt(label,plan);
+    result.textContent=label||tr('未确认发送结果。','Delivery not confirmed.');
   },'primary');
   const result=element('p');
   body.append(actionsLine(open,actionButton(tr('选联系人','Choose contact'),()=>contactEditor('',note.value,plan))),result);
-  if(plan&&!plan.saved)body.append(actionButton(tr('核对日程','Review event'),()=>{
-    eventEditor('calendar.add',plan.title,plan.start,plan.minutes,saved=>{
-      let text=note.value;
-      if(saved){
-        if(text===plan.draft)text=invite(new Date(saved.start),(Date.parse(saved.end)-Date.parse(saved.start))/60000);
-        markSaved(plan,saved);
-      }
-      return smsEditor(number.value,text,name,plan);
-    });
+  if(plan&&!plan.saved)body.append(reviewMeeting(plan,saved=>{
+    let text=note.value;
+    if(saved&&text===plan.draft)text=invite(new Date(saved.start),(Date.parse(saved.end)-Date.parse(saved.start))/60000);
+    return smsEditor(number.value,text,name,plan);
   }));
 }
 

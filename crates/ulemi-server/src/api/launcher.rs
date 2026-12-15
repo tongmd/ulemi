@@ -25,12 +25,13 @@ pub(super) async fn open(
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;");
+    // Safari should see only the individual app icon on a shortcut page.
+    let shell = shell.replace("/assets/icon.png", &format!("/mini/{id}/icon.png"));
     Ok(Html(shell.replace(
         "<title>Ulemi</title>",
         &format!(
             r#"<title>{label}</title>
 <link rel="manifest" crossorigin="use-credentials" href="/mini/{id}/app.webmanifest">
-<link rel="apple-touch-icon" href="/mini/{id}/icon.png">
 <meta name="apple-mobile-web-app-title" content="{label}">"#
         ),
     )))

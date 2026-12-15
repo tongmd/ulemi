@@ -579,7 +579,7 @@ async fn gallery(Extract(state): Extract<State>, Query(query): Query<GalleryQuer
                 .and_then(Value::as_bool)
                 .unwrap_or_default();
             Some(json!({
-                "id":id,"title":app["spec"]["title"],"mode":app["spec"]["mode"],
+                "id":id,"title":app["spec"]["title"],"mode":app["spec"]["mode"],"icon":app["spec"]["icon"],
                 "version":app["version"],"updated":app["updated"],
                 "template":layout("template"),"position":layout("position"),"pinned":pinned,"archived":archived
             }))

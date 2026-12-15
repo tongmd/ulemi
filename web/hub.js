@@ -49,7 +49,7 @@ async function iconPNG(node,size) {
 const miniPath=id=>'/mini/'+encodeURIComponent(id)+'/';
 function pinRow(app) {
   const row=element('div','pin-row'), info=element('div');
-  const icon=appIcon(app.spec.title,Number(recordHash(app.id,10)));
+  const icon=appIcon(app.spec.title,app.spec.icon);
   const feedback=element('p','',bilingual('打开同一应用，数据保存在 Ulemi。','Opens this app with your Ulemi data.'));
   feedback.id='pin-feedback';
   info.append(element('strong','',app.spec.title),feedback);
@@ -63,12 +63,12 @@ function pinRow(app) {
       feedback.textContent=bilingual('请更新 Ulemi 安卓客户端后再添加。','Update Ulemi for Android to add shortcuts.');
       return;
     }
-    if (location.pathname===miniPath(app.id)) return showPinHelp(app);
     pin.disabled=true;
     try {
       await api('/api/apps/'+app.id+'/shortcut','PUT',data);
       await flush(app.id);
       if (current===app && pin.isConnected) {
+        if (location.pathname===miniPath(app.id)) return showPinHelp(app);
         const link=miniPath(app.id)+'?pin=1';
         // Leave the workspace and any unsent drafts intact.
         if (iosPhone) {
@@ -147,7 +147,7 @@ async function miniHub() {
       }));
       tile.dataset.demo=item.id;
       tile.setAttribute('aria-label',label);
-      tile.append(appIcon(label,Number(recordHash(existing?.id||item.id,10))),element('span','mini-name',label));
+      tile.append(appIcon(label,existing?.icon),element('span','mini-name',label));
       if (existing) tile.append(element('small','mini-open',bilingual('已添加','Added')));
       grid.append(tile);
     }
@@ -530,7 +530,7 @@ async function galleryChange({action,items,title},remote=false) {
       view.version++;
       if (view===current) {
         document.title=$('#stage-title').textContent=title;
-        $('#stage-icon').replaceChildren(appIcon(title,Number(recordHash(id,10))));
+        $('#stage-icon').replaceChildren(appIcon(title,view.spec.icon));
       }
     }
   }

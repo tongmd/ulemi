@@ -348,6 +348,7 @@ test('account tools require opt-in, isolate private reads, and execute approved 
       const declined=await send(prompt+' after removal');
       await declined.getByRole('button',{name:/Cancel|取消/}).click();
       await declined.locator('.desk-answer').waitFor();
+      if(mobile)await checkPhone(page,origin,send,drawer);
       assert.deepEqual(errors,[]);
       await page.close();
     }
@@ -355,3 +356,42 @@ test('account tools require opt-in, isolate private reads, and execute approved 
   }
   assert.deepEqual(errors,[]);
 });
+
+async function checkPhone(page,origin,send,drawer){
+  await page.addInitScript(()=>{
+    window.calls=[];
+    const postMessage=async({id,action})=>{
+      const data={status:{calendar:'granted',contacts:'granted'},'calendar.list':[],'contacts.find':[],
+        sms:{status:'sent'},'calendar.add':{id:'saved'}};
+      if(action==='calendar.add'||action==='sms')calls.push(action);
+      return {phone:id,ok:action in data,data:data[action]};
+    };
+    Object.defineProperty(window,'webkit',{value:{messageHandlers:{ulemiPhone:{postMessage}}}});
+  });
+  await page.goto(origin);
+  const click=name=>drawer.getByRole('button',{name,exact:true}).click();
+  await click('暂时跳过');
+  await page.evaluate(()=>{deviceGrants={'calendar.add':true,'calendar.list':true,'contacts.find':true};});
+  await send('明天下午三点和小林开会，请加到日历，再帮我写条短信');
+  await click('手动填写号码');
+  await drawer.locator('input[type=tel]').fill('+12025550123');
+  await click('核对日程');
+  await click('返回短信草稿');
+  const note=drawer.locator('textarea');
+  await note.fill('新的邀请');
+  assert.deepEqual(await page.evaluate(()=>calls),[]);
+  await page.evaluate(()=>{deviceGrants['calendar.add']=false;});
+  await click('核对日程');
+  await click('保存到手机');
+  await click('取消');
+  await click('返回短信草稿');
+  assert.equal(await note.inputValue(),'新的邀请');
+  await click('打开短信');
+  await drawer.getByText('短信已发送。').waitFor();
+  await click('核对日程');
+  await click('保存到手机');
+  await click('仅这次');
+  await drawer.getByText(/已加入日历/).waitFor();
+  assert.match(await drawer.innerText(),/短信已发送/);
+  assert.deepEqual(await page.evaluate(()=>calls),['sms','calendar.add']);
+}

@@ -297,7 +297,8 @@ async fn run_browser(spec: &AppSpec, required: bool, check: &Value) -> Api<Value
             "studioCss":include_str!("../../../../web/studio.css"),
             "css":include_str!("../../../../web/style.css")
         }),
-        AppSpec::Html { html, actions, .. } => json!({
+        AppSpec::Html { html, actions, icon, .. } => json!({
+            "icon":icon,
             "html":html, "required":required || !check.is_null(), "check":check, "css":mini_styles(html),
             "actions":actions.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
             "bridge":include_str!("../../../../web/runtime.js")
@@ -612,6 +613,18 @@ mod tests {
         let result = validate(&good).await.unwrap();
         assert_eq!(result["method"], "browser");
         assert_eq!(result["interaction"], "input+click");
+        let invisible = AppSpec::parse(
+            json!({"mode":"html","title":"Test","html":"<button>Go</button>",
+            "icon":{"bg":"#FFFFFF","paths":[["#113344","M200 200H300V300Z"]]}}),
+        )
+        .unwrap();
+        assert!(
+            validate(&invisible)
+                .await
+                .unwrap_err()
+                .1
+                .contains("contrast icon")
+        );
         let broken = html(r#"<button onclick="throw Error('broken click')">Run</button>"#);
         assert!(
             validate(&broken)
@@ -648,7 +661,7 @@ mod tests {
     #[ignore = "Requires Node, Playwright, and local sandboxed Chromium or Chrome"]
     async fn browser_distinguishes_restored_edits_and_positions_from_live_controls() {
         let source = r#"<main><button id="grip" style="position:absolute;top:60px;width:70px;height:45px">Move</button>
-        <input id="item" oninput="setTimeout(()=>localStorage.text=this.value,220)"></main>
+        <input id="item" aria-label="Note" oninput="setTimeout(()=>localStorage.text=this.value,220)"></main>
         <script>
         const grip=document.getElementById('grip');
         document.getElementById('item').value=localStorage.text||'';
@@ -669,6 +682,11 @@ mod tests {
         assert_eq!(report["writes"], 2);
         for (bad, steps, reason) in [
             (source.to_string(), &echo, "actual visible change"),
+            (
+                source.replace("aria-label", "data-label"),
+                &check,
+                "Missing accessible name",
+            ),
             (
                 source.replace("localStorage.text||", ""),
                 &check,
