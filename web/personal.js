@@ -1177,7 +1177,17 @@ function refreshConnectionCards(){
     ]);
     if(revision!==connectionRevision||document.hidden)return;
     if(info&&!loadDevice(info))return;
+    // Keep a newly resolved card in view only if the reader stayed at the bottom.
+    const last=cards.at(-1),thread=last.closest('#desk-turns');
+    const follow=thread && last.parentElement===thread.lastElementChild && last.querySelector('.link-hint') &&
+      thread.scrollHeight-thread.scrollTop-thread.clientHeight<36;
     for(const card of cards)if(card.isConnected)paintConnection(card,accounts,extensions,status,info);
+    if(follow){
+      const frame=thread.getBoundingClientRect(),box=last.getBoundingClientRect();
+      const turnStart=last.parentElement.getBoundingClientRect().top-frame.top-14;
+      const fitCard=Math.min(box.bottom-frame.bottom+8,box.top-frame.top-14);
+      thread.scrollTop+=Math.max(0,turnStart,fitCard);
+    }
   },65);
 }
 window.addEventListener('pageshow',refreshConnectionCards);
