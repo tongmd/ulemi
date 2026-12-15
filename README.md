@@ -80,9 +80,12 @@ cargo build --locked --release --bin ulemi
 
 | 入口 | 服务端配置 | 回调路径 |
 | --- | --- | --- |
-| Google | `ULEMI_GOOGLE_CLIENT_ID` 和 `ULEMI_GOOGLE_CLIENT_SECRET` | `/auth/google/callback` |
+| Google 登录 | `ULEMI_GOOGLE_CLIENT_ID` 和 `ULEMI_GOOGLE_CLIENT_SECRET` | `/auth/google/callback` |
+| Google 工具连接 | `ULEMI_GOOGLE_AGENT_CLIENT_ID` 和 `ULEMI_GOOGLE_AGENT_CLIENT_SECRET` | `/auth/google/callback` |
 | GitHub | `ULEMI_GITHUB_CLIENT_ID` 和 `ULEMI_GITHUB_CLIENT_SECRET` | `/auth/github/callback` |
 | 邮箱和密码 | `ULEMI_MAILER` 指向发信程序的绝对路径。程序从标准输入读取一行含 `to` 和 `code` 的 JSON，发信成功后以 0 退出 | 注册或重设密码时，在发起操作的 App 或网页输入六位验证码，五分钟内有效 |
+
+同时启用 Google 登录和工具连接时，请创建两个独立的 Web OAuth 客户端，分别登记同一个回调地址，例如 `https://ulemi.pages.dev/auth/google/callback`。登录客户端只用于身份验证，工具客户端用于连接和续期。工具客户端的 ID 或密钥缺失、与登录客户端重复时，Google 工具连接会关闭。两种功能可以单独启用。
 
 可选的 `ULEMI_SIGNIN_EMAILS` 用逗号分隔允许接收验证码的邮箱。未设置时，发信程序会为所有申请登录的有效地址发信。
 

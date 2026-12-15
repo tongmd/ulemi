@@ -12,6 +12,13 @@ struct Provider {
     scope: &'static str,
 }
 
+// The server's single-use OAuth state determines which client exchanges a
+// code. A callback parameter must never select the authority.
+enum ClientRole {
+    Login,
+    Connection,
+}
+
 fn provider(name: &str) -> Api<Provider> {
     match name {
         "google" => Ok(Provider {
@@ -44,17 +51,27 @@ fn unavailable() -> Fault {
 }
 
 impl Provider {
-    fn credentials(&self) -> Api<(String, String)> {
-        let read = |suffix: &str| {
-            std::env::var(format!(
-                "ULEMI_{}_CLIENT_{suffix}",
-                self.name.to_ascii_uppercase()
-            ))
-            .ok()
-            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
-            .ok_or_else(Fault::missing)
+    fn credentials(&self, role: ClientRole) -> Api<(String, String)> {
+        let prefix = match (self.name, role) {
+            ("google", ClientRole::Login) => "ULEMI_GOOGLE_CLIENT",
+            ("google", ClientRole::Connection) => "ULEMI_GOOGLE_AGENT_CLIENT",
+            ("github", _) => "ULEMI_GITHUB_CLIENT",
+            _ => return Err(Fault::missing()),
         };
-        Ok((read("ID")?, read("SECRET")?))
+        let read = |suffix: &str| {
+            std::env::var(format!("{prefix}_{suffix}"))
+                .ok()
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
+                .ok_or_else(Fault::missing)
+        };
+        let (id, secret) = (read("ID")?, read("SECRET")?);
+        if prefix == "ULEMI_GOOGLE_AGENT_CLIENT"
+            && (std::env::var("ULEMI_GOOGLE_CLIENT_ID").as_deref() == Ok(id.as_str())
+                || std::env::var("ULEMI_GOOGLE_CLIENT_SECRET").as_deref() == Ok(secret.as_str()))
+        {
+            return Err(Fault::missing());
+        }
+        Ok((id, secret))
     }
 
     fn callback(&self, origin: &str, verifier: &str) -> Api<String> {
@@ -109,12 +126,14 @@ impl Provider {
 }
 
 pub(super) fn enabled(name: &str) -> bool {
-    provider(name).and_then(|p| p.credentials()).is_ok()
+    provider(name)
+        .and_then(|p| p.credentials(ClientRole::Login))
+        .is_ok()
 }
 
 pub(super) fn begin(name: &str, origin: &str, state: &str, verifier: &str) -> Api<String> {
     let provider = provider(name)?;
-    let (id, _) = provider.credentials()?;
+    let (id, _) = provider.credentials(ClientRole::Login)?;
     provider.authorize(&id, origin, state, verifier)
 }
 
@@ -181,12 +200,17 @@ pub(super) fn for_service(service: &str) -> Option<&'static str> {
     } else {
         "google"
     };
-    (std::env::var_os("ULEMI_PUBLIC_ORIGIN").is_some() && enabled(name)).then_some(name)
+    std::env::var_os("ULEMI_PUBLIC_ORIGIN")?;
+    provider(name)
+        .ok()?
+        .credentials(ClientRole::Connection)
+        .ok()?;
+    Some(name)
 }
 
 pub(super) fn begin_link(service: &str, origin: &str, state: &str, verifier: &str) -> Api<String> {
     let mut p = provider(for_service(service).ok_or_else(denied)?)?;
-    let (client_id, _) = p.credentials()?;
+    let (client_id, _) = p.credentials(ClientRole::Connection)?;
     p.scope = scope(service).ok_or_else(denied)?;
     let mut url = p.authorize(&client_id, origin, state, verifier)?;
     if p.name == "google" {
@@ -195,9 +219,15 @@ pub(super) fn begin_link(service: &str, origin: &str, state: &str, verifier: &st
     Ok(url)
 }
 
-async fn exchange(name: &str, origin: &str, code: &str, verifier: &str) -> Api<(Value, Value)> {
+async fn exchange(
+    name: &str,
+    role: ClientRole,
+    origin: &str,
+    code: &str,
+    verifier: &str,
+) -> Api<(Value, Value)> {
     let provider = provider(name)?;
-    let (id, secret) = provider.credentials()?;
+    let (id, secret) = provider.credentials(role)?;
     let redirect = provider.callback(origin, verifier)?;
     if code.is_empty() || code.len() > 4096 || !code.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(denied());
@@ -236,7 +266,7 @@ async fn exchange(name: &str, origin: &str, code: &str, verifier: &str) -> Api<(
 }
 
 pub(super) async fn finish(name: &str, origin: &str, code: &str, verifier: &str) -> Api<String> {
-    let (user, _) = exchange(name, origin, code, verifier).await?;
+    let (user, _) = exchange(name, ClientRole::Login, origin, code, verifier).await?;
     provider(name)?.subject(&user)
 }
 
@@ -304,6 +334,7 @@ pub(super) async fn finish_link(
 ) -> Api<Value> {
     let (user, token) = exchange(
         for_service(service).ok_or_else(denied)?,
+        ClientRole::Connection,
         origin,
         code,
         verifier,
@@ -314,7 +345,7 @@ pub(super) async fn finish_link(
 
 pub(super) async fn renew(service: &str, old: &Value) -> Api<Value> {
     let provider = provider(for_service(service).ok_or_else(denied)?)?;
-    let (id, secret) = provider.credentials()?;
+    let (id, secret) = provider.credentials(ClientRole::Connection)?;
     let refresh = old["refresh"].as_str().ok_or_else(denied)?;
     let _slot = SLOTS.try_acquire().map_err(|_| unavailable())?;
     let response = CLIENT

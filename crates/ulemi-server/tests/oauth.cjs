@@ -51,6 +51,9 @@ test('same-account OAuth, PKCE, refresh and isolated grants survive restart', as
   await new Promise(r => testServer.close(r));
   const secrets = [randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()],
     pass = randomUUID();
+  const googleLogin = 'mock-google-login', googleAgent = 'mock-google-agent';
+  const loginSecret = randomUUID(), agentSecret = randomUUID();
+  secrets.push(loginSecret, agentSecret);
   const pending = new Map(),
     errors = [],
     metrics = { cal: 0, mcp: 0, refresh: 0, googleAuth: 0, githubAuth: 0, githubRead: 0 };
@@ -100,6 +103,9 @@ test('same-account OAuth, PKCE, refresh and isolated grants survive restart', as
         assert.equal(target, origin + '/auth/' + (g ? 'google' : 'github') + '/callback');
         assert.equal(sp.get('code_challenge_method'), 'S256');
         const scope = sp.get('scope');
+        const client = g ? (scope === 'openid' ? googleLogin : googleAgent) : 'mock';
+        assert.equal(sp.get('client_id'), client);
+        assert.ok(!sp.has('client_secret'));
         if (g && scope !== 'openid') {
           if (scope.includes('drive')) {
             assert.ok(scope.includes('/auth/drive.readonly') && scope.includes('/auth/drive.file'));
@@ -107,13 +113,15 @@ test('same-account OAuth, PKCE, refresh and isolated grants survive restart', as
           } else assert.ok(scope.includes('/auth/calendar.events'));
           assert.equal(sp.get('access_type'), 'offline');
         }
-        pending.set(id, { scope, target, challenge: sp.get('code_challenge') });
+        pending.set(id, { client, scope, target, challenge: sp.get('code_challenge') });
         return res.writeHead(303, { Location: target + '?state=' + sp.get('state') + '&code=' + id }).end();
       }
       if (p.endsWith('/token') || p.endsWith('/access_token')) {
         const g = p.startsWith('/oauth2.googleapis.com');
         const form = new URLSearchParams(raw);
         if (form.get('grant_type') === 'refresh_token') {
+          assert.equal(form.get('client_id'), googleAgent);
+          assert.equal(form.get('client_secret'), agentSecret);
           assert.equal(form.get('refresh_token'), secrets[1]);
           metrics.refresh++;
           return send({ scope: activeScope, access_token: secrets[2], expires_in: 3600 });
@@ -121,6 +129,8 @@ test('same-account OAuth, PKCE, refresh and isolated grants survive restart', as
         const code = form.get('code'),
           grant = pending.get(code);
         pending.delete(code);
+        assert.equal(form.get('client_id'), grant.client);
+        assert.equal(form.get('client_secret'), g ? (grant.client === googleLogin ? loginSecret : agentSecret) : 'mock');
         assert.equal(form.get('redirect_uri'), grant.target);
         assert.equal(createHash('sha256').update(form.get('code_verifier')).digest('base64url'), grant.challenge);
         if (g) {
@@ -183,7 +193,7 @@ test('same-account OAuth, PKCE, refresh and isolated grants survive restart', as
       await end;
     }
   }
-  async function start() {
+  async function start(overrides = {}) {
     child = spawn(bin, ['serve', '--port', String(bind), '--db', path.join(dir, 'state.redb')], {
       stdio: ['ignore', 'ignore', 'pipe'],
       env: {
@@ -195,9 +205,12 @@ test('same-account OAuth, PKCE, refresh and isolated grants survive restart', as
         CANON_URL: provider,
         ULEMI_GITHUB_CLIENT_ID: 'mock',
         ULEMI_GITHUB_CLIENT_SECRET: 'mock',
-        ULEMI_GOOGLE_CLIENT_ID: 'mock',
-        ULEMI_GOOGLE_CLIENT_SECRET: 'mock',
+        ULEMI_GOOGLE_CLIENT_ID: googleLogin,
+        ULEMI_GOOGLE_CLIENT_SECRET: loginSecret,
+        ULEMI_GOOGLE_AGENT_CLIENT_ID: googleAgent,
+        ULEMI_GOOGLE_AGENT_CLIENT_SECRET: agentSecret,
         ULEMI_PUBLIC_ORIGIN: origin,
+        ...overrides,
       },
     });
     await new Promise((resolve, reject) => {
@@ -351,6 +364,28 @@ test('same-account OAuth, PKCE, refresh and isolated grants survive restart', as
       assert.ok(!(await api(owner, 'connections')).find(s => s.id === id).account);
     }
     await mobile.close();
+    // Sign-in and account tools can be configured independently. Missing
+    // credentials and accidentally reused clients never enable Google tools.
+    for (const [env, loginEnabled, toolsEnabled] of [
+      [{ ULEMI_GOOGLE_AGENT_CLIENT_ID: undefined, ULEMI_GOOGLE_AGENT_CLIENT_SECRET: undefined }, true, false],
+      [{ ULEMI_GOOGLE_AGENT_CLIENT_SECRET: '' }, true, false],
+      [{ ULEMI_GOOGLE_AGENT_CLIENT_ID: googleLogin, ULEMI_GOOGLE_AGENT_CLIENT_SECRET: loginSecret }, true, false],
+      [{ ULEMI_GOOGLE_AGENT_CLIENT_ID: googleLogin }, true, false],
+      [{ ULEMI_GOOGLE_AGENT_CLIENT_SECRET: loginSecret }, true, false],
+      [{ ULEMI_GOOGLE_CLIENT_ID: undefined, ULEMI_GOOGLE_CLIENT_SECRET: undefined }, false, true],
+    ]) {
+      await stop();
+      await start(env);
+      const options = await (await guest.request.get('/auth/options')).json();
+      assert.equal(options.google, loginEnabled);
+      assert.ok(options.github);
+      const services = await api(guest, 'connections');
+      assert.equal(services.some(s => s.oauth === 'google'), toolsEnabled);
+      assert.ok(services.some(s => s.oauth === 'github'));
+      await api(guest, 'connections/calendar/authorize', 'POST', { expected: '' }, toolsEnabled ? 200 : 404);
+      const launch = await guest.request.get('/auth/google', { maxRedirects: 0 });
+      assert.equal(launch.status(), loginEnabled ? 303 : 404);
+    }
     assert.deepEqual(errors, []);
   } finally {
     await stop();

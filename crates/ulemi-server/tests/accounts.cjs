@@ -35,6 +35,7 @@ test('browser challenges, single-use device codes and durable isolated workspace
       stdio:['ignore','ignore','pipe'],env:{HOME:dir,PATH:process.env.PATH,CANON_URL:origin,
         OPENAI_BASE_URL:origin+'/unused',ULEMI_TOKEN:password,ULEMI_MAILER:mailer,ULEMI_SIGNIN_EMAILS:'guest@example.test',ULEMI_PUBLIC_ORIGIN:origin,
         ULEMI_GOOGLE_CLIENT_ID:'test-google',ULEMI_GOOGLE_CLIENT_SECRET:'test-only-not-shared',
+        ULEMI_GOOGLE_AGENT_CLIENT_ID:'test-google-agent',ULEMI_GOOGLE_AGENT_CLIENT_SECRET:'agent-only-not-shared',
         ULEMI_GITHUB_CLIENT_ID:'test-github',ULEMI_GITHUB_CLIENT_SECRET:'test-only-not-shared'}
     });
     let log='';
@@ -61,6 +62,7 @@ test('browser challenges, single-use device codes and durable isolated workspace
     const start=await getNoRedirect(anon,'/auth/'+provider+'?next=/login%3Fdevice%3D1');
     const url=new URL(start.headers().location), params=url.searchParams;
     assert.equal(url.hostname,host);
+    if(provider==='google')assert.equal(params.get('client_id'),'test-google');
     assert.equal(params.get('redirect_uri'),origin+'/auth/'+provider+'/callback');
     assert.equal(params.get('code_challenge_method'),'S256');
     assert.ok(params.get('state').length>=32);
@@ -165,7 +167,9 @@ test('browser challenges, single-use device codes and durable isolated workspace
     ]);
     assert.equal(response.status(),200);
     assert.ok(start,'OAuth authorization did not leave the workspace');
-    const scopes=new URL(start.url()).searchParams.get('scope');
+    const auth=new URL(start.url()).searchParams;
+    assert.equal(auth.get('client_id'),'test-google-agent');
+    const scopes=auth.get('scope');
     assert.ok(scopes.includes('/auth/calendar.events') && !scopes.includes('drive'));
     assert.deepEqual(errors,[]);
     await view.close();
