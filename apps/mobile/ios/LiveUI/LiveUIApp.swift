@@ -440,7 +440,7 @@ struct ConnectionView: View {
 
                             Link(destination: Connection.browserLoginURL) {
                                 HStack(spacing: 6) {
-                                    Text(localText("Google, GitHub or email", "Google、GitHub 或邮箱登录"))
+                                    Text(localText("Get a login code in browser", "用浏览器获取登录码"))
                                         .multilineTextAlignment(.center)
                                         .fixedSize(horizontal: false, vertical: true)
                                     Image(systemName: "arrow.up.right")

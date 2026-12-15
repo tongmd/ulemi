@@ -12,6 +12,6 @@
     <string name="empty_password">请先输入登录码或密码</string>
     <string name="no_browser">未找到可用的浏览器</string>
     <string name="invalid_code">登录码无效或已使用，请重新获取</string>
-    <string name="browser_login">用 Google、GitHub 或邮箱继续</string>
+    <string name="browser_login">用浏览器获取登录码</string>
     <string name="logout_unconfirmed">已退出本机，服务器暂未确认注销。</string>
 </resources>

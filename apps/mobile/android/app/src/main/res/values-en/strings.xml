@@ -12,6 +12,6 @@
     <string name="empty_password">Please enter a login code or password</string>
     <string name="no_browser">No browser app available</string>
     <string name="invalid_code">This login code is invalid or already used, please get a new one</string>
-    <string name="browser_login">Continue with Google, GitHub, or email</string>
+    <string name="browser_login">Get a login code in your browser</string>
     <string name="logout_unconfirmed">Signed out locally. Server sign-out could not be confirmed.</string>
 </resources>

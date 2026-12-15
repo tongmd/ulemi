@@ -119,7 +119,9 @@ fn build(
     if name.starts_with("github_") {
         let endpoint = format!("https://api.github.com/{}", argv[5]);
         let fields = argv[6..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .filter_map(|p| p[1].split_once('='))
             .collect::<HashMap<_, _>>();
         return Ok(if write(name) {
