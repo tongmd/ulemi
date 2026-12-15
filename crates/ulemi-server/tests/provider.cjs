@@ -74,7 +74,8 @@ test('provider selection requires workspace consent and keeps keys out of the UI
   });
   await page.goto(origin);
   async function open() {
-    await page.click('#menu');
+    if (!await page.isVisible('#menu-panel')) await page.click('#menu');
+    if (!await page.isVisible('.menu-row')) await page.click('.menu-more-summary');
     await page.click('#studio');
     await page.locator('[data-tab=prompts][aria-pressed=true]').waitFor();
     await page.click('[data-tab=provider]');

@@ -139,7 +139,7 @@ extension BrowserModel {
         guard authenticated, workspaceReady, let expected = connection, let target = webView else { return nil }
         return { [weak self, weak target] envelope, completion in
             guard let self, let target, self.connection == expected, self.webView === target,
-                  self.authenticated, self.workspaceReady, let url = target.url, expected.contains(url) else {
+                  self.authenticated, self.workspaceReady, PhonePolicy.workspace(target.url, connection: expected) else {
                 completion(.failure(NSError(domain: "UlemiDevices", code: 1, userInfo: [NSLocalizedDescriptionKey: localText("Your workspace changed. Reopen Devices & sensors from the current account.", "工作区已更换，请从当前账户重新打开设备与传感器。")])))
                 return
             }

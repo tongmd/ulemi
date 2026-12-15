@@ -88,7 +88,6 @@ func localText(_ english: String, _ chinese: String) -> String {
 }
 
 enum OnboardingPolicy {
-    static func shouldPresent(signedIn: Bool, completed: Bool) -> Bool { signedIn && !completed }
     static func launchDelay(reduceMotion: Bool) -> UInt64 { reduceMotion ? 0 : 650_000_000 }
 }
 

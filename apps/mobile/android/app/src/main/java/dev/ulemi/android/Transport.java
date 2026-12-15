@@ -31,6 +31,14 @@ final class Transport {
         return path != null && !path.contains("..") && !path.startsWith("/auth/") && !path.equals("/login");
     }
 
+    // Only the authenticated shell is a native client. API responses, media
+    // files and app HTML must never become a privileged top document.
+    static boolean shell(Uri uri) {
+        if (!trusted(uri)) return false;
+        String path = uri.getEncodedPath();
+        return "/".equals(path) || (path != null && path.matches("/mini/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}/"));
+    }
+
     private final String auth;
     private final ExecutorService writes = new ThreadPoolExecutor(4, 6, 30, TimeUnit.SECONDS,
         new ArrayBlockingQueue<>(64));
@@ -148,18 +156,41 @@ final class Transport {
 
     // WebResourceRequest omits POST bodies. Give the top document a dedicated
     // message port for JSON mutations and send replies only to that port.
-    void attach(WebView view) {
+    void detach() {
+        if (port != null) {
+            port.close();
+            port = null;
+        }
+    }
+
+    void attach(WebView view, PhoneTools phone) {
+        detach();
         WebMessagePort[] pair = view.createWebMessageChannel();
         port = pair[0];
         port.setWebMessageCallback(new WebMessagePort.WebMessageCallback() {
             @Override public void onMessage(WebMessagePort sender, WebMessage message) {
                 try {
+                    if (closed || port != sender || !shell(Uri.parse(view.getUrl()))) return;
                     JSONObject q = new JSONObject(message.getData());
                     int id = q.getInt("id");
+                    if (id <= 0) return;
+                    if (q.has("action")) {
+                        java.util.function.Consumer<String> reply = answer -> {
+                            if (!closed && port == sender) sender.postMessage(new WebMessage(answer));
+                        };
+                        if ("connect".equals(q.optString("action"))) {
+                            // A status check, restored tab or generated app must never
+                            // trigger the system permission sheet on its own.
+                            view.evaluateJavascript("navigator.userActivation?.isActive === true", active -> {
+                                if (!closed && port == sender) phone.request(id, q, reply, "true".equals(active));
+                            });
+                        } else phone.request(id, q, reply, false);
+                        return;
+                    }
                     try {
                         writes.execute(() -> {
                             String reply = mutate(q, id);
-                            view.post(() -> { if (!closed) sender.postMessage(new WebMessage(reply)); });
+                            view.post(() -> { if (!closed && port == sender) sender.postMessage(new WebMessage(reply)); });
                         });
                     } catch (RejectedExecutionException busy) {
                         sender.postMessage(new WebMessage("[" + id + ",503,\"{}\"]"));
@@ -201,7 +232,7 @@ final class Transport {
 
     void close() {
         closed = true;
-        if (port != null) port.close();
+        detach();
         writes.shutdownNow();
         new Thread(() -> open.forEach(this::release)).start();
     }

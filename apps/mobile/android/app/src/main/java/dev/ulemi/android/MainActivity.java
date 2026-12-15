@@ -27,6 +27,8 @@ public final class MainActivity extends Activity {
     private HomeIcons icons;
     private volatile Transport transport;
     private Credentials credentials;
+    private PhoneTools phone;
+    private int navigation;
     private View login, progress;
     private Button submit, browserLogin;
     private EditText password;
@@ -76,7 +78,7 @@ public final class MainActivity extends Activity {
         configure(findViewById(R.id.root));
         credentials = new Credentials(this);
         WebSettings settings = web.getSettings();
-        settings.setUserAgentString(settings.getUserAgentString() + " UlemiAndroid/3 UlemiLocale/" + language.getLanguage());
+        settings.setUserAgentString(settings.getUserAgentString() + " UlemiAndroid/3 UlemiPhone/1 UlemiLocale/" + language.getLanguage());
         web.setWebViewClient(new Workspace());
         submit.setOnClickListener(view -> connect());
         password.setOnEditorActionListener((view, action, event) -> {
@@ -146,11 +148,14 @@ public final class MainActivity extends Activity {
     private void openWorkspace(String pass) {
         secret = pass;
         transport = new Transport(pass);
+        phone = new PhoneTools(this, this::signOut);
         web.postDelayed(timeout, 30000);
         web.loadUrl(HOME);
     }
 
     private void disconnect() {
+        if (phone != null) phone.close();
+        phone = null;
         if (transport != null) transport.close();
         transport = null;
     }
@@ -178,37 +183,55 @@ public final class MainActivity extends Activity {
         if (reason != 0) message.setText(reason);
     }
 
+    private void signOut() {
+        if (secret == null) return;
+        String previous = secret;
+        failure(0);
+        WebStorage.getInstance().deleteAllData();
+        CookieManager.getInstance().removeAllCookies(null);
+        web.loadUrl("about:blank");
+        web.clearHistory();
+        web.clearCache(true);
+        new Thread(() -> {
+            try { Transport.logout(previous); }
+            catch (java.io.IOException e) {
+                runOnUiThread(() -> {
+                    if (!isDestroyed() && secret == null) Toast.makeText(MainActivity.this,
+                        R.string.logout_unconfirmed, Toast.LENGTH_LONG).show();
+                });
+            }
+        }).start();
+    }
+
+    @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (phone != null) phone.permissionsResult(request);
+    }
+
     private final class Workspace extends WebViewClient {
+        @Override public void onPageStarted(WebView view, String url, android.graphics.Bitmap icon) {
+            navigation++;
+            ready = false;
+            if (transport != null) transport.detach();
+            if (phone != null) phone.detach();
+        }
+
         @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
             Transport session = transport;
-            if (session == null || !trusted(request.getUrl()) || !"GET".equals(request.getMethod()))
+            if (session == null || !trusted(request.getUrl()) || !"GET".equals(request.getMethod())
+                    || (request.isForMainFrame() && !shell(request.getUrl())))
                 return Transport.error(403);
             return session.get(request.getUrl());
         }
 
         @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
             Uri uri = request.getUrl();
-            if (workspace(uri)) return false;
+            if (request.isForMainFrame() ? shell(uri) : workspace(uri)) return false;
             if (!request.isForMainFrame() || !request.hasGesture() || !ready) return true;
             if ("ulemi".equals(uri.getScheme()) && "pin".equals(uri.getEncodedAuthority())) {
                 icons.request(uri);
             } else if ("ulemi://logout".equals(uri.toString())) {
-                String previous = secret;
-                failure(0);
-                WebStorage.getInstance().deleteAllData();
-                CookieManager.getInstance().removeAllCookies(null);
-                web.loadUrl("about:blank");
-                web.clearHistory();
-                web.clearCache(true);
-                new Thread(() -> {
-                    try { Transport.logout(previous); }
-                    catch (java.io.IOException e) {
-                        runOnUiThread(() -> {
-                            if (!isDestroyed() && secret == null) Toast.makeText(MainActivity.this,
-                                R.string.logout_unconfirmed, Toast.LENGTH_LONG).show();
-                        });
-                    }
-                }).start();
+                signOut();
             } else if ("https".equals(uri.getScheme()) && uri.getUserInfo() == null) openBrowser(uri);
             return true;
         }
@@ -223,12 +246,14 @@ public final class MainActivity extends Activity {
         }
 
         @Override public void onPageFinished(WebView view, String url) {
-            if (!workspace(Uri.parse(url)) || secret == null || ready || submit.isEnabled()) return;
+            if (!shell(Uri.parse(url)) || secret == null || ready || submit.isEnabled()) return;
+            int current = navigation;
             web.evaluateJavascript("!!(document.getElementById('goal') && typeof askDesk==='function')", loaded -> {
-                if (isDestroyed() || submit.isEnabled() || ready) return;
+                if (isDestroyed() || submit.isEnabled() || ready || navigation != current
+                        || web.getUrl() == null || !shell(Uri.parse(web.getUrl()))) return;
                 if (!"true".equals(loaded)) { failure(R.string.network_error); return; }
                 web.removeCallbacks(timeout);
-                transport.attach(web);
+                transport.attach(web, phone);
                 ready = true;
                 credentials.remember(secret);
                 progress.setVisibility(View.GONE);
@@ -246,7 +271,9 @@ public final class MainActivity extends Activity {
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
                 android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::handleBack);
         }
-        if (Build.VERSION.SDK_INT >= 35) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(false);
+            root.setFitsSystemWindows(false);
             root.setOnApplyWindowInsetsListener((view, insets) -> {
                 var safe = insets.getInsets(WindowInsets.Type.systemBars() |
                     WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
@@ -298,6 +325,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         web.removeCallbacks(timeout);
+        if (picker != null) picker.onReceiveValue(null);
         disconnect();
         icons.close();
         web.destroy();

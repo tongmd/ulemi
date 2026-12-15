@@ -5,3 +5,8 @@
 "NSLocalNetworkUsageDescription" = "在你查找设备时，发现当前网络内广播 HTTP 或 MQTT 服务的设备。";
 "NSMotionUsageDescription" = "开始读取时显示运动、气压和相对高度数据。";
 "NSLocationWhenInUseUsageDescription" = "在你请求时获取当前位置，可由你决定是否将位置添加到工作区指令。";
+"NSCalendarsUsageDescription" = "按你的要求查看空闲时间，向个人日历添加日程。";
+"NSCalendarsFullAccessUsageDescription" = "按你的要求查看空闲时间，向个人日历添加日程。";
+"NSRemindersUsageDescription" = "按你的要求在提醒事项中创建定时提醒。";
+"NSRemindersFullAccessUsageDescription" = "按你的要求在提醒事项中创建定时提醒。";
+"NSContactsUsageDescription" = "按姓名查找联系人并准备短信草稿，发送由你决定。";

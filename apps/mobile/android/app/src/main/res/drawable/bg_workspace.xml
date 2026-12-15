@@ -14,9 +14,9 @@
         <shape android:shape="rectangle">
             <gradient
                 android:centerX="0.5"
-                android:centerY="0.18"
-                android:endColor="#00FFFFFF"
-                android:gradientRadius="320dp"
+                android:centerY="0.2"
+                android:endColor="#00FFFDF8"
+                android:gradientRadius="280dp"
                 android:startColor="@color/ulemi_mist_highlight"
                 android:type="radial" />
         </shape>

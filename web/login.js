@@ -3,7 +3,7 @@ const el = id => document.getElementById(id);
 const query = new URLSearchParams(location.search);
 const device = query.get('device') === '1';
 const next = query.get('next') || '';
-const destination = device ? '/login?device=1' : /^\/mini\/[\w-]+\/$/.test(next) ? next : '/';
+const destination = device ? '/login?device=1' : /^\/(?:mini\/[\w.-]{1,96}\/|auth\/link\/[a-f0-9]{64})$/.test(next) ? next : '/';
 const selected = localStorage.getItem('ulemi.language');
 function regionalLanguage() {
   const native = navigator.userAgent.match(/ UlemiLocale\/(zh|en)\b/);

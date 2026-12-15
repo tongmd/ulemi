@@ -12,6 +12,8 @@ pub(super) struct Create {
     first_at: u64,
     interval_ms: u64,
     confirmed: bool,
+    topic: Option<String>,
+    time_zone: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -30,6 +32,8 @@ struct Schedule {
     expected_version: u64,
     first_at: u64,
     interval_ms: u64,
+    topic: Option<String>,
+    time_zone: Option<String>,
     enabled: bool,
     next_at: u64,
     last_at: Option<u64>,
@@ -67,6 +71,82 @@ fn approved(app: &Value, action: &str, version: u64) -> Api<Value> {
     Ok(json!(plan))
 }
 
+// Order unread results newest first. These are pointers into the immutable
+// job history. Displaying one batch never acknowledges a different one.
+fn results(app: &str, id: &str) -> String {
+    format!("schedule/{ACCOUNT}/{app}/{id}/")
+}
+
+fn unread(path: &str, slot: u64) -> String {
+    format!("{path}unread/{:020}", u64::MAX - slot)
+}
+
+// The same transaction that finishes a run publishes its result. An empty
+// paper check updates the receipt but must not displace the last delivery.
+pub(super) fn publish(state: &State, app: &str, row: &Value, changes: &mut Vec<Change>) {
+    let (Some(id), Some(slot)) = (
+        row["context"]["schedule"].as_str(),
+        row["context"]["slot"].as_u64(),
+    ) else {
+        return;
+    };
+    if row["status"] != "done" || !identifier(id) || row["id"] != format!("sched-{id}-{slot}") {
+        return;
+    }
+    let db = state.store.snapshot();
+    let Some(schedule) = db.get(Table::Preferences, &format!("{}{id}", prefix(app))) else {
+        return;
+    };
+    let items = row["sources"].as_array().map_or(0, Vec::len);
+    if schedule["last_at"] != slot || (schedule["topic"].is_string() && items == 0) {
+        return;
+    }
+    let path = results(app, id);
+    let batch = json!({"job_id":row["id"],"slot":slot,"at":row["finished"],"items":items});
+    changes.push(Change(
+        Table::Activity,
+        format!("{path}latest"),
+        Some(batch.clone()),
+    ));
+    changes.push(Change(Table::Activity, unread(&path, slot), Some(batch)));
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReadBatch {
+    slot: u64,
+}
+
+pub(super) async fn mark_read(
+    Extract(state): Extract<State>,
+    Path((app, id)): Path<(String, String)>,
+    Json(input): Json<ReadBatch>,
+) -> Api<Json<Value>> {
+    let (key, _) = lookup(&state.store, &app, &id)?;
+    let target = unread(&results(&app, &id), input.slot);
+    // Deleting this exact slot is idempotent under concurrent device reads.
+    // The schedule row itself is also a guard on an in-flight workflow.
+    // Editing that row to mark a result read would cancel the next check.
+    if state
+        .store
+        .snapshot()
+        .get(Table::Activity, &target)
+        .is_some()
+    {
+        state
+            .store
+            .write(Mutation {
+                guards: vec![Guard::Present(Table::Preferences, key.clone())],
+                changes: vec![Change(Table::Activity, target, None)],
+                ..Mutation::default()
+            })
+            .await?;
+    }
+    let db = state.store.snapshot();
+    let s = read(db.get(Table::Preferences, &key).ok_or(Error::Missing)?)?;
+    Ok(Json(s.view(&db, app_row(&db, &app)?)))
+}
+
 impl Schedule {
     fn current(&self, app: &Value) -> bool {
         approved(app, &self.action, self.expected_version).is_ok_and(|plan| plan == self.approved)
@@ -95,8 +175,20 @@ impl Schedule {
                 json!("interrupted")
             }
         });
+        let path = results(&self.app_id, &self.id);
+        let pending = db
+            .prefix(Table::Activity, &format!("{path}unread/"))
+            .next()
+            .map(|(_, b)| b.clone());
+        let batch = pending
+            .as_ref()
+            .or_else(|| db.get(Table::Activity, &format!("{path}latest")));
         json!({
+            "unread":pending.is_some(),"batch":batch,
+            "last_checked_at":job.and_then(|j|j.get("finished")),
+            "new_items":job.and_then(|j|j["sources"].as_array()).map_or(0,Vec::len),
             "id":self.id, "app_id":self.app_id, "action":self.action, "prompt":self.prompt,
+            "title":app["spec"]["title"],"topic":self.topic,"time_zone":self.time_zone,
             "expected_version":self.expected_version, "first_at":self.first_at,
             "interval_ms":self.interval_ms, "enabled":active, "stale":stale,
             "next_at":active.then_some(self.next_at), "last_at":self.last_at,
@@ -105,10 +197,73 @@ impl Schedule {
         })
     }
 
-    // Preserve the user's first instant as the phase, even after a late wake.
-    fn slot(&self, at: u64) -> u64 {
-        at - (at - self.first_at) % self.interval_ms
+    // Calendar repeats follow local wall time. At a DST fold take the
+    // earlier instant; at a missing hour advance to the first valid minute.
+    fn window(&self, at: u64) -> (u64, u64) {
+        use chrono::{DateTime, TimeZone};
+        let base = at - (at - self.first_at) % self.interval_ms;
+        let fixed = (base, base + self.interval_ms);
+        if !matches!(self.interval_ms, 86_400_000 | 604_800_000) {
+            return fixed;
+        }
+        let Some(tz) = self
+            .time_zone
+            .as_ref()
+            .and_then(|z| z.parse::<chrono_tz::Tz>().ok())
+        else {
+            return fixed;
+        };
+        let Some(first) = DateTime::from_timestamp_millis(self.first_at as i64) else {
+            return fixed;
+        };
+        let start = first.with_timezone(&tz).naive_local();
+        let days = (self.interval_ms / 86_400_000) as i64;
+        let instant = |n: i64| {
+            if n == 0 {
+                return Some(self.first_at);
+            }
+            let day = start.checked_add_signed(chrono::Duration::try_days(days * n)?)?;
+            (0..=180).find_map(|m| {
+                let t = day.checked_add_signed(chrono::Duration::minutes(m))?;
+                tz.from_local_datetime(&t)
+                    .earliest()
+                    .map(|t| t.timestamp_millis() as u64)
+            })
+        };
+        let n = ((at - self.first_at) / self.interval_ms) as i64;
+        for k in (n - 1).max(0)..=n + 1 {
+            if let (Some(a), Some(b)) = (instant(k), instant(k + 1))
+                && a <= at
+                && b > at
+            {
+                return (a, b);
+            }
+        }
+        fixed
     }
+}
+
+pub(super) async fn all(Extract(state): Extract<State>) -> Api<Json<Value>> {
+    let db = state.store.snapshot();
+    let mut rows = Vec::new();
+    for (_, raw) in db.prefix(Table::Preferences, &prefix_root()) {
+        let s = read(raw)?;
+        let Ok(app) = app_row(&db, &s.app_id) else {
+            continue;
+        };
+        let mut row = s.view(&db, app);
+        if let Some(job) = s.last_job(&db) {
+            row["summary"] = json!(
+                job["answer"]
+                    .as_str()
+                    .or_else(|| job["error"].as_str())
+                    .map(|v| v.chars().take(240).collect::<String>())
+            );
+        }
+        rows.push(row);
+    }
+    rows.sort_by_key(|r| r["next_at"].as_u64().unwrap_or(u64::MAX));
+    Ok(Json(Value::Array(rows)))
 }
 
 pub(super) async fn list(
@@ -146,7 +301,25 @@ pub(super) async fn create(
         &input.action,
         version,
     )?;
+    if let Some(ref zone) = input.time_zone
+        && zone.parse::<chrono_tz::Tz>().is_err()
+    {
+        return Err(Fault::bad("Invalid time zone"));
+    }
+    let paper = plan["steps"][0]["op"] == "search_papers";
+    let topic = input.topic.map(|v| v.trim().to_owned());
+    if paper != topic.is_some()
+        || topic
+            .as_ref()
+            .is_some_and(|v| v.is_empty() || v.len() > 400 || v.chars().any(char::is_control))
+    {
+        return Err(Fault::bad(
+            "Confirm a fixed public search topic for this watch",
+        ));
+    }
     let schedule = Schedule {
+        topic,
+        time_zone: input.time_zone,
         id: new_id(),
         app_id: id.clone(),
         action: input.action,
@@ -179,6 +352,8 @@ pub(super) async fn create(
     let saved = read(db.get(Table::Preferences, &key).ok_or(Error::Missing)?)?;
     if saved.approved != schedule.approved
         || saved.expected_version != version
+        || saved.topic != schedule.topic
+        || saved.time_zone != schedule.time_zone
         || saved.first_at != input.first_at
         || saved.interval_ms != input.interval_ms
     {
@@ -227,7 +402,7 @@ pub(super) async fn update(
         s.retry_unless_present = None;
         let at = now() as u64;
         if s.enabled && s.next_at <= at {
-            s.next_at = s.slot(at) + s.interval_ms;
+            s.next_at = s.window(at).1;
         }
         state.store.write(change(key, old, Some(&s))).await?;
     }
@@ -240,7 +415,13 @@ pub(super) async fn remove(
     Path((app, id)): Path<(String, String)>,
 ) -> Api<StatusCode> {
     let (key, old) = lookup(&state.store, &app, &id)?;
-    state.store.write(change(key, old, None)).await?;
+    state
+        .store
+        .write_pruning(
+            change(key, old, None),
+            vec![(Table::Activity, results(&app, &id))],
+        )
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -268,8 +449,8 @@ async fn dispatch(state: State, key: String, at: u64) -> Api<()> {
             s.last_at.ok_or(Error::Storage)?
         } else if s.next_at <= at {
             // Coalesce downtime into a single latest due slot, never a burst.
-            let slot = s.slot(at);
-            s.next_at = slot + s.interval_ms;
+            let (slot, next) = s.window(at);
+            s.next_at = next;
             s.last_at = Some(slot);
             s.retry_unless_present = Some(format!("turn/{}/{}", s.app_id, s.request_id(slot)));
             slot
@@ -284,7 +465,7 @@ async fn dispatch(state: State, key: String, at: u64) -> Api<()> {
     let turn = agent::Turn {
         request_id: s.request_id(slot),
         prompt: s.prompt.clone(),
-        context: Value::Null,
+        context: json!({"schedule":s.id,"slot":slot}),
         action: Some(s.action.clone()),
         expected_version: Some(s.expected_version),
     };
@@ -297,6 +478,75 @@ async fn dispatch(state: State, key: String, at: u64) -> Api<()> {
         return Err(err);
     }
     Ok(())
+}
+
+// Resolve the claimed slot again at execution. Only the stored approval
+// supplies the topic; callers cannot inject a different query as app context.
+pub(super) fn claim(
+    db: &StoreSnapshot,
+    app: &str,
+    action: &str,
+    context: &Value,
+) -> Result<Option<(Guard, String, Option<String>)>, String> {
+    let Some(id) = context["schedule"].as_str() else {
+        return Ok(None);
+    };
+    let key = format!("{}{id}", prefix(app));
+    let row = db
+        .get(Table::Preferences, &key)
+        .ok_or("Schedule was removed")?;
+    if !identifier(id)
+        || row["enabled"] != true
+        || row["action"] != action
+        || row["last_at"] != context["slot"]
+        || !context["slot"].is_u64()
+    {
+        return Err("Schedule is no longer active".into());
+    }
+    Ok(Some((
+        Guard::Expected(Table::Preferences, key, Some(row.clone())),
+        id.to_string(),
+        row["topic"].as_str().map(str::to_owned),
+    )))
+}
+
+// Retry only a transient read failure, never the action or its storage effects.
+// Recheck the original approved slot after the delay and before any network I/O.
+pub(super) async fn paper_search<F: Future<Output = Result<Value, String>> + Send>(
+    state: &State,
+    app: &str,
+    action: &str,
+    context: &Value,
+    query: &str,
+    request: impl Fn() -> F,
+) -> Result<Value, String> {
+    let first = request().await;
+    let Some(id) = context["schedule"].as_str() else {
+        return first;
+    };
+    if !matches!(&first,Err(e) if matches!(e.as_str(), "fetch timed out" | "fetch interrupted" | "fetch failed" | "DNS lookup failed"))
+    {
+        return first;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    {
+        let db = state.store.snapshot();
+        let key = format!("{}{id}", prefix(app));
+        let schedule = db
+            .get(Table::Preferences, &key)
+            .and_then(|r| read(r).ok())
+            .ok_or("Schedule was removed")?;
+        if !schedule.enabled
+            || schedule.action != action
+            || schedule.topic.as_deref() != Some(query)
+            || schedule.last_at.is_none()
+            || schedule.last_at != context["slot"].as_u64()
+            || !app_row(&db, app).is_ok_and(|a| schedule.current(a))
+        {
+            return Err("Schedule is no longer active".into());
+        }
+    }
+    request().await
 }
 
 pub(super) fn spawn(state: State) {
@@ -363,6 +613,8 @@ mod tests {
 
     fn input() -> Create {
         Create {
+            time_zone: None,
+            topic: None,
             request_id: "new".into(),
             action: "remaining".into(),
             expected_version: 1,
@@ -376,6 +628,35 @@ mod tests {
         create(Extract(state.clone()), Path("pack".into()), Json(body))
             .await
             .map(|v| v.0)
+    }
+
+    #[test]
+    fn local_morning_survives_both_dst_changes() {
+        let ts = |s: &str| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .unwrap()
+                .timestamp_millis() as u64
+        };
+        let first = ts("2026-03-07T08:00:00-05:00");
+        let s = Schedule {
+            id: "daily".into(),
+            app_id: "p".into(),
+            action: "watch".into(),
+            prompt: String::new(),
+            approved: Value::Null,
+            expected_version: 1,
+            first_at: first,
+            interval_ms: 86_400_000,
+            topic: Some("robot".into()),
+            time_zone: Some("America/New_York".into()),
+            enabled: true,
+            next_at: first,
+            last_at: None,
+            retry_unless_present: None,
+        };
+        assert_eq!(s.window(first).1 - first, 23 * 3_600_000);
+        let oct = ts("2026-10-31T08:00:00-04:00");
+        assert_eq!(s.window(oct).1 - oct, 25 * 3_600_000);
     }
 
     #[tokio::test]
@@ -476,6 +757,163 @@ mod tests {
                 .get(Table::Preferences, &key)
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn empty_checks_preserve_batches_and_concurrent_reads_only_clear_the_open_slot() {
+        let (_dir, state) = setup().await;
+        let (_other_dir, other) = setup().await;
+        let app =
+            json!({"id":"pack","version":1,"spec":library::app("paper-watch", false).unwrap()});
+        state
+            .store
+            .write(Mutation {
+                changes: vec![Change(Table::Apps, account_key("pack"), Some(app))],
+                ..Mutation::default()
+            })
+            .await
+            .unwrap();
+        let schedule = submit(
+            &state,
+            Create {
+                action: "watch".into(),
+                topic: Some("multimodal reasoning".into()),
+                ..input()
+            },
+        )
+        .await
+        .unwrap();
+        let id = schedule["id"].as_str().unwrap();
+        let target = || Path(("pack".to_string(), id.to_string()));
+        let snapshot = || all(Extract(state.clone()));
+        let acknowledge =
+            |slot| mark_read(Extract(state.clone()), target(), Json(ReadBatch { slot }));
+        // Publish two deliveries and an empty check without external HTTP.
+        for (slot, count) in [(10_000, 2), (70_000, 1), (130_000, 0)] {
+            let (key, raw) = lookup(&state.store, "pack", id).unwrap();
+            let mut s = read(&raw).unwrap();
+            s.last_at = Some(slot);
+            s.next_at = slot + 60_000;
+            state.store.write(change(key, raw, Some(&s))).await.unwrap();
+            let request = s.request_id(slot);
+            let row = json!({"id":request,"status":"done","context":{"schedule":id,"slot":slot},
+                "finished":slot+100,"sources":vec![Value::Null;count]});
+            let mut changes = vec![Change(
+                Table::Jobs,
+                format!("turn/pack/{request}"),
+                Some(row.clone()),
+            )];
+            publish(&state, "pack", &row, &mut changes);
+            state
+                .store
+                .write(Mutation {
+                    changes,
+                    ..Mutation::default()
+                })
+                .await
+                .unwrap();
+        }
+        let paused = update(
+            Extract(state.clone()),
+            target(),
+            Json(Update { enabled: false }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(paused["last_checked_at"], 130_100);
+        assert_eq!(paused["new_items"], 0);
+        assert_eq!(paused["batch"]["slot"], 70_000);
+        assert_eq!(paused["unread"], true);
+        assert!(paused["next_at"].is_null());
+        assert!(
+            mark_read(Extract(other), target(), Json(ReadBatch { slot: 70_000 }))
+                .await
+                .is_err()
+        );
+        let (a, b) = tokio::join!(acknowledge(70_000), acknowledge(70_000));
+        for r in [a, b] {
+            let row = r.unwrap().0;
+            assert_eq!(row["batch"]["slot"], 10_000);
+            assert_eq!(row["unread"], true);
+        }
+        assert_eq!(acknowledge(10_000).await.unwrap().0["unread"], false);
+        let row = snapshot().await.unwrap().0;
+        assert_eq!(row[0]["unread"], false);
+        assert_eq!(row[0]["batch"]["slot"], 70_000);
+        assert_eq!(row[0]["enabled"], false);
+        remove(Extract(state.clone()), target()).await.unwrap();
+        assert_eq!(
+            state
+                .store
+                .snapshot()
+                .prefix(Table::Activity, &results("pack", id))
+                .count(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn watch_retry_observes_pause_and_only_retries_the_read_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_dir, state) = setup().await;
+        let spec = library::app("paper-watch", false).unwrap();
+        let app = json!({"id":"pack","version":1,"spec":spec});
+        state
+            .store
+            .write(Mutation {
+                changes: vec![Change(Table::Apps, account_key("pack"), Some(app))],
+                ..Mutation::default()
+            })
+            .await
+            .unwrap();
+        let row = submit(
+            &state,
+            Create {
+                action: "watch".into(),
+                topic: Some("solar".into()),
+                ..input()
+            },
+        )
+        .await
+        .unwrap();
+        let id = row["id"].as_str().unwrap();
+        let (key, raw) = lookup(&state.store, "pack", id).unwrap();
+        let mut schedule = read(&raw).unwrap();
+        schedule.last_at = Some(10_000);
+        state
+            .store
+            .write(change(key, raw, Some(&schedule)))
+            .await
+            .unwrap();
+        let context = json!({"schedule":id,"slot":10_000});
+        let calls = AtomicUsize::new(0);
+        let timeout = || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Err("fetch timed out".to_string()))
+        };
+        let search = || paper_search(&state, "pack", "watch", &context, "solar", timeout);
+        assert!(search().await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let pause = async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = update(
+                Extract(state.clone()),
+                Path(("pack".to_string(), id.to_string())),
+                Json(Update { enabled: false }),
+            )
+            .await
+            .unwrap();
+        };
+        let (answer, _) = tokio::join!(search(), pause);
+        assert_eq!(answer.unwrap_err(), "Schedule is no longer active");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(
+            paper_search(&state, "pack", "watch", &Value::Null, "solar", timeout)
+                .await
+                .is_err()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 
     #[tokio::test]

@@ -163,7 +163,8 @@ test('show_widget produces an interactive checklist in desktop history without c
   const page=await browser.newPage({viewport:{width:350,height:730}});
   page.setDefaultTimeout(5000);
   await page.goto(host);
-  await page.click('#menu');await page.click('#history');
+  if (!await page.isVisible('#menu-panel')) await page.click('#menu');
+    if (!await page.isVisible('.menu-row')) await page.click('.menu-more-summary');await page.click('#history');
   const card=page.locator('#drawer .inline-result');
   await card.getByLabel('Tickets').check();
   await card.locator('button').click();

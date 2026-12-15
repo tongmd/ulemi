@@ -47,7 +47,7 @@ struct DeviceObservation: Codable, Equatable {
     let details: [String: String]
 }
 
-struct DeviceObservationEnvelope: Codable {
+struct DeviceObservationEnvelope: Encodable {
     let format = "ulemi-device-observations-v1"
     let platform = "iOS"
     let createdAt: Date

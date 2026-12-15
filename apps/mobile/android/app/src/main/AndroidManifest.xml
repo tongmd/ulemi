@@ -1,7 +1,22 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.READ_CALENDAR" />
+    <uses-permission android:name="android.permission.WRITE_CALENDAR" />
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.SENDTO" />
+            <data android:scheme="smsto" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="geo" />
+        </intent>
+        <provider android:authorities="com.android.calendar" />
+        <provider android:authorities="com.android.contacts" />
+    </queries>
     <application android:label="@string/app_name" android:icon="@mipmap/ic_launcher"
-        android:theme="@style/AppTheme" android:allowBackup="false"
+        android:theme="@style/AppTheme" android:allowBackup="false" android:fullBackupContent="false"
         android:usesCleartextTraffic="false" android:supportsRtl="true" android:roundIcon="@mipmap/ic_launcher_round"
         android:dataExtractionRules="@xml/data_extraction">
         <activity android:name=".MainActivity" android:exported="true"

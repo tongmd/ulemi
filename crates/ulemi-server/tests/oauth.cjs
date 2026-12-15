@@ -1,0 +1,288 @@
+// node --test crates/ulemi-server/tests/oauth.cjs (Playwright + Cargo offline cache)
+// Compile an isolated fixture with fixed provider URLs pointing to the local mock.
+// Production has no switch that could redirect credentials to arbitrary hosts.
+'use strict';
+const { chromium } = require('playwright');
+const http = require('node:http'),
+  net = require('node:net'),
+  path = require('node:path'),
+  fs = require('node:fs');
+const { once } = require('node:events'),
+  { spawn, execFileSync } = require('node:child_process');
+const assert = require('node:assert/strict'),
+  { randomUUID, createHash } = require('node:crypto');
+const { test } = require('node:test');
+const { setTimeout: sleep } = require('node:timers/promises');
+
+function fixture(dir, provider) {
+  const repo = path.resolve(__dirname, '../../..');
+  for (const item of ['Cargo.toml', 'Cargo.lock', 'crates', 'web', 'assets'])
+    fs.cpSync(path.join(repo, item), path.join(dir, item), { recursive: true });
+  for (const name of ['oauth.rs', 'connections/cloud.rs', 'mcp.rs']) {
+    const file = path.join(dir, 'crates/ulemi-server/src/api', name);
+    let code = fs.readFileSync(file, 'utf8').replaceAll('.https_only(true)', '.https_only(false)');
+    const hosts = [
+      'accounts.google.com',
+      'oauth2.googleapis.com',
+      'openidconnect.googleapis.com',
+      'github.com',
+      'api.github.com',
+      'api.githubcopilot.com',
+    ];
+    if (name === 'connections/cloud.rs') hosts.push('www.googleapis.com');
+    for (const host of hosts) code = code.replaceAll('https://' + host + '/', provider + '/' + host + '/');
+    fs.writeFileSync(file, code);
+  }
+  const target = path.join(dir, 'target');
+  execFileSync('cargo', ['build', '-p', 'ulemi-server', '--locked', '--offline', '--target-dir', target], {
+    cwd: dir,
+    env: { ...process.env, CARGO_INCREMENTAL: '0', CARGO_PROFILE_DEV_DEBUG: '0', CARGO_BUILD_JOBS: '3' },
+  });
+  return path.join(target, 'debug', 'ulemi');
+}
+
+test('same-account OAuth, PKCE, refresh and isolated grants survive restart', async t => {
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'ulemi-oauth-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const testServer = net.createServer().listen(0, '127.0.0.1');
+  await once(testServer, 'listening');
+  const bind = testServer.address().port,
+    origin = 'http://127.0.0.1:' + bind;
+  await new Promise(r => testServer.close(r));
+  const secrets = [randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()],
+    pass = randomUUID();
+  const pending = new Map(),
+    errors = [],
+    metrics = { cal: 0, mcp: 0, refresh: 0, googleAuth: 0, githubAuth: 0, githubRead: 0 };
+  let activeScope = '',
+    owner,
+    guest,
+    child,
+    browser;
+  const mock = http.createServer(async (req, res) => {
+    try {
+      const u = new URL(req.url, provider),
+        p = u.pathname,
+        sp = u.searchParams;
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      const send = value => {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify(value));
+      };
+      if (p === '/v1/handshake') return send({});
+      if (p === '/v1/responses') {
+        assert.ok(!secrets.some(s => raw.includes(s)));
+        const { input, tools } = JSON.parse(raw),
+          turn = input.at(-1);
+        if (turn.type === 'function_call_output') {
+          assert.equal(JSON.parse(turn.output).login, 'hello-github');
+          return send({
+            output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'profile ok' }] }],
+          });
+        }
+        const [name, args] = turn.content.startsWith('mcp')
+          ? ['mcp_github_search_repositories', { query: turn.content }]
+          : turn.content.startsWith('gh')
+            ? ['github_profile', {}]
+            : ['calendar_create_event', { title: 'First event', from: '2030-02-20T12:00:00Z', to: '2030-02-20T13:00:00Z' }];
+        assert.ok(
+          tools.find(t => t.name === name),
+          'No tool ' + name
+        );
+        return send({ output: [{ type: 'function_call', name, call_id: 'call', arguments: JSON.stringify(args) }] });
+      }
+      if (p.endsWith('/auth') || p.endsWith('/authorize')) {
+        const g = p.startsWith('/accounts.google.com/');
+        metrics[g ? 'googleAuth' : 'githubAuth']++;
+        const id = randomUUID(),
+          target = sp.get('redirect_uri');
+        assert.equal(target, origin + '/auth/' + (g ? 'google' : 'github') + '/callback');
+        assert.equal(sp.get('code_challenge_method'), 'S256');
+        const scope = sp.get('scope');
+        if (g) {
+          assert.ok(scope.includes('/auth/calendar.events'));
+          assert.ok(!scope.includes('drive'));
+          assert.equal(sp.get('access_type'), 'offline');
+        }
+        pending.set(id, { scope, target, challenge: sp.get('code_challenge') });
+        return res.writeHead(303, { Location: target + '?state=' + sp.get('state') + '&code=' + id }).end();
+      }
+      if (p.endsWith('/token') || p.endsWith('/access_token')) {
+        const g = p.startsWith('/oauth2.googleapis.com');
+        const form = new URLSearchParams(raw);
+        if (form.get('grant_type') === 'refresh_token') {
+          assert.equal(form.get('refresh_token'), secrets[1]);
+          metrics.refresh++;
+          return send({ scope: activeScope, access_token: secrets[2], expires_in: 3600 });
+        }
+        const code = form.get('code'),
+          grant = pending.get(code);
+        pending.delete(code);
+        assert.equal(form.get('redirect_uri'), grant.target);
+        assert.equal(createHash('sha256').update(form.get('code_verifier')).digest('base64url'), grant.challenge);
+        if (g) {
+          activeScope = grant.scope;
+          return send({ scope: grant.scope, access_token: secrets[0], refresh_token: secrets[1], expires_in: 1 });
+        }
+        return send({ scope: grant.scope, access_token: secrets[3] });
+      }
+      if (p.endsWith('/userinfo')) {
+        assert.equal(req.headers.authorization, 'Bearer ' + secrets[0]);
+        return send({ email: 'guest@example.test', email_verified: true, sub: '123' });
+      }
+      if (p === '/api.github.com/user') {
+        assert.equal(req.headers.authorization, 'Bearer ' + secrets[3]);
+        metrics.githubRead++;
+        return send({ id: 2345, login: 'hello-github' });
+      }
+      if (p === '/www.googleapis.com/calendar/v3/calendars/primary/events') {
+        assert.equal(req.headers.authorization, 'Bearer ' + secrets[2]);
+        assert.equal(sp.get('sendUpdates'), 'none');
+        assert.equal(JSON.parse(raw).attendees, undefined);
+        metrics.cal++;
+        return send({ id: String(metrics.cal), summary: JSON.parse(raw).summary });
+      }
+      if (p === '/api.githubcopilot.com/mcp/readonly') {
+        assert.equal(req.headers.authorization, 'Bearer ' + secrets[4]);
+        const { id, method } = JSON.parse(raw);
+        if (method === 'notifications/initialized') return res.writeHead(202).end();
+        let result = {};
+        if (method === 'initialize') result = { capabilities: { tools: {} }, protocolVersion: '2025-11-25' };
+        if (method === 'tools/list')
+          result = {
+            tools: [
+              {
+                name: 'search_repositories',
+                inputSchema: { type: 'object', required: ['query'], properties: { query: { type: 'string' } } },
+              },
+            ],
+          };
+        if (method === 'tools/call') {
+          metrics.mcp++;
+          result = { structuredContent: { match: 1 } };
+        }
+        return send({ jsonrpc: '2.0', id, result });
+      }
+      throw Error(p);
+    } catch (e) {
+      errors.push(e.message);
+      res.writeHead(400).end();
+    }
+  });
+  mock.listen(0, '127.0.0.1');
+  await once(mock, 'listening');
+  const provider = 'http://127.0.0.1:' + mock.address().port;
+  let bin;
+  async function stop() {
+    if (child?.pid && child.exitCode === null) {
+      const end = once(child, 'close');
+      child.kill();
+      await end;
+    }
+  }
+  async function start() {
+    child = spawn(bin, ['serve', '--port', String(bind), '--db', path.join(dir, 'state.redb')], {
+      stdio: ['ignore', 'ignore', 'pipe'],
+      env: {
+        PATH: dir,
+        HOME: dir,
+        ULEMI_TOKEN: pass,
+        OPENAI_API_KEY: 'test',
+        OPENAI_BASE_URL: provider + '/v1',
+        CANON_URL: provider,
+        ULEMI_GITHUB_CLIENT_ID: 'mock',
+        ULEMI_GITHUB_CLIENT_SECRET: 'mock',
+        ULEMI_GOOGLE_CLIENT_ID: 'mock',
+        ULEMI_GOOGLE_CLIENT_SECRET: 'mock',
+        ULEMI_PUBLIC_ORIGIN: origin,
+      },
+    });
+    await new Promise((resolve, reject) => {
+      let output = '';
+      child.stderr.on('data', c => {
+        output += c;
+        if (output.includes('Ulemi listening on')) resolve();
+      });
+      child.once('exit', () => reject(Error(output)));
+      child.once('error', reject);
+    });
+  }
+  try {
+    bin = fixture(dir, provider);
+    await start();
+    browser = await chromium.launch().catch(() => chromium.launch({ channel: 'chrome' }));
+    owner = await browser.newContext({ baseURL: origin });
+    guest = await browser.newContext({ baseURL: origin });
+    const page = await guest.newPage();
+    await page.route('**/*', r => ([origin, provider].includes(new URL(r.request().url()).origin) ? r.continue() : r.abort()));
+    const api = async (ctx, path, method = 'GET', data, status = 200) => {
+      const response = await ctx.request.fetch('/api/' + path, { method, data, headers: { origin } });
+      const t = await response.text();
+      assert.equal(response.status(), status, path + ' ' + t.slice(0, 110));
+      assert.ok(!secrets.some(x => t.includes(x)));
+      assert.deepEqual(errors, []);
+      return t && JSON.parse(t);
+    };
+    const ask = async id => {
+      let job = await api(guest, 'desk', 'POST', { request_id: id, prompt: id }, 202);
+      for (let n = 0; n < 120 && job.status === 'running'; n++) {
+        await sleep(35);
+        job = await api(guest, 'desk/' + id);
+      }
+      assert.equal(job.status, 'done', job.error);
+      return job;
+    };
+    const link = async id => {
+      const { url } = await api(guest, 'connections/' + id + '/authorize', 'POST', { expected: '' });
+      const other = await owner.request.get(url, { maxRedirects: 0 });
+      assert.equal(other.headers().location, '/?connected=error');
+      const dest = await page.goto(url);
+      assert.equal(dest.url(), origin + '/?connected=' + id, JSON.stringify(errors));
+      const replay = await guest.request.get(url, { maxRedirects: 0 });
+      assert.equal(replay.headers().location, '/?connected=error');
+    };
+    const login = await owner.request.post('/auth/owner', { data: { password: pass } });
+    assert.equal(login.status(), 204);
+    await page.goto('/auth/github');
+    assert.equal((await guest.request.get('/auth/options')).ok(), true);
+    await link('calendar');
+    await link('github');
+    const connections = await api(guest, 'connections');
+    assert.equal(connections.find(s => s.id === 'github').account, 'hello-github');
+    assert.equal(connections.find(s => s.id === 'calendar').source, 'oauth');
+    assert.ok((await api(owner, 'connections')).every(s => !s.account));
+    assert.equal((await ask('gh1')).answer, 'profile ok');
+    assert.equal((await ask('cal1')).intent, 'confirm_tool');
+    await api(guest, 'mcp/github', 'PUT', { enabled: true, expected: '', token: secrets[4] }, 204);
+    assert.equal((await ask('mcp1')).intent, 'confirm_tool');
+    const grant = async id => api(guest, 'desk/' + id + '/confirm', 'POST', { confirmed: true, always: true });
+    for (const id of ['cal1', 'mcp1']) {
+      let done = await grant(id);
+      assert.ok(done.remembered, done.error);
+    }
+    assert.ok((await api(owner, 'mcp')).every(s => !s.enabled));
+    await stop();
+    for (const f of fs.readdirSync(path.join(dir, 'state.redb.workspaces')).filter(f => f.endsWith('.redb'))) {
+      const bytes = fs.readFileSync(path.join(dir, 'state.redb.workspaces', f));
+      assert.ok(!secrets.some(s => bytes.includes(s)), 'unencrypted token in DB');
+    }
+    await start();
+    for (const id of ['cal2', 'mcp2']) assert.ok((await ask(id)).automatic);
+    for (const id of ['cal2', 'mcp2']) await api(guest, 'desk/' + id + '/confirm', 'POST', { confirmed: true });
+    assert.deepEqual(metrics, { cal: 2, mcp: 2, refresh: 1, googleAuth: 1, githubAuth: 2, githubRead: 3 });
+    const cal = (await api(guest, 'connections')).find(s => s.id === 'calendar');
+    await api(owner, 'permissions/' + cal.permissions[0].id, 'DELETE', undefined, 404);
+    await api(guest, 'permissions/' + cal.permissions[0].id, 'DELETE', undefined, 204);
+    assert.equal((await ask('cal3')).intent, 'confirm_tool');
+    await api(guest, 'connections/calendar', 'PUT', { account: '', expected: cal.account }, 204);
+    assert.equal((await grant('cal3')).status, 'failed');
+    assert.equal(metrics.cal, 2);
+    assert.deepEqual(errors, []);
+  } finally {
+    await stop();
+    if (browser) await browser.close();
+    mock.closeAllConnections();
+    mock.close();
+  }
+});

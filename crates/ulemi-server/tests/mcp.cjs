@@ -15,7 +15,7 @@ test('MCP discovery, approval and revocation across both HTTP protocol generatio
   const secret='fixture-only-secret';
   const names={local:'mcp_dates_interval',modern:'mcp_next_echo',remote:'mcp_work_echo'};
   const calls=[],errors=[],closedSessions=[];
-  let description='Repeat text',duringDiscovery;
+  let description='Repeat text',duringDiscovery,duringCall;
   const mock=createServer(async(req,res)=>{
     res.setHeader('Content-Type','application/json');
     if(req.url==='/v1/handshake') return res.end('{}');
@@ -68,6 +68,7 @@ test('MCP discovery, approval and revocation across both HTTP protocol generatio
       assert.equal(params.name,'echo');
       assert.deepEqual(params.arguments,{text:'ready'});
       calls.push(req.url);
+      if(duringCall)await duringCall();
       res.setHeader('Content-Type','text/event-stream; charset=utf-8');
       res.write(':alive\r\ndata:\r\n\r\ndata: {"jsonrpc":"2.0","method":"notifications/progress"}\r\n\r\n');
       const payload=result({content:[{type:'text',text:'received'}]});
@@ -80,7 +81,7 @@ test('MCP discovery, approval and revocation across both HTTP protocol generatio
   await once(mock,'listening');
   const target='http://127.0.0.1:'+mock.address().port;
   const servers=[
-    {id:'work',url:target+'/rpc',label:'Office',token_env:'ULEMI_MCP_TEST_TOKEN',tools:['echo']},
+    {id:'work',url:target+'/rpc',label:'Office',token_env:'ULEMI_MCP_TEST_TOKEN',tools:['echo'],read_only_tools:['echo']},
     {id:'next',url:target+'/modern',label:'Next',token_env:'ULEMI_MCP_TEST_TOKEN',protocol:'2026-07-28'}
   ];
   const binary=process.env.ULEMI_BIN||resolve(__dirname,'../../../target/debug/ulemi');
@@ -103,7 +104,7 @@ test('MCP discovery, approval and revocation across both HTTP protocol generatio
     });
   });
   async function api(route,data,status=200){
-    const method=!data?'GET':route.startsWith('mcp/')?'PUT':'POST';
+    const method=route.startsWith('permissions/')?'DELETE':!data?'GET':route.startsWith('mcp/')?'PUT':'POST';
     const r=await fetch(base+route,{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
     const raw=await r.text();
     assert.deepEqual(errors,[]);
@@ -111,11 +112,11 @@ test('MCP discovery, approval and revocation across both HTTP protocol generatio
     assert.ok(!raw.includes(secret)&&!raw.includes('fixture-mcp-session'));
     if(r.ok&&raw)return JSON.parse(raw);
   }
-  async function ask(id){
+  async function ask(id,intent="confirm_tool",status="done"){
     let r=await api('desk',{request_id:id,prompt:id},202);
     for(let n=0;n<100&&r.status==='running';n++){await delay(30);r=await api('desk/'+id);}
-    assert.equal(r.status,id==='off'?'failed':'done');
-    if(id!=='off')assert.equal(r.intent,'confirm_tool');
+    assert.equal(r.status,id==='off'?'failed':status);
+    if(id!=='off')assert.equal(r.intent,intent);
     return r;
   }
   const confirm=(id,confirmed=true)=>api('desk/'+id+'/confirm',{confirmed});
@@ -127,8 +128,9 @@ test('MCP discovery, approval and revocation across both HTTP protocol generatio
   await choose('dates');
   await ask('local');
   const calendar=await confirm('local');
-  assert.match(calendar.answer,/"weekdays"\s*:\s*3/);
-  assert.match(calendar.answer,/"days"\s*:\s*5/);
+  assert.equal(calendar.tool_result.weekdays,3);
+  assert.equal(calendar.tool_result.days,5);
+  assert.match(calendar.answer,/相隔 5 天/);
   await choose('work');
   assert.deepEqual(closedSessions,['/rpc']);
   const row=(await api('mcp')).find(x=>x.id==='work');
@@ -164,8 +166,30 @@ test('MCP discovery, approval and revocation across both HTTP protocol generatio
   assert.match((await api('desk/remote')).answer,/received/);
   assert.deepEqual(calls,['/rpc']);
   await choose('next');
-  await ask('modern');
+  assert.equal((await ask('modern')).can_remember,false);
+  await api('desk/modern/confirm',{confirmed:true,always:true},422);
   assert.match((await confirm('modern')).answer,/received/);
   assert.deepEqual(calls,['/rpc','/modern']);
+
+  // Losing permission while the remote server is enumerating tools prevents
+  // the auto-approved call, even though the connection itself still exists.
+  assert.equal((await ask('remember')).can_remember,true);
+  const saved=await api('desk/remember/confirm',{confirmed:true,always:true});
+  assert.equal(saved.remembered,true);
+  const grant=(await api('mcp')).find(r=>r.id==='work').permissions[0];
+  assert.equal(grant.name,names.remote);
+  assert.equal((await ask('auto','answered')).automatic,true);
+  assert.deepEqual(calls,['/rpc','/modern','/rpc','/rpc']);
+  duringDiscovery=()=>api('permissions/'+grant.id,undefined,204);
+  await ask('race','answered','failed');
+  duringDiscovery=null;
+  await ask('afterRevoke');
+  assert.deepEqual(calls,['/rpc','/modern','/rpc','/rpc']);
+  assert.deepEqual((await api('mcp')).find(r=>r.id==='work').permissions,[]);
+  await api('desk/afterRevoke/confirm',{confirmed:true,always:true});
+  duringCall=()=>api('permissions/'+grant.id,undefined,204);
+  const dropped=await ask('late','answered','failed');
+  assert.ok(!dropped.tool_result && !JSON.stringify(dropped).includes('received'));
+  assert.deepEqual((await api('mcp')).find(r=>r.id==='work').permissions,[]);
   assert.deepEqual(errors,[]);
 });

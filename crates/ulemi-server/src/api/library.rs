@@ -25,6 +25,27 @@ pub(super) async fn catalog() -> Json<Vec<Value>> {
     Json(APPS.clone())
 }
 
+pub(super) fn editing_source(spec: &AppSpec) -> Value {
+    let mut value = json!(spec);
+    if let Some(Value::String(html)) = value.get_mut("html")
+        && mini_styles(html).is_empty()
+    {
+        for name in [
+            "library.css",
+            "play.css",
+            "work.css",
+            "common.js",
+            "documents.js",
+            "play.js",
+        ] {
+            if let Some(source) = bundled(name) {
+                *html = html.replacen(source, &format!("/* bundled asset {name} */"), 1);
+            }
+        }
+    }
+    value
+}
+
 pub(super) fn app(id: &str, zh: bool) -> Api<Value> {
     let item = APPS
         .iter()
@@ -36,6 +57,9 @@ pub(super) fn app(id: &str, zh: bool) -> Api<Value> {
     }
     let code = bundled(&format!("{id}.js")).ok_or_else(Fault::missing)?;
     let mut css = bundled("library.css").unwrap().to_string();
+    if id == "sound-shelf" {
+        css.push_str(bundled("sound-shelf.css").unwrap_or_default());
+    }
     let mut common = bundled("common.js").unwrap().to_string();
     if item["category"] == "play" && id != "tabletop-desk" {
         css.push_str(bundled("play.css").unwrap_or_default());
@@ -134,8 +158,8 @@ fn planner(id: &str, title: &str, zh: bool) -> Value {
     let mut steps = vec![source];
     if tool == "analyze" {
         steps.push(json!({"op":"analyze","prompt":tr(
-            "用适合手机阅读的中文短段落按日期规划，避免表格，写明目的地、起点、每日路线与交通、费用分项和合计，遵守预算和偏好。标明假设及须核实的票价和开放时间。不编造实时信息或预订。控制在 2000 字内。",
-            "Use short English paragraphs without tables. Plan for the supplied destination, dates, budget and preferences. Include daily routes, transport, estimated costs and total. State assumptions and what prices or opening times need checking. Never claim live information or bookings. Stay under 800 words.")}));
+            "用中文纯文本，第一行目的地简介，每天单独标题格式「第1天 主题」数字依次递增，每个站点独立一行「HH:MM 地点 | 简短介绍」，最后以独立标题「预算」列开支。避免表格，写明目的地、起点、每日路线与交通、费用分项和合计，遵守预算和偏好。标明假设及须核实的票价和开放时间。不编造实时信息或预订。控制在 2000 字内。",
+            "Use English plain text. Start with a short introduction, then a heading like Day 1 Theme for each numbered day, then one stop per line as HH:MM place | description, ending with a separate Budget heading. No tables. Plan for the supplied destination, dates, budget and preferences. Include daily routes, transport, estimated costs and total. State assumptions and what prices or opening times need checking. Never claim live information or bookings. Stay under 800 words.")}));
     }
     steps.push(json!({"op":"set_field","field":output}));
     steps.push(json!({"op":"save_note","title":note}));
@@ -202,4 +226,75 @@ pub(super) async fn open(
         }
     }
     enqueue_with_receipt(state, None, input, key).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DayEdit {
+    expected_version: u64,
+    index: usize,
+    day: String,
+    instruction: String,
+    locale: String,
+}
+
+// Produce a single-day suggestion only. The existing record compare-and-set
+// in the editor checks that the rest of the trip has not changed.
+pub(super) async fn revise_day(
+    Extract(state): Extract<State>,
+    Path(id): Path<String>,
+    Json(edit): Json<DayEdit>,
+) -> Api<Json<Value>> {
+    if !identifier(&id)
+        || edit.index >= 90
+        || edit.day.trim().is_empty()
+        || edit.day.len() > 12000
+        || edit.instruction.trim().is_empty()
+        || edit.instruction.len() > 2500
+    {
+        return Err(Fault::bad("Invalid day or edit request"));
+    }
+    let db = state.store.snapshot();
+    let app = db
+        .get(Table::Apps, &account_key(&id))
+        .ok_or_else(Fault::missing)?;
+    let field = |name: &str| {
+        db.get(Table::Records, &format!("{}node.{name}", app_prefix(&id)))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    };
+    if app["version"].as_u64() != Some(edit.expected_version)
+        || !field("itinerary").replace("\r\n", "\n").contains(&edit.day)
+    {
+        return Err(Error::Conflict.into());
+    }
+    let prompt = if edit.locale == "zh" {
+        "按用户修改要求调整旅行中的指定一天。只返回这一天的纯文本。原样保留第一行日期标题，其后每行一个 HH:MM 地点 | 简介。不要写其他日期、总预算或开场白。不要虚构实时信息或预订。"
+    } else {
+        "Revise this single travel day per the requested edit. Return just that day in plain text. Preserve its first line, then one HH:MM place | description per line. No other days, total budget, preamble or invented live details or bookings."
+    };
+    let input = json!({"destination":field("destination"),"preferences":field("preferences"),"day":edit.day,"requested_edit":edit.instruction});
+    drop(db);
+    let _permit = state
+        .workers
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Error::Overloaded)?;
+    let day = state
+        .model
+        .analyze(prompt, &input.to_string())
+        .await
+        .map_err(|e| Fault(StatusCode::BAD_GATEWAY, e))?;
+    if day.trim().lines().skip(1).any(|line| {
+        let line = line.trim_start_matches(['#', ' ', '*']);
+        (line.starts_with('第') && line.contains('天'))
+            || line.to_ascii_lowercase().starts_with("day ")
+    }) || day.trim().lines().count() < 2
+    {
+        return Err(Fault(
+            StatusCode::BAD_GATEWAY,
+            "The edit was not limited to a single day".into(),
+        ));
+    }
+    Ok(Json(json!({"day":day.trim()})))
 }

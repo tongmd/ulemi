@@ -293,7 +293,8 @@ test('homepage answers, concurrent tasks, history and explicit creation', {timeo
   await page.locator('#desk-close').click();
   await page.locator('#desk').waitFor({state: 'hidden'});
   await page.reload();
-  await page.locator('#menu').click();
+  if (!await page.isVisible('#menu-panel')) await page.click('#menu');
+    if (!await page.isVisible('.menu-row')) await page.click('.menu-more-summary');
   assert.ok(await page.locator('#desk').isHidden());
   await page.locator('#history').click();
   const history = prompt => page.locator('#drawer-body .receipt').filter({
@@ -309,10 +310,11 @@ test('homepage answers, concurrent tasks, history and explicit creation', {timeo
   // Restore an existing receipt in the Android transport, without submitting it again.
   const mobile = await browser.newPage({baseURL:origin, locale:'en-US', timezoneId:'America/New_York', userAgent:'Test UlemiAndroid/1',
     viewport:{width:360,height:760}});
-  await mobile.addInitScript(id=>{
-    sessionStorage.setItem('ulemi.desk',JSON.stringify([id]));
+  const {space}=await get('/api/phone');
+  await mobile.addInitScript(({space,id})=>{
+    sessionStorage.setItem('ulemi.desk.'+space,JSON.stringify([id]));
     window.addEventListener('copy',e=>{window.copied=e.clipboardData.getData('text/plain')},{once:true});
-  },original.id);
+  },{space,id:original.id});
   await mobile.goto('/');
   await mobile.locator('.desk-copy').click();
   assert.equal(await mobile.evaluate(()=>window.copied),replies.get(first));
@@ -392,7 +394,8 @@ test('homepage answers, concurrent tasks, history and explicit creation', {timeo
   assert.ok(!JSON.stringify(calculated).includes('opaque-fixture'));
   const answers = await get('/api/desk');
   assert.deepEqual(answers.find(row => row.id === calculated.id).tools, expectedTools);
-  await page.locator('#menu').click();
+  if (!await page.isVisible('#menu-panel')) await page.click('#menu');
+    if (!await page.isVisible('.menu-row')) await page.click('.menu-more-summary');
   await page.locator('#history').click();
   await history(math).locator('.tool-trace').waitFor();
   assert.deepEqual(await history(math).locator('.tool-trace span').allTextContents(), labels);
@@ -418,7 +421,8 @@ test('regional language follows the device unless the user picks a language', {t
   const page = await browser.newPage({locale: 'en-US', timezoneId: 'Asia/Shanghai'});
   page.setDefaultTimeout(5000);
   const select = async locale => {
-    await page.click('#menu');
+    if (!await page.isVisible('#menu-panel')) await page.click('#menu');
+    if (!await page.isVisible('.menu-row')) await page.click('.menu-more-summary');
     await page.click('#language');
     await page.click('#drawer-body button[data-locale="' + locale + '"]');
   };

@@ -10,18 +10,18 @@
         android:strokeColor="@color/ulemi_icon_muted"
         android:strokeLineCap="round"
         android:strokeLineJoin="round"
-        android:strokeWidth="1.8" />
+        android:strokeWidth="1.7" />
     <path
         android:fillColor="#00000000"
         android:pathData="M8.5,11 V7.5 A3.5,3.5 0 0,1 15.5,7.5 V11"
         android:strokeColor="@color/ulemi_icon_muted"
         android:strokeLineCap="round"
         android:strokeLineJoin="round"
-        android:strokeWidth="1.8" />
+        android:strokeWidth="1.7" />
     <path
         android:fillColor="#00000000"
         android:pathData="M12,15.3 V16.9"
         android:strokeColor="@color/ulemi_icon_muted"
         android:strokeLineCap="round"
-        android:strokeWidth="2.0" />
+        android:strokeWidth="1.9" />
 </vector>

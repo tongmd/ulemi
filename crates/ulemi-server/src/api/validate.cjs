@@ -41,7 +41,7 @@ async function renderA2ui(page, context) {
     window.EventSource = class { close() {} };
     window.confirm = () => true;
   });
-  await context.route('**/*', route => {
+  await context.route('**/*', async route => {
     const req = route.request();
     const url = new URL(req.url());
     if (url.origin + '/' !== host) return route.abort();
@@ -49,6 +49,9 @@ async function renderA2ui(page, context) {
     if (req.method() === 'GET') {
       if (name === '/') return route.fulfill({contentType:'text/html',body:input.index});
       if (name === '/app.js') return route.fulfill({contentType:'text/javascript',body:input.js});
+      if (name === '/planners.js') return route.fulfill({contentType:'text/javascript',body:input.planners});
+      if (name === '/planners.css') return route.fulfill({contentType:'text/css',body:input.plannersCss});
+      if (name === '/personal.js') return route.fulfill({contentType:'text/javascript',body:input.personal});
       if (name === '/hub.js') return route.fulfill({contentType:'text/javascript',body:input.hub});
       if (name === '/hub.css') return route.fulfill({contentType:'text/css',body:input.hubCss});
       if (name === '/gallery.css') return route.fulfill({contentType:'text/css',body:input.galleryCss});
@@ -109,7 +112,7 @@ async function renderA2ui(page, context) {
     steps.add(kind);
   }
   for (const [selector,attr,kind] of [
-    ['.pick','aria-pressed','select'], ['[role=tab][aria-selected=false]','aria-selected','tab']
+    ['.pick','aria-pressed','select'], ['.tab-list > [role=tab][aria-selected=false]','aria-selected','tab']
   ]) {
     const control = view.locator(selector).first();
     if (!await control.count()) continue;
@@ -147,6 +150,93 @@ async function renderA2ui(page, context) {
   return {method:'browser',interaction:[...steps].join('+') || null,actions:[...calls]};
 }
 
+// Accept only short, declarative interactions. Never evaluate supplied checks
+// in Node. Each run uses the same opaque-origin iframe and storage bridge as
+// the app, with a private in-memory store that is thrown away afterwards.
+async function exercise(page, frame, check) {
+  if (!Array.isArray(check) || check.length < 2 || check.length > 10)
+    throw Error('check needs 2–10 user steps');
+  const size = async (width, height) => {
+    await page.locator('iframe').evaluate((el, [w,h]) => {el.width=w;el.height=h;}, [width,height]);
+    await page.waitForTimeout(60);
+    const issue = await frame.evaluate(() => {
+      const root = document.documentElement;
+      if (root.scrollWidth > innerWidth + 2) return 'page overflows by ' + (root.scrollWidth-innerWidth)+'px';
+      const controls = [...document.querySelectorAll('button,input,select,textarea,[role=button],a[href],canvas,[tabindex]')];
+      let count=0;
+      for (const el of controls) {
+        const r=el.getBoundingClientRect();
+        if (!r.width || !r.height || getComputedStyle(el).visibility==='hidden') continue;
+        count++;
+        const name=(el.id || el.getAttribute('aria-label') || el.innerText || el.tagName).slice(0,42);
+        if ((r.left < -2 || r.right > innerWidth+2) && !el.closest('dialog:not([open])')) {
+          let box=el.parentElement;
+          while(box && !/auto|scroll/.test(getComputedStyle(box).overflowX)) box=box.parentElement;
+          if (!box) return name+' is beyond the right or left edge';
+        }
+        if (el.matches('button,[role=button]') && (r.width<32 || r.height<32))
+          return name+' has a small touch area '+Math.round(r.width)+'x'+Math.round(r.height)+'; give buttons at least 44px';
+        if (el.matches('button') && el.scrollWidth>el.clientWidth+3) return name+' label is clipped';
+      }
+      if (!count) return 'no visible interactive controls';
+    });
+    if (issue) throw Error('At '+width+'px: '+issue);
+  };
+  await size(320,480);
+  await size(1024,700);
+  await size(375,600);
+  // Count only results that changed after interacting with the app.
+  const initial=await frame.evaluate(ids=>ids.map(id=>{
+    const el=document.getElementById(id);
+    if(!el?.getClientRects().length || getComputedStyle(el).visibility==='hidden') return null;
+    return (el.matches('input,textarea,select')?el.value:el.innerText)?.slice(0,4096);
+  }),check.map(step=>Array.isArray(step)&&step[0]==='see'&&typeof step[1]==='string'?step[1]:''));
+  const original=await page.evaluate(()=>[...window.memory]);
+  const filled=new Set();
+  let acted=false, verified=0, reopened=false, writes=0;
+  for (const [index,step] of check.entries()) {
+    if (!Array.isArray(step) || step.some(s=>typeof s!=='string'||!s.length||s.length>160)) throw Error('Use arrays of short strings in check');
+    const [op,id,value]=step;
+    const failure=msg=>Error('Check '+(index+1)+' '+op+' '+(id||'')+': '+msg);
+    if (op==='reopen'||op==='stored') {
+      await page.waitForTimeout(80);
+      writes=await page.evaluate(initial=>{
+        const before=new Map(initial);
+        return [...window.memory].filter(([k,v])=>before.get(k)!==v).length;
+      },original);
+      if (!writes) throw failure('no records changed in localStorage after user input');
+      if (op==='reopen') {
+        await frame.goto(host+'app');
+        await page.waitForTimeout(90);
+        reopened=true;verified=0;
+      }
+      continue;
+    }
+    if (!id || !/^[a-zA-Z][\w.:-]*$/.test(id)) throw failure('Use an element ID without #');
+    const el=frame.locator('[id="'+id+'"]');
+    try {
+      if (op==='see' && value) {
+        await el.waitFor({state:'visible',timeout:1000});
+        const read=()=>el.evaluate(e=>e.matches('input,textarea,select')?e.value:e.innerText);
+        let text=await read();
+        if(!text.includes(value)){await page.waitForTimeout(180);text=await read();}
+        if(!text.includes(value))throw Error('expected '+value+' but found '+text.slice(0,110));
+        if (acted && !filled.has(id) && text.slice(0,4096)!==initial[index]) verified++;
+      } else if(op==='click'){
+        await el.click({timeout:1150});acted=true;
+      } else if((op==='fill'||op==='select')&&value) {
+        if(op==='fill')await el.fill(value,{timeout:1100});
+        else await el.selectOption(value,{timeout:1100});
+        filled.add(id);acted=true;
+      } else throw Error('unsupported step');
+    } catch (e) {throw failure(e.message.slice(0,225));}
+  }
+  if(!verified)throw Error('Verify an actual visible change from the initial screen'+(reopened?' after reopen':'')+' using see');
+  await size(320,480);
+  return {method:'browser',interaction:check.map(s=>s[0]).join('+'),widths:[320,375,1024],reopened,writes};
+}
+
+
 async function validate() {
   const browser = await launch();
   if (!browser) return input.required || spec ? {method:'unavailable'} : syntax();
@@ -164,17 +254,20 @@ async function validate() {
       return report;
     }
     const policy = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
-    // The only two responses are local strings. The parent ignores storage messages
+    // The only two responses are local strings. The parent handles only in-memory storage messages
     // and mocks AI replies. There is no actual account, data or tool dispatch.
-    await context.route('**/*', route => {
+    await context.route('**/*', async route => {
       const url = route.request().url();
       if (url === host && route.request().frame() === page.mainFrame()) {
         return route.fulfill({contentType:'text/html', body:`
           <script>
+            window.memory = new Map();
             const actions = new Set(${JSON.stringify(actions)});
             addEventListener('message', e => {
               const m = e.data;
-              if (m?.bridge !== 'ulemi') return;
+              if (m?.bridge !== 'ulemi' || e.source!==document.querySelector('iframe')?.contentWindow) return;
+              if (m.action==='set' && typeof m.key==='string' && typeof m.value==='string' && m.key.length<=512 && m.value.length<=800000 && (memory.has(m.key) || memory.size<128)) memory.set(m.key,m.value);
+              if (m.action==='remove') memory.delete(m.key);
               if (m.action === 'run' && !actions.has(m.name)) {
                 const error = 'Unknown app action: ' + String(m.name).slice(0,96);
                 e.source.postMessage({bridge:'ulemi',id:m.id,error},'*');
@@ -187,8 +280,10 @@ async function validate() {
           <iframe sandbox="allow-scripts" src="/app" width="940" height="680"></iframe>`});
       }
       if (url === host + 'app') {
+        const data=await page.evaluate(()=>JSON.stringify(Object.fromEntries(window.memory)));
+        const json=JSON.stringify(data).replaceAll('<','\\u003c');
         return route.fulfill({contentType:'text/html', headers:{'content-security-policy':policy},
-          body:`<!doctype html><meta charset="utf-8"><script>window.__ulemiRecords={};${bridge}</script>${html}`});
+          body:`<!doctype html><meta charset="utf-8"><style>${input.css||""}</style><script>window.__ulemiRecords=JSON.parse(${json});${bridge}</script>${html}`});
       }
       return route.abort();
     });
@@ -197,6 +292,11 @@ async function validate() {
     if (!frame) throw Error('App frame did not load');
     await page.waitForTimeout(100);
     if (error) throw Error(error);
+    if (input.check != null) {
+      const result=await exercise(page,frame,input.check);
+      if(error)throw Error(error);
+      return result;
+    }
     const interaction = await frame.evaluate(() => {
       const visible = el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
       const first = selector => [...document.querySelectorAll(selector)].find(visible);

@@ -13,6 +13,7 @@ final class BrowserModel: ObservableObject {
     @Published var connection = CredentialStore.loadForApp()
     @Published var message: String?
     @Published var imageTools = false
+    @Published var devices = false
     @Published var mediaPermissionIssue: MediaPermissionIssue?
     @Published var loading = true
     @Published var workspaceReady = false
@@ -34,6 +35,7 @@ final class BrowserModel: ObservableObject {
     }
     func reload() {
         workspaceError = nil
+        workspaceReady = false
         loading = true
         if let request = connection?.workspaceRequest { webView?.load(request) }
     }
@@ -61,6 +63,8 @@ final class BrowserModel: ObservableObject {
         cancelDownloads()
         share = nil
         mediaPermissionIssue = nil
+        devices = false
+        imageTools = false
         connection = nil
         authenticated = false
         webView = nil
@@ -90,15 +94,54 @@ final class BrowserModel: ObservableObject {
 }
 
 enum AppStyle {
-    static let background = Color(red: 0.98, green: 0.98, blue: 0.975)
-    static let ink = Color(red: 0.08, green: 0.08, blue: 0.08)
+    static let background = Color(red: 0.973, green: 0.965, blue: 0.941)
+    static let surface = Color.white
+    static let field = Color(red: 0.961, green: 0.953, blue: 0.925)
+    static let ink = Color(red: 0.118, green: 0.141, blue: 0.125)
+    static let secondaryInk = Color(red: 0.400, green: 0.412, blue: 0.384)
+    static let pine = Color(red: 0.169, green: 0.329, blue: 0.247)
+    static let pinePressed = Color(red: 0.133, green: 0.271, blue: 0.200)
+    static let pineMist = Color(red: 0.914, green: 0.945, blue: 0.925)
+    static let border = Color(red: 0.169, green: 0.208, blue: 0.180).opacity(0.09)
+    static let cardShadow = Color(red: 0.15, green: 0.19, blue: 0.16).opacity(0.055)
+    static let danger = Color(red: 0.722, green: 0.231, blue: 0.196)
+    static let dangerSurface = Color(red: 0.722, green: 0.231, blue: 0.196).opacity(0.08)
 }
 
 struct BrandMark: View {
     var size: CGFloat = 64
+    var framed: Bool = false
     var body: some View {
-        Image("BrandMark").resizable().scaledToFit().frame(width: size, height: size)
+        if framed {
+            let rim = max(2.5, size * 0.026)
+            ZStack {
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [Color.white, AppStyle.background],
+                            center: .center,
+                            startRadius: size * 0.08,
+                            endRadius: size * 0.56
+                        )
+                    )
+                Image(uiImage: UIImage(named: "BrandMark") ?? UIImage())
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: size * 0.84, height: size * 0.84)
+            }
+            .frame(width: size, height: size)
+            .clipShape(Circle())
+            .overlay(Circle().strokeBorder(Color.white, lineWidth: rim))
+            .overlay(Circle().strokeBorder(AppStyle.border, lineWidth: 0.75))
+            .shadow(color: AppStyle.cardShadow, radius: size * 0.14, x: 0, y: size * 0.06)
             .accessibilityHidden(true)
+        } else {
+            Image(uiImage: UIImage(named: "BrandMark") ?? UIImage())
+                .resizable()
+                .scaledToFit()
+                .frame(width: size, height: size)
+                .accessibilityHidden(true)
+        }
     }
 }
 
@@ -111,22 +154,36 @@ struct BrandMotion: View {
     @State private var visible = false
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion || phase != .active || !visible || !active)) { context in
-            let time = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate
-            let breath = reduceMotion ? 1 : 1 + 0.035 * sin(time * .pi / 1.8)
+            let time = reduceMotion ? 0.0 : context.date.timeIntervalSinceReferenceDate
+            let breath = reduceMotion ? 1.0 : 1.0 + 0.024 * sin(time * .pi / 2.2)
+            let haloScale = reduceMotion ? 1.0 : 1.0 + 0.03 * sin(time * .pi / 2.2)
+            let medalSize = size * 0.86
             ZStack {
-                Circle().stroke(AppStyle.ink.opacity(0.055), lineWidth: 1)
+                Circle()
+                    .fill(AppStyle.pineMist.opacity(0.65))
+                    .frame(width: size, height: size)
+                    .scaleEffect(CGFloat(haloScale))
+                Circle()
+                    .stroke(AppStyle.pine.opacity(0.12), lineWidth: 1.25)
+                    .frame(width: size, height: size)
                 if !reduceMotion {
-                    Circle().trim(from: 0.03, to: 0.19)
-                        .stroke(AppStyle.ink.opacity(0.24), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
-                        .rotationEffect(.degrees(time.truncatingRemainder(dividingBy: 6) * 60))
-                    Circle().fill(AppStyle.ink.opacity(0.3)).frame(width: 4, height: 4)
-                        .offset(y: -size / 2)
-                        .rotationEffect(.degrees(-time.truncatingRemainder(dividingBy: 9) * 40))
+                    Circle()
+                        .trim(from: 0, to: 0.22)
+                        .stroke(
+                            AppStyle.pine.opacity(0.38),
+                            style: StrokeStyle(lineWidth: 2, lineCap: .round)
+                        )
+                        .frame(width: size, height: size)
+                        .rotationEffect(.degrees(time.truncatingRemainder(dividingBy: 5.5) * (360.0 / 5.5)))
                 }
-                BrandMark(size: size * 0.52).scaleEffect(CGFloat(breath))
-            }.frame(width: size, height: size)
-        }.accessibilityHidden(true)
-            .onAppear { visible = true }.onDisappear { visible = false }
+                BrandMark(size: medalSize, framed: true)
+                    .scaleEffect(CGFloat(breath))
+            }
+            .frame(width: size, height: size)
+        }
+        .accessibilityHidden(true)
+        .onAppear { visible = true }
+        .onDisappear { visible = false }
     }
 }
 
@@ -134,14 +191,24 @@ struct SecondaryButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var enabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label.font(.system(size: 16, weight: .medium))
-            .frame(maxWidth: .infinity).padding(.vertical, 16)
-            .foregroundStyle(AppStyle.ink.opacity(enabled ? 0.8 : 0.35))
-            .background(.white.opacity(configuration.isPressed ? 0.6 : 1))
-            .clipShape(RoundedRectangle(cornerRadius: 18))
-            .overlay(RoundedRectangle(cornerRadius: 18).stroke(AppStyle.ink.opacity(0.06), lineWidth: 1))
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.985 : 1)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: configuration.isPressed)
+        let pressed = configuration.isPressed
+        configuration.label
+            .font(.body.weight(.medium))
+            .multilineTextAlignment(.center)
+            .foregroundStyle(AppStyle.ink.opacity(enabled ? 0.88 : 0.38))
+            .padding(.horizontal, 20)
+            .padding(.vertical, 15)
+            .frame(maxWidth: .infinity, minHeight: 52)
+            .background(
+                pressed ? AppStyle.field : AppStyle.surface,
+                in: Capsule(style: .continuous)
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .stroke(AppStyle.border, lineWidth: 1)
+            )
+            .scaleEffect(pressed && !reduceMotion ? 0.985 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: pressed)
     }
 }
 
@@ -149,11 +216,26 @@ struct PrimaryButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var enabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label.font(.headline).frame(maxWidth: .infinity).padding(.vertical, 17)
-            .foregroundStyle(.white).background(AppStyle.ink.opacity(enabled ? 1 : 0.35))
-            .clipShape(RoundedRectangle(cornerRadius: 18))
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.98 : 1)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: configuration.isPressed)
+        let pressed = configuration.isPressed
+        configuration.label
+            .font(.headline)
+            .multilineTextAlignment(.center)
+            .foregroundStyle(Color.white.opacity(enabled ? 1 : 0.92))
+            .padding(.horizontal, 20)
+            .padding(.vertical, 16)
+            .frame(maxWidth: .infinity, minHeight: 54)
+            .background(
+                enabled ? (pressed ? AppStyle.pinePressed : AppStyle.pine) : AppStyle.pine.opacity(0.38),
+                in: Capsule(style: .continuous)
+            )
+            .shadow(
+                color: enabled ? AppStyle.pine.opacity(pressed ? 0.08 : 0.18) : .clear,
+                radius: pressed ? 4 : 10,
+                x: 0,
+                y: pressed ? 2 : 5
+            )
+            .scaleEffect(pressed && !reduceMotion ? 0.985 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: pressed)
     }
 }
 
@@ -163,12 +245,8 @@ struct RootView: View {
     @Environment(\.scenePhase) private var phase
     @State private var language = RegionalLanguage.current
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @AppStorage("liveui.onboarding.completed.v1") private var completedGuide = false
     @State private var starting = true
     @State private var revealed = false
-    @State private var showGuide = false
-    @State private var confirmLogout = false
-    @State private var devices = false
 
     var body: some View {
         ZStack {
@@ -182,33 +260,7 @@ struct RootView: View {
                     } else { ConnectionView() }
                 }
                 .background(AppStyle.background)
-                .navigationTitle(browser.connection == nil ? "" : "Ulemi")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar(browser.connection == nil || !browser.workspaceReady || browser.workspaceError != nil ? .hidden : .visible, for: .navigationBar)
-                .toolbar {
-                    if browser.connection != nil {
-                        ToolbarItem(placement: .navigationBarLeading) {
-                            Button { browser.goBack() } label: { Image(systemName: "chevron.left") }
-                                .accessibilityLabel(localText("Back", "返回"))
-                        }
-                        ToolbarItem(placement: .navigationBarTrailing) {
-                            Menu {
-                                Button { devices = true } label: { Label(localText("Devices & sensors", "设备与传感器"), systemImage: "sensor") }
-                                Button { browser.imageTools = true } label: { Label(localText("View images", "查看图片"), systemImage: "photo") }
-                                Button(localText("Permissions", "权限设置")) { MediaAccess.openSettings() }
-                                Button { showGuide = true } label: { Label(localText("Quick tour", "快速上手"), systemImage: "sparkles") }
-                                Button { browser.reload() } label: { Label(localText("Reload", "重新加载"), systemImage: "arrow.clockwise") }
-                                if !browser.activeDownloads.isEmpty {
-                                    Button(localText("Cancel download", "取消下载"), role: .destructive) { browser.cancelDownloads() }
-                                }
-                                Button(role: .destructive) { confirmLogout = true } label: {
-                                    Label(localText("Sign out", "退出登录"), systemImage: "rectangle.portrait.and.arrow.right")
-                                }
-                            } label: { Image(systemName: "person.crop.circle") }
-                            .accessibilityLabel(localText("Account", "账户"))
-                        }
-                    }
-                }
+                .toolbar(.hidden, for: .navigationBar)
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     if browser.connection != nil, let message = browser.message {
                         HStack {
@@ -244,26 +296,14 @@ struct RootView: View {
                   primaryButton: .default(Text(localText("Open Settings", "打开设置")), action: MediaAccess.openSettings),
                   secondaryButton: .cancel(Text(localText("Not now", "暂不"))))
         }
-        .sheet(isPresented: $devices) { DeviceAccessView(workspaceSink: browser.deviceWorkspaceSink()) }
+        .sheet(isPresented: $browser.devices) { DeviceAccessView(workspaceSink: browser.deviceWorkspaceSink()) }
         .sheet(item: $browser.share) { item in ShareSheet(url: item.url) }
-        .fullScreenCover(isPresented: $showGuide) {
-            OnboardingView {
-                completedGuide = true
-                showGuide = false
-            }
+        .onAppear { setAwake(phase) }
+        .onChange(of: phase) { phase in
+            setAwake(phase)
+            if phase == .active { language = .current }
         }
-        .onChange(of: phase) { if $0 == .active { language = .current } }
         .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in language = .current }
-        .confirmationDialog(localText("Sign out?", "退出登录？"), isPresented: $confirmLogout, titleVisibility: .visible) {
-            Button(localText("Sign out", "退出登录"), role: .destructive) { browser.signOut() }
-        } message: { Text(localText("Your apps are saved. Sign in again to pick up where you left off.", "应用已经保存，重新登录后即可继续。")) }
-        .onChange(of: browser.connection) { connection in
-            if connection == nil { showGuide = false; devices = false }
-            else if !starting && OnboardingPolicy.shouldPresent(signedIn: browser.authenticated, completed: completedGuide) { showGuide = true }
-        }
-        .onChange(of: browser.authenticated) { signedIn in
-            if !starting && OnboardingPolicy.shouldPresent(signedIn: signedIn, completed: completedGuide) { showGuide = true }
-        }
         .task {
             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.36)) { revealed = true }
             try? await Task.sleep(nanoseconds: OnboardingPolicy.launchDelay(reduceMotion: reduceMotion))
@@ -272,14 +312,17 @@ struct RootView: View {
         }
     }
 
+    private func setAwake(_ phase: ScenePhase) {
+        guard ProcessInfo.processInfo.arguments.contains("--ulemi-keep-awake") else { return }
+        UIApplication.shared.isIdleTimerDisabled = phase == .active
+    }
+
     private func finishLaunch() {
         guard starting else { return }
         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) { starting = false }
-        showGuide = OnboardingPolicy.shouldPresent(signedIn: browser.authenticated, completed: completedGuide)
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--preview-devices") {
-            showGuide = false
-            devices = true
+            browser.devices = true
         }
         #endif
     }
@@ -298,7 +341,7 @@ struct RootView: View {
                         Button(localText("Back to sign in", "返回登录")) { browser.signOut() }.buttonStyle(SecondaryButtonStyle())
                     } else {
                         VStack(spacing: 16) {
-                            BrandMotion(size: 90, active: !showGuide)
+                            BrandMotion(size: 90)
                             Text(localText("Opening workspace", "正在打开工作区"))
                                 .font(.system(size: 13, design: .monospaced))
                                 .foregroundStyle(.secondary)
@@ -320,63 +363,129 @@ struct ConnectionView: View {
     @State private var error: String?
     @State private var loginTask: Task<Void, Never>?
     @State private var attempt = LoginAttempt()
-    @State private var devices = false
     @FocusState private var focused: Bool
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
-                VStack(alignment: .leading, spacing: 20) {
-                    HStack(spacing: 13) { BrandMark(size: 37); Text("Ulemi").font(.system(size: 21, weight: .semibold, design: .rounded)).tracking(-0.5) }.padding(.bottom, 28)
-                    Text(localText("Your workspace", "你的工作区")).font(.system(size: 38, weight: .semibold)).tracking(-1.5)
-                    Text(localText("Sign in with your browser and paste the login code here, or use your workspace password.", "在浏览器完成登录后粘贴登录码，也可直接使用工作区密码。"))
-                        .font(.body).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                }.padding(.bottom, 8)
-                VStack(alignment: .leading, spacing: 14) {
-                    SecureField(localText("Login code or workspace password", "登录码或工作区密码"), text: $password).textContentType(.password)
-                        .focused($focused).submitLabel(.go)
-                        .onSubmit { signIn() }
-                        .accessibilityIdentifier("login-password")
-                        .padding(18).background(.white, in: RoundedRectangle(cornerRadius: 18)).overlay(RoundedRectangle(cornerRadius: 18).stroke(AppStyle.ink.opacity(0.07), lineWidth: 1))
-                    if let message = error ?? browser.message {
-                        Text(message).font(.callout).foregroundStyle(.red)
-                            .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("login-error")
-                    }
-                }.disabled(busy)
-                VStack(spacing: 12) {
-                    Button { signIn() } label: {
-                        HStack(spacing: 10) {
-                            if busy { ProgressView().tint(.white) }
-                            Text(busy ? localText("Signing in…", "正在登录…") : localText("Sign in", "登录"))
+        GeometryReader { proxy in
+            ScrollView {
+                VStack(spacing: 0) {
+                    Spacer(minLength: 20)
+
+                    VStack(spacing: 18) {
+                        BrandMark(size: 108, framed: true)
+
+                        VStack(spacing: 8) {
+                            Text(localText("Hi, I'm Ulemi", "你好，我是 Ulemi"))
+                                .font(.system(.title, design: .rounded).weight(.semibold))
+                                .foregroundStyle(AppStyle.ink)
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            Text(localText("Paste a browser login code, or enter your workspace password.", "在浏览器获取登录码后粘贴，或输入工作区密码。"))
+                                .font(.subheadline)
+                                .foregroundStyle(AppStyle.secondaryInk)
+                                .multilineTextAlignment(.center)
+                                .lineSpacing(3)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.horizontal, 12)
                         }
-                    }.buttonStyle(PrimaryButtonStyle())
-                        .disabled(busy || password.isEmpty)
-                        .accessibilityIdentifier("login-submit")
-                    Link(destination: Connection.browserLoginURL) {
-                        Text(localText("Google, GitHub or email", "Google、GitHub 或邮箱登录"))
-                            .font(.body.weight(.medium))
-                            .foregroundStyle(AppStyle.ink)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 12)
-                            .frame(maxWidth: .infinity, minHeight: 54)
-                            .background(.white, in: RoundedRectangle(cornerRadius: 18))
-                            .overlay(RoundedRectangle(cornerRadius: 18).stroke(AppStyle.ink.opacity(0.12), lineWidth: 1))
-                            .contentShape(RoundedRectangle(cornerRadius: 18))
                     }
-                    .opacity(busy ? 0.5 : 1)
-                    .disabled(busy)
-                    .accessibilityIdentifier("login-browser")
-                    Button(localText("Devices & sensors", "设备与传感器")) { devices = true }.frame(minHeight: 44)
-                    Button(localText("View images", "查看图片")) { browser.imageTools = true }.frame(minHeight: 44)
-                    if busy { Button(localText("Cancel", "取消")) { cancelLogin() }.frame(minHeight: 44) }
+                    .padding(.bottom, 28)
+
+                    VStack(spacing: 16) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            SecureField(localText("Login code or workspace password", "登录码或工作区密码"), text: $password)
+                                .font(.body)
+                                .foregroundStyle(AppStyle.ink)
+                                .tint(AppStyle.pine)
+                                .textContentType(.password)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .focused($focused)
+                                .submitLabel(.go)
+                                .onSubmit { signIn() }
+                                .accessibilityIdentifier("login-password")
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 16)
+                                .background(AppStyle.field, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                        .stroke(focused ? AppStyle.pine.opacity(0.65) : AppStyle.border, lineWidth: focused ? 1.5 : 1)
+                                )
+
+                            if let message = error ?? browser.message {
+                                Text(message)
+                                    .font(.callout)
+                                    .foregroundStyle(AppStyle.danger)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 11)
+                                    .background(AppStyle.dangerSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                    .accessibilityIdentifier("login-error")
+                            }
+                        }
+                        .disabled(busy)
+
+                        VStack(spacing: 12) {
+                            Button { signIn() } label: {
+                                HStack(spacing: 10) {
+                                    if busy { ProgressView().tint(.white) }
+                                    Text(busy ? localText("Signing in…", "正在登录…") : localText("Sign in", "登录"))
+                                }
+                            }
+                            .buttonStyle(PrimaryButtonStyle())
+                            .disabled(busy || password.isEmpty)
+                            .accessibilityIdentifier("login-submit")
+
+                            Link(destination: Connection.browserLoginURL) {
+                                HStack(spacing: 6) {
+                                    Text(localText("Google, GitHub or email", "Google、GitHub 或邮箱登录"))
+                                        .multilineTextAlignment(.center)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Image(systemName: "arrow.up.right")
+                                        .font(.footnote.weight(.semibold))
+                                        .accessibilityHidden(true)
+                                }
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(AppStyle.pine)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 14)
+                                .frame(maxWidth: .infinity, minHeight: 50)
+                                .background(AppStyle.field, in: Capsule(style: .continuous))
+                                .overlay(Capsule(style: .continuous).stroke(AppStyle.border, lineWidth: 1))
+                                .contentShape(Capsule(style: .continuous))
+                            }
+                            .opacity(busy ? 0.5 : 1)
+                            .disabled(busy)
+                            .accessibilityIdentifier("login-browser")
+
+                            if busy {
+                                Button(localText("Cancel", "取消")) { cancelLogin() }
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(AppStyle.secondaryInk)
+                                    .frame(minHeight: 44)
+                            }
+                        }
+                    }
+                    .padding(22)
+                    .background(AppStyle.surface, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 28, style: .continuous)
+                            .stroke(AppStyle.border, lineWidth: 0.75)
+                    )
+                    .shadow(color: AppStyle.cardShadow, radius: 22, x: 0, y: 10)
+
+                    Spacer(minLength: 24)
                 }
-            }.padding(.horizontal, 28).padding(.top, 48).padding(.bottom, 28)
-                .frame(maxWidth: 440).frame(maxWidth: .infinity)
+                .padding(.horizontal, 22)
+                .frame(maxWidth: 420, minHeight: proxy.size.height)
+                .frame(maxWidth: .infinity)
+            }
+            .scrollIndicators(.hidden)
+            .scrollDismissesKeyboard(.interactively)
         }
-        .scrollDismissesKeyboard(.interactively)
         .background(AppStyle.background)
-        .sheet(isPresented: $devices) { DeviceAccessView() }
         .onDisappear { cancelLogin() }
     }
 
@@ -409,91 +518,6 @@ struct ConnectionView: View {
             busy = false
             loginTask = nil
         }
-    }
-}
-
-private struct GuideIllustration: View {
-    let page: Int
-    let active: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.scenePhase) private var phase
-    @State private var visible = false
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion || phase != .active || !visible || !active)) { context in
-            let wave = reduceMotion ? 0 : sin(context.date.timeIntervalSinceReferenceDate * 1.5)
-            ZStack {
-                RoundedRectangle(cornerRadius: 28).fill(.white)
-                    .frame(width: 220, height: 150).rotationEffect(.degrees(-5))
-                    .offset(x: -10, y: 6)
-                    .overlay(RoundedRectangle(cornerRadius: 28).stroke(AppStyle.ink.opacity(0.05), lineWidth: 1).frame(width: 220, height: 150).rotationEffect(.degrees(-5)).offset(x: -10, y: 6))
-                VStack(alignment: .leading, spacing: 16) {
-                    HStack { BrandMark(size: 23); Spacer(); Circle().fill(AppStyle.ink.opacity(0.1)).frame(width: 5, height: 5) }
-                    if page == 0 {
-                        Capsule().fill(AppStyle.ink.opacity(0.12)).frame(width: 126, height: 8)
-                        Capsule().fill(AppStyle.ink.opacity(0.06)).frame(width: 86, height: 8)
-                    } else if page == 1 {
-                        HStack(alignment: .bottom, spacing: 8) {
-                            ForEach(0..<4) { i in RoundedRectangle(cornerRadius: 5).fill(AppStyle.ink.opacity(0.12 + Double(i) * 0.12)).frame(width: 28, height: CGFloat(20 + i * 8) + CGFloat(wave) * 3) }
-                        }.frame(height: 46)
-                    } else {
-                        HStack(spacing: 10) { ForEach(0..<3) { _ in RoundedRectangle(cornerRadius: 10).fill(AppStyle.ink.opacity(0.08)).frame(width: 44, height: 42) } }
-                    }
-                }.padding(24).frame(width: 220, height: 150).background(AppStyle.background, in: RoundedRectangle(cornerRadius: 24))
-                    .overlay(RoundedRectangle(cornerRadius: 24).stroke(AppStyle.ink.opacity(0.10), lineWidth: 1))
-                    .offset(x: 6, y: -5 + CGFloat(wave) * 3)
-            }.frame(maxWidth: .infinity).accessibilityHidden(true)
-        }.onAppear { visible = true }.onDisappear { visible = false }
-    }
-}
-
-@MainActor
-struct OnboardingView: View {
-    let finish: () -> Void
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var page = 0
-    private let pages: [(icon: String, title: String, body: String)] = [
-        ("text.bubble", localText("Start with an idea.", "从一个想法开始。"), localText("Describe what you need. Plan a trip, organize your day, or explore your data.", "说说你想做什么，比如规划旅程、安排一天的日程，或分析数据。")),
-        ("slider.horizontal.3", localText("Shape it as you go.", "边用边调整。"), localText("Keep the conversation going. Change the content, tools, and layout as your needs evolve.", "继续对话，随时调整内容、工具和布局。")),
-        ("square.grid.2x2", localText("Pick up where you left off.", "随时回来继续。"), localText("Your apps stay in your workspace. Open one whenever you want to continue.", "应用会保存在工作区，打开就能继续使用。"))
-    ]
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("Ulemi").font(.headline)
-                Spacer()
-                Button(localText("Skip", "跳过")) { finish() }.frame(minWidth: 44, minHeight: 44)
-                    .accessibilityIdentifier("guide-skip")
-            }.padding(.horizontal, 24)
-            TabView(selection: $page) {
-                ForEach(pages.indices, id: \.self) { index in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 28) {
-                            GuideIllustration(page: index, active: page == index).frame(height: 210)
-                            Text(pages[index].title).font(.largeTitle.weight(.semibold))
-                            Text(pages[index].body).font(.title3).foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }.padding(.horizontal, 28).padding(.top, 40).padding(.bottom, 24)
-                            .frame(maxWidth: 440).frame(maxWidth: .infinity)
-                    }.tag(index)
-                }
-            }.tabViewStyle(.page(indexDisplayMode: .never))
-            VStack(spacing: 22) {
-                HStack(spacing: 8) {
-                    ForEach(pages.indices, id: \.self) { index in
-                        Capsule().fill(index == page ? AppStyle.ink : Color.gray.opacity(0.25))
-                            .frame(width: index == page ? 24 : 7, height: 7)
-                    }
-                }.accessibilityElement(children: .ignore).accessibilityLabel(localText("Step \(page + 1) of 3", "共 3 步，第 \(page + 1) 步"))
-                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: page)
-                Button {
-                    if page == pages.count - 1 { finish() }
-                    else { withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) { page += 1 } }
-                } label: { Text(page == pages.count - 1 ? localText("Get started", "开始使用") : localText("Continue", "继续")) }
-                    .buttonStyle(PrimaryButtonStyle()).accessibilityIdentifier("guide-next")
-            }.padding(.horizontal, 28).padding(.vertical, 24).frame(maxWidth: 440)
-        }
-        .background(AppStyle.background).foregroundStyle(AppStyle.ink).tint(AppStyle.ink)
-        .interactiveDismissDisabled()
     }
 }
 

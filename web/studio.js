@@ -28,7 +28,7 @@ function initStudio() {
     const enabled=team.getAttribute('aria-pressed')!=='true';
     team.setAttribute('aria-pressed',String(enabled));
     notice(enabled ? bilingual('下一条消息由两位助手分别起草和核查，再汇总。共调用模型三次，期间不使用工具。','Two assistants draft and check your next message, then combine their answers. Three model calls, no tools.') : '');
-    goal.focus();
+    deskModes(!!current); goal.focus();
   };
   $('#chosen-skill').onclick=()=>{ chosenSkill=null; deskModes(!!current); };
 
@@ -37,7 +37,7 @@ function initStudio() {
 function deskModes(opened) {
   const team=$('#collaborate'), chosen=$('#chosen-skill');
   if (opened) {team.setAttribute('aria-pressed','false');chosenSkill=null;}
-  team.hidden=opened;
+  team.hidden=opened || team.getAttribute("aria-pressed")!=="true";
   chosen.hidden=!chosenSkill;
   if (chosenSkill) {
     chosen.textContent=chosenSkill.name.slice(0,14)+' ×';
@@ -375,13 +375,14 @@ async function studioDrawer() {
   async function mcp() {
     const servers=await api('/api/mcp');
     if (activeTab!=='MCP') return;
-    panel.append(note(bilingual('选择要启用的服务。每次调用都会先显示参数，确认后才执行。','Enable a service to use its tools. Inspect and confirm each call before it runs.')));
+    panel.append(note(bilingual('选择要启用的服务。可在连接中查看和撤销已授予的权限。','Enable a service to use its tools. Review saved permissions under Connections.')));
     for (const server of servers) {
       const section=element('section');
       section.append(element('h3','',server.local ? bilingual('本地日期计算','Local date calculator') : server.label),
         note([server.local?bilingual('本地服务','Local service'):bilingual('远程服务','Remote service'),server.protocol].join('  ')));
       for (const tool of server.tools) section.append(toolCard(tool));
       const change=async()=>{
+        if (server.user_token && !server.enabled) return serviceDetail(server,true);
         await api('/api/mcp/'+encodeURIComponent(server.id),'PUT',{enabled:!server.enabled,expected:server.revision});
         if (activeTab==='MCP') render();
       };

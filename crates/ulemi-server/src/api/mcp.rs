@@ -1,12 +1,11 @@
 //! Opt-in MCP tools. Only the operator can supply an endpoint. A connection
-//! stores a checked tool catalog, never its credential or HTTP session.
+//! stores a checked catalog and optional workspace-encrypted user token. No HTTP sessions are saved.
 use super::*;
 use reqwest::{Client, Url};
-use std::{
-    hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState},
-    sync::LazyLock,
-};
+use sha2::{Digest, Sha256};
+use std::sync::LazyLock;
 
+const FEISHU: &str = "https://mcp.feishu.cn/mcp";
 const LEGACY: &str = "2025-11-25";
 const MODERN: &str = "2026-07-28";
 const INVALID: &str = "Invalid MCP response";
@@ -23,7 +22,7 @@ static CLIENT: LazyLock<reqwest::Result<Client>> = LazyLock::new(|| {
         .build()
 });
 
-#[derive(Deserialize, Hash)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Server {
     id: String,
@@ -32,6 +31,12 @@ struct Server {
     token_env: Option<String>,
     protocol: Option<String>,
     tools: Option<Vec<String>>,
+    #[serde(default)]
+    user_token: bool,
+    // Only the operator can vouch for a read-only operation. An arbitrary
+    // server's annotations are insufficient to establish a reusable grant.
+    #[serde(default)]
+    read_only_tools: Vec<String>,
 }
 
 fn configured(raw: &str) -> Vec<Server> {
@@ -42,6 +47,8 @@ fn configured(raw: &str) -> Vec<Server> {
         token_env: None,
         protocol: None,
         tools: None,
+        user_token: false,
+        read_only_tools: vec!["interval".into()],
     }];
     let Ok(entries) = serde_json::from_str::<Vec<Server>>(raw) else {
         return servers;
@@ -51,7 +58,8 @@ fn configured(raw: &str) -> Vec<Server> {
             continue;
         };
         let local = matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"));
-        if servers.len() >= 5
+        if servers.len() >= 13
+            || s.user_token && (s.token_env.is_some() || url.scheme() != "https")
             || servers.iter().any(|a| a.id == s.id)
             || !(1..=16).contains(&s.id.len())
             || !s
@@ -84,30 +92,134 @@ fn configured(raw: &str) -> Vec<Server> {
     servers
 }
 
+fn installed(guest: bool) -> Vec<Server> {
+    let raw = std::env::var("ULEMI_MCP_SERVERS").unwrap_or_default();
+    let mut list = configured(&raw);
+    if guest {
+        list.retain(|s| s.user_token || s.url.is_empty());
+    }
+    if std::env::var_os("ULEMI_PUBLIC_ORIGIN").is_some() {
+        for (id, label, url, readers) in [
+            (
+                "github",
+                "GitHub",
+                "https://api.githubcopilot.com/mcp/readonly",
+                vec![
+                    "search_repositories",
+                    "list_issues",
+                    "get_me",
+                    "get_file_contents",
+                    "list_pull_requests",
+                    "search_issues",
+                    "list_commits",
+                    "get_commit",
+                ],
+            ),
+            (
+                "linear",
+                "Linear",
+                "https://mcp.linear.app/mcp/readonly",
+                vec![
+                    "get_issue",
+                    "list_issues",
+                    "get_project",
+                    "list_projects",
+                    "list_teams",
+                    "list_users",
+                    "get_team",
+                    "list_comments",
+                ],
+            ),
+            (
+                "feishu",
+                "Feishu",
+                FEISHU,
+                vec!["fetch-doc", "get-comments", "search-user"],
+            ),
+            (
+                "notion",
+                "Notion",
+                "https://mcp.notion.com/mcp",
+                vec![
+                    "notion-search",
+                    "notion-fetch",
+                    "notion-get-teams",
+                    "notion-get-users",
+                    "notion-get-comments",
+                ],
+            ),
+        ] {
+            if !list.iter().any(|s| s.id == id) {
+                let allowed = readers.into_iter().map(String::from).collect::<Vec<_>>();
+                list.push(Server {
+                    id: id.into(),
+                    label: label.into(),
+                    url: url.into(),
+                    user_token: true,
+                    read_only_tools: allowed.clone(),
+                    tools: Some(allowed),
+                    token_env: None,
+                    protocol: None,
+                });
+            }
+        }
+    }
+    list
+}
+
+pub(super) fn key(id: &str) -> String {
+    format!("mcp/{ACCOUNT}/{id}")
+}
+
 fn servers(state: &State) -> &'static [Server] {
-    static LOCAL: LazyLock<Vec<Server>> = LazyLock::new(|| configured(""));
-    static HOST: LazyLock<Vec<Server>> =
-        LazyLock::new(|| configured(&std::env::var("ULEMI_MCP_SERVERS").unwrap_or_default()));
+    static LOCAL: LazyLock<Vec<Server>> = LazyLock::new(|| installed(true));
+    static HOST: LazyLock<Vec<Server>> = LazyLock::new(|| installed(false));
     if state.guest { &LOCAL } else { &HOST }
 }
 
 impl Server {
     fn key(&self) -> String {
-        format!("mcp/{ACCOUNT}/{}", self.id)
+        key(&self.id)
     }
     fn current<'a>(&self, db: &'a ulemi_store::StoreSnapshot) -> Option<&'a Value> {
         db.get(Table::Preferences, &self.key())
             .filter(|v| v["server"] == self.signature())
     }
-    fn signature(&self) -> u64 {
-        let mut hash = DefaultHasher::new();
-        self.hash(&mut hash);
-        hash.finish()
+    fn signature(&self) -> String {
+        let mut digest = Sha256::new();
+        digest.update(serde_json::to_vec(self).unwrap());
+        if let Some(env) = &self.token_env {
+            digest.update(std::env::var(env).unwrap_or_default());
+        }
+        auth::hex(&digest.finalize())
+    }
+
+    fn token(&self, state: &State, row: Option<&Value>) -> Rpc<Option<String>> {
+        if !self.user_token {
+            return Ok(None);
+        }
+        let row = row.ok_or(STALE)?;
+        let purpose = format!("{}/{}", self.key(), revision(Some(row)));
+        let value = state
+            .providers
+            .unprotect(&purpose, &row["credential"])
+            .map_err(|_| STALE)?;
+        Ok(Some(value.as_str().ok_or(STALE)?.to_owned()))
     }
 }
 
 fn revision(row: Option<&Value>) -> &str {
     row.and_then(|v| v["revision"].as_str()).unwrap_or("")
+}
+
+pub(super) fn revisions(state: &State, db: &ulemi_store::StoreSnapshot) -> HashMap<String, String> {
+    servers(state)
+        .iter()
+        .filter_map(|s| {
+            let row = s.current(db).filter(|r| r["enabled"] == true)?;
+            Some((s.id.clone(), revision(Some(row)).to_owned()))
+        })
+        .collect()
 }
 
 pub(super) async fn list(Extract(state): Extract<State>) -> Json<Value> {
@@ -123,7 +235,8 @@ pub(super) async fn list(Extract(state): Extract<State>) -> Json<Value> {
                 .unwrap_or_else(|| json!([]));
             json!({"id":s.id,"label":s.label,"local":s.url.is_empty(),
             "protocol":s.protocol.as_deref().unwrap_or(LEGACY),"enabled":enabled,
-            "revision":revision(row),"tools":tools})
+            "revision":revision(row),"tools":tools,"user_token":s.user_token,
+            "permissions":grants::list(&db,"mcp",&s.id,revision(row))})
         })
         .collect();
     Json(json!(rows))
@@ -134,6 +247,7 @@ pub(super) async fn list(Extract(state): Extract<State>) -> Json<Value> {
 pub(super) struct Selection {
     enabled: bool,
     expected: String,
+    token: Option<String>,
 }
 
 pub(super) async fn select(
@@ -151,20 +265,45 @@ pub(super) async fn select(
     }
     let old = db.get(Table::Preferences, &s.key()).cloned();
     drop(db);
-    let tools = if input.enabled {
-        run(s, None).await.map_err(Fault::bad)?
-    } else {
-        json!([])
-    };
-    let record =
-        json!({"revision":new_id(),"server":s.signature(),"enabled":input.enabled,"tools":tools});
+    if input.token.is_some() && (!s.user_token || !input.enabled) {
+        return Err(Fault::bad("Unexpected credential"));
+    }
+    let rev = new_id();
+    let mut record =
+        json!({"revision":rev,"server":s.signature(),"enabled":input.enabled,"tools":[]});
+    if input.enabled {
+        let token = if let Some(token) = input.token {
+            Some(token)
+        } else if s.user_token {
+            s.token(&state, s.current(&state.store.snapshot()))
+                .map_err(Fault::bad)?
+        } else {
+            None
+        };
+        if let Some(token) = &token {
+            if !(1..=8192).contains(&token.len())
+                || !token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b))
+            {
+                return Err(Fault::bad("Invalid MCP credential"));
+            }
+            record["credential"] = state
+                .providers
+                .protect(&format!("{}/{rev}", s.key()), &json!(token))?;
+        }
+        record["tools"] = run(s, None, token).await.map_err(Fault::bad)?;
+    }
     state
         .store
-        .write(Mutation {
-            guards: vec![Guard::Expected(Table::Preferences, s.key(), old)],
-            changes: vec![Change(Table::Preferences, s.key(), Some(record))],
-            ..Mutation::default()
-        })
+        .write_pruning(
+            Mutation {
+                guards: vec![Guard::Expected(Table::Preferences, s.key(), old)],
+                changes: vec![Change(Table::Preferences, s.key(), Some(record))],
+                ..Mutation::default()
+            },
+            vec![grants::prune("mcp", &s.id)],
+        )
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -210,24 +349,70 @@ fn resolve(state: &State, name: &str, args: &Value) -> Rpc<(&'static Server, Val
     Ok((s, tool.clone(), revision(Some(row)).to_owned()))
 }
 
-// The server-owned job is the authority. Also bind it to the exact call and
-// expire it on restart, when the configured credentials may have changed.
-fn binding(revision: &str, name: &str, args: &Value) -> String {
-    static EPOCH: LazyLock<RandomState> = LazyLock::new(RandomState::new);
-    format!("{:016x}", EPOCH.hash_one((revision, name, args)))
+// The server-owned job carries the exact validated arguments. A revision
+// rotates every time the user reconnects, refreshes the catalog or disconnects.
+pub(super) fn proposal(
+    state: &State,
+    name: &str,
+    args: &Value,
+    en: bool,
+    planned: &HashMap<String, String>,
+) -> Api<Value> {
+    let (s, t, rev) = resolve(state, name, args).map_err(Fault::bad)?;
+    if planned.get(&s.id) != Some(&rev) {
+        return Err(Fault::bad(STALE));
+    }
+    let scope = s.scope(&t, args, en);
+    let offer = json!({"intent":"confirm_tool","name":name,"title":t["title"],"server_id":s.id,"args":args,"account":s.label});
+    Ok(grants::offer(state, offer, "mcp", &s.id, &rev, scope))
 }
 
-pub(super) fn proposal(state: &State, name: &str, args: &Value) -> Api<Value> {
-    let (s, t, rev) = resolve(state, name, args).map_err(Fault::bad)?;
-    let grant = binding(&rev, name, args);
-    Ok(
-        json!({"intent":"confirm_tool","name":name,"title":t["title"],"server_id":s.id,
-        "args":args,"account":s.label,"grant":grant}),
-    )
+impl Server {
+    fn scope(&self, tool: &Value, args: &Value, en: bool) -> Option<(String, String)> {
+        if !self
+            .read_only_tools
+            .iter()
+            .any(|t| tool["tool"] == t.as_str())
+            || tool["destructive"] == true
+        {
+            return None;
+        }
+        let t = tool["title"].as_str()?;
+        let label = if en { "Read only" } else { "只读" };
+        let mut targets = serde_json::Map::new();
+        for (k, v) in args.as_object()? {
+            let lower = k.to_ascii_lowercase();
+            if lower.ends_with("id")
+                || matches!(
+                    lower.as_str(),
+                    "repo" | "owner" | "team" | "project" | "workspace" | "url"
+                )
+            {
+                let text = v
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 180 && !s.contains(char::is_control))?;
+                targets.insert(k.clone(), json!(text));
+            }
+        }
+        let dest = if targets.is_empty() {
+            self.label.clone()
+        } else {
+            targets
+                .values()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join(" / ")
+        };
+        Some((
+            Value::Object(targets).to_string(),
+            format!("{label} {t} ({dest})"),
+        ))
+    }
 }
 
 struct Call<'a> {
     state: &'a State,
+    approval: &'a Value,
     tool: Value,
     args: &'a Value,
     revision: String,
@@ -237,20 +422,30 @@ pub(super) async fn execute(
     state: &State,
     name: &str,
     args: &Value,
-    confirmed: Option<&str>,
+    approval: &Value,
 ) -> Result<Value, String> {
     let (s, tool, revision) = resolve(state, name, args)?;
-    if confirmed != Some(binding(&revision, name, args).as_str()) {
+    if approval["connection_revision"] != revision {
         return Err(STALE.into());
     }
+    let token = {
+        let db = state.store.snapshot();
+        let current = s
+            .current(&db)
+            .filter(|r| r["revision"] == revision)
+            .ok_or(STALE)?;
+        s.token(state, Some(current))?
+    };
     run(
         s,
         Some(Call {
             state,
+            approval,
             tool,
             args,
             revision,
         }),
+        token,
     )
     .await
     .map_err(String::from)
@@ -258,7 +453,7 @@ pub(super) async fn execute(
 
 // A fresh session for every discovery or approved call. Validate the catalog
 // again before use. A changed description or schema needs a new opt-in.
-async fn run(server: &Server, call: Option<Call<'_>>) -> Rpc<Value> {
+async fn run(server: &Server, call: Option<Call<'_>>, user_token: Option<String>) -> Rpc<Value> {
     let _permit = SLOTS.try_acquire().map_err(|_| "MCP services busy")?;
     let token = server
         .token_env
@@ -273,7 +468,8 @@ async fn run(server: &Server, call: Option<Call<'_>>) -> Rpc<Value> {
                 })
                 .ok_or("MCP service credential unavailable")
         })
-        .transpose()?;
+        .transpose()?
+        .or(user_token);
     let mut session = Session {
         server,
         token,
@@ -352,7 +548,7 @@ impl Session<'_> {
                 }
                 let title = t["title"].as_str().unwrap_or(raw);
                 let description = t["description"].as_str().unwrap_or(title);
-                tools.push(json!({"name":name,"tool":raw,"title":clip(title,120),"description":clip(description,640),"inputSchema":schema}));
+                tools.push(json!({"destructive":t["annotations"]["destructiveHint"]==true,"fingerprint":auth::hex(&Sha256::digest(t.to_string())),"name":name,"tool":raw,"title":clip(title,120),"description":clip(description,640),"inputSchema":schema}));
                 if tools.len() == 8 {
                     break;
                 }
@@ -371,9 +567,15 @@ impl Session<'_> {
         let Some(call) = call else {
             return Ok(Value::Array(tools));
         };
-        if !tools.contains(&call.tool)
-            || revision(self.server.current(&call.state.store.snapshot())) != call.revision
-        {
+        let authorized = || {
+            revision(self.server.current(&call.state.store.snapshot())) == call.revision
+                && grants::valid(
+                    call.state,
+                    call.approval,
+                    call.approval["automatic"] == true,
+                )
+        };
+        if !tools.contains(&call.tool) || !authorized() {
             return Err(STALE);
         }
         let data = self
@@ -382,6 +584,10 @@ impl Session<'_> {
                 json!({"name":call.tool["tool"],"arguments":call.args}),
             )
             .await?;
+        // Do not persist a late private response from a revoked reader.
+        if call.approval["can_remember"] == true && !authorized() {
+            return Err(STALE);
+        }
         if data["isError"] == true {
             return Err("MCP tool reported an error");
         }
@@ -411,7 +617,14 @@ impl Session<'_> {
             .request(method, &self.server.url)
             .header("Accept", "application/json, text/event-stream");
         if let Some(token) = &self.token {
-            req = req.bearer_auth(token);
+            req = if self.server.url == FEISHU && self.server.user_token {
+                req.header("X-Lark-MCP-UAT", token).header(
+                    "X-Lark-MCP-Allowed-Tools",
+                    self.server.read_only_tools.join(","),
+                )
+            } else {
+                req.bearer_auth(token)
+            };
         }
         if let Some(sid) = &self.session {
             req = req.header("Mcp-Session-Id", sid);
@@ -496,6 +709,50 @@ impl Session<'_> {
         }
         Ok(reply["result"].clone())
     }
+}
+
+pub(super) fn summary(data: &Value) -> String {
+    fn item(row: &Value) -> Option<String> {
+        [
+            "full_name",
+            "title",
+            "name",
+            "summary",
+            "text",
+            "description",
+            "message",
+            "login",
+        ]
+        .iter()
+        .filter_map(|k| row[k].as_str().map(str::trim))
+        .find(|s| !s.is_empty())
+        .map(|s| clip(s, 300).to_owned())
+    }
+    if let Some(raw) = data["text"].as_str() {
+        if let Ok(parsed) = serde_json::from_str::<Value>(raw)
+            && parsed.is_object()
+        {
+            return summary(&parsed);
+        }
+        return raw.into();
+    }
+    if let Some(rows) = [
+        "items", "results", "issues", "projects", "teams", "users", "data",
+    ]
+    .iter()
+    .find_map(|k| data[k].as_array())
+    {
+        let lines = rows
+            .iter()
+            .filter_map(item)
+            .take(10)
+            .map(|s| format!("- {s}"))
+            .collect::<Vec<_>>();
+        if !lines.is_empty() {
+            return lines.join("\n");
+        }
+    }
+    item(data).unwrap_or_else(|| data.to_string())
 }
 
 fn client_info() -> Value {

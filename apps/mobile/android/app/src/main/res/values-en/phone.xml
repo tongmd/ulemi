@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="phone_failed">Unable to complete this action. Try again later.</string>
+    <string name="phone_busy">Your phone is busy. Try again in a moment.</string>
+    <string name="phone_permission">Allow access in Connections or restore permission in system settings.</string>
+    <string name="phone_unavailable">No app on your phone can handle this action.</string>
+    <string name="phone_invalid">Check the details, date and time.</string>
+    <string name="phone_foreground">Return to Ulemi and try again.</string>
+    <string name="phone_no_calendar">Enable a writable personal calendar on your phone first.</string>
+    <string name="phone_uncertain">Unable to verify the result. Check your calendar before retrying to avoid a duplicate.</string>
+    <string name="phone_changed">The details changed. Confirm them again.</string>
+</resources>

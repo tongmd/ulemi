@@ -16,14 +16,19 @@ struct BrowserView: UIViewRepresentable {
         return config
     }
     func makeUIView(context: Context) -> WKWebView {
-        let webView = WKWebView(frame: .zero, configuration: Self.configuration(language: language))
+        let config = Self.configuration(language: language)
+        context.coordinator.phone.install(on: config)
+        let webView = WKWebView(frame: .zero, configuration: config)
+        // Keep playback audible with the silent switch on. WebKit activates
+        // the audio session when the user actually starts media.
+        try? AVAudioSession.sharedInstance().setCategory(.playback)
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = true
         webView.scrollView.keyboardDismissMode = .interactive
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.isOpaque = false
-        webView.backgroundColor = UIColor(red: 0.98, green: 0.98, blue: 0.97, alpha: 1)
+        webView.backgroundColor = UIColor(AppStyle.background)
         model.webView = webView
         context.coordinator.activeWebView = webView
         if let request = connection.workspaceRequest { webView.load(request) }
@@ -31,6 +36,8 @@ struct BrowserView: UIViewRepresentable {
     }
     func updateUIView(_ webView: WKWebView, context: Context) {}
     static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+        coordinator.phone.invalidate()
+        webView.configuration.userContentController.removeAllScriptMessageHandlers()
         webView.stopLoading()
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
@@ -42,7 +49,12 @@ struct BrowserView: UIViewRepresentable {
         let model: BrowserModel
         weak var activeWebView: WKWebView?
         private var navigationTicket = 0
-        init(connection: Connection, model: BrowserModel) { self.connection = connection; self.model = model }
+        let phone: PhoneBridge
+        init(connection: Connection, model: BrowserModel) {
+            self.connection = connection
+            self.model = model
+            self.phone = PhoneBridge(model: model, connection: connection)
+        }
         private func authenticate(_ challenge: URLAuthenticationChallenge,
                                   _ completion: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
             if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust {
@@ -78,6 +90,13 @@ struct BrowserView: UIViewRepresentable {
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                      decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
             guard let url = action.request.url, url.user == nil, url.password == nil else { decisionHandler(.cancel); return }
+            if action.targetFrame?.isMainFrame != false, connection.contains(url),
+               PhonePolicy.externalLink(url.path) != nil, url.path.hasPrefix("/auth/link/"),
+               url.query == nil, url.fragment == nil, action.sourceFrame.isMainFrame {
+                decisionHandler(.cancel)
+                UIApplication.shared.open(url)
+                return
+            }
             if connection.contains(url), url.path == "/login" || url.path.hasPrefix("/auth/") {
                 decisionHandler(.cancel)
                 return
@@ -113,6 +132,7 @@ struct BrowserView: UIViewRepresentable {
         }
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
             guard model.connection == connection, model.webView === webView else { return }
+            phone.invalidate()
             navigationTicket += 1
             model.loading = true; model.workspaceError = nil; model.workspaceReady = false
         }
@@ -149,6 +169,8 @@ struct BrowserView: UIViewRepresentable {
         }
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
             guard model.connection == connection, model.webView === webView else { return }
+            phone.invalidate()
+            model.workspaceReady = false
             model.loading = false; model.workspaceError = localText("This page stopped responding. Please reload.", "页面已停止响应，请重新加载。")
         }
         func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) { download.delegate = self; model.activeDownloads[ObjectIdentifier(download)] = download }
@@ -189,7 +211,11 @@ struct BrowserView: UIViewRepresentable {
         func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                      for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
             guard let target = navigationAction.request.url, target.user == nil, target.password == nil else { return nil }
-            if let url = navigationAction.request.url, isLocalDocument(url) { webView.load(navigationAction.request) }
+            if connection.contains(target), navigationAction.sourceFrame.isMainFrame,
+               target.path.hasPrefix("/mini/"), PhonePolicy.externalLink(target.path + (target.path.hasSuffix("/") ? "" : "/")) != nil,
+               target.query == "pin=1" {
+                UIApplication.shared.open(target)
+            } else if let url = navigationAction.request.url, isLocalDocument(url) { webView.load(navigationAction.request) }
             else if let url = navigationAction.request.url, ["https", "http"].contains(url.scheme ?? "") { UIApplication.shared.open(url) }
             return nil
         }
@@ -197,11 +223,12 @@ struct BrowserView: UIViewRepresentable {
                      initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
                      decisionHandler: @escaping (WKPermissionDecision) -> Void) {
             func isCurrent() -> Bool {
-                MediaPermissionPolicy.allows(connection: connection, originScheme: origin.protocol,
+                frame.isMainFrame && PhonePolicy.workspace(frame.request.url, connection: connection)
+                    && MediaPermissionPolicy.allows(connection: connection, originScheme: origin.protocol,
                     originHost: origin.host, originPort: origin.port, frameURL: frame.request.url,
                     authenticated: model.authenticated,
                     current: model.connection == connection && model.webView === webView
-                        && webView.url.map(connection.contains) == true)
+                        && PhonePolicy.workspace(webView.url, connection: connection))
             }
             guard isCurrent() else {
                 if model.connection == connection, model.webView === webView {

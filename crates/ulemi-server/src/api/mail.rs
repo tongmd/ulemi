@@ -215,7 +215,7 @@ pub(super) fn output(name: &str, data: Value) -> Value {
     let (key, keys, max): (&str, &[&str], usize) = match name {
         "gmail_search" => (
             "threads",
-            &["id", "date", "from", "subject", "messageCount"],
+            &["id", "date", "from", "subject", "messageCount", "snippet"],
             10,
         ),
         "gmail_messages" => (
@@ -377,6 +377,9 @@ mod tests {
         assert_eq!(thread["messages"][0]["id"], "123");
         assert_eq!(thread["messages"][1]["subject"], "Topic");
         assert!(!thread.to_string().contains("hidden"));
+        let previews = output("gmail_search", json!({"threads":[msg]}));
+        assert_eq!(previews["threads"][0]["snippet"], "Summary");
+        assert!(!previews.to_string().contains("hidden"));
         let receipt = output("gmail_draft", json!({"draftId":"r-1","message":msg}));
         assert_eq!(receipt, json!({"draftId":"r-1","messageId":"abc"}));
         let slide = output(

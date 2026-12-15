@@ -122,7 +122,10 @@ function button(label, className, action) {
   node.addEventListener('click', action);
   return node;
 }
-function notice(message) {
+let noticeTimer;
+function notice(message, dismiss=false) {
+  clearTimeout(noticeTimer);
+  if (dismiss || message===t('saved')) noticeTimer=setTimeout(()=>notice(''),2800);
   const banner = $('#notice');
   banner.textContent = message;
   banner.hidden = !message;
@@ -135,10 +138,13 @@ if (android) window.addEventListener('message',event => {
   const port = event.ports[0], requests = new Map();
   let next = 0;
   port.onmessage = ({data}) => {
-    const [id,status,body] = JSON.parse(data);
+    const payload = JSON.parse(data);
+    if (!Array.isArray(payload)) return finishPhoneRequest(payload);
+    const [id,status,body] = payload;
     requests.get(id)?.(new Response(status === 204 ? null : body,{status}));
     requests.delete(id);
   };
+  phonePort = port;
   mobileRequest = (url,options) => new Promise((resolve,reject) => {
     const id = ++next;
     const timeout = setTimeout(() => { requests.delete(id); reject(new Error(t('requestFailed'))); },45000);
@@ -159,20 +165,6 @@ async function api(url, method = 'GET', data) {
   error.status = response.status;
   throw error;
 }
-const starters = {
-  zh: [
-    ['记录开支','做一个个人记账应用，支持分类、月度预算和导出 CSV。'],
-    ['规划本周','做一个周计划应用，包含任务、优先级和简洁的日历视图。'],
-    ['保存读书笔记','做一个阅读清单，能记录书目和阅读进度，并搜索读书笔记。'],
-    ['养成习惯','做一个每日习惯追踪应用，可以打卡并查看每周进度。']
-  ],
-  en: [
-    ['Track expenses','Build a personal expense tracker with categories, a monthly budget, and CSV export.'],
-    ['Plan my week','Build a weekly planner with tasks, priorities, and a simple calendar view.'],
-    ['Save reading notes','Build a reading list with books, progress, and searchable notes.'],
-    ['Start a habit','Build a daily habit tracker with check-ins and weekly progress.']
-  ]
-};
 function appIcon(title, hash) {
   const NS = 'http://www.w3.org/2000/svg';
   const uid = 'ic' + (appIcon._n = (appIcon._n || 0) + 1);
@@ -182,173 +174,181 @@ function appIcon(title, hash) {
     if (kids) for (const k of kids) node.append(k);
     return node;
   };
+  const finish = svg => {
+    const wrap = element('span', 'tile-icon');
+    wrap.append(svg);
+    return wrap;
+  };
+
+  const text = String(title || '');
+  if (/唱片|黑胶|音乐|歌单|曲目|播客|音频|电台|声景|旋律|sound|vinyl|music|audio|playlist|album|record|radio|podcast|song/i.test(text)) {
+    return finish(el('svg', {viewBox:'0 0 64 64', width:'100%', height:'100%', 'aria-hidden':'true'}, [
+      el('rect', {width:64, height:64, rx:15, fill:'#E4EDE6'}),
+      el('circle', {cx:32, cy:32, r:21, fill:'#242924'}),
+      el('circle', {cx:32, cy:32, r:16.8, fill:'none', stroke:'#FFFFFF', 'stroke-opacity':.09, 'stroke-width':.9}),
+      el('circle', {cx:32, cy:32, r:13.5, fill:'none', stroke:'#FFFFFF', 'stroke-opacity':.15, 'stroke-width':1.2}),
+      el('circle', {cx:32, cy:32, r:7.5, fill:'#C67B48'}),
+      el('circle', {cx:32, cy:32, r:2.2, fill:'#F9F7F1'})
+    ]));
+  }
+  if (/出行|旅行|旅游|行程|京都|行李|机票|酒店|交通|东京|地铁|路线|trip|travel|itinerary|kyoto|pack|flight|hotel|transit|journey|tour|map/i.test(text)) {
+    return finish(el('svg', {viewBox:'0 0 64 64', width:'100%', height:'100%', 'aria-hidden':'true'}, [
+      el('defs', null, [el('clipPath', {id: uid}, [el('rect', {width:64, height:64, rx:15})])]),
+      el('g', {'clip-path': `url(#${uid})`}, [
+        el('rect', {width:64, height:64, fill:'#F2E2CC'}),
+        el('circle', {cx:46, cy:19, r:9, fill:'#FFF7EA'}),
+        el('path', {d:'M0 44 Q 20 30, 40 40 T 64 36 L64 64 L0 64 Z', fill:'#5D7D69'}),
+        el('path', {d:'M15 26 Q 32 21, 49 26 L47 30 Q 32 26, 17 30 Z', fill:'#B84A39'}),
+        el('rect', {x:21, y:28, width:4.2, height:24, rx:1.5, fill:'#A53F2F'}),
+        el('rect', {x:38.8, y:28, width:4.2, height:24, rx:1.5, fill:'#A53F2F'}),
+        el('rect', {x:18, y:34, width:28, height:3.2, rx:1.2, fill:'#B84A39'})
+      ])
+    ]));
+  }
+  if (/论文|科研|学术|文献|课题|实验|研究|arxiv|paper|papers|research|scholar|science|study|preprint|academic|literature|benchmark|radar/i.test(text)) {
+    return finish(el('svg', {viewBox:'0 0 64 64', width:'100%', height:'100%', 'aria-hidden':'true'}, [
+      el('rect', {width:64, height:64, rx:15, fill:'#E8F0EB'}),
+      el('rect', {x:15, y:13, width:34, height:38, rx:7, fill:'#FFFFFF', stroke:'#2D5A43', 'stroke-width':2}),
+      el('path', {d:'M23 24 H41 M23 31 H39 M23 38 H33', stroke:'#2D5A43', 'stroke-width':2.4, 'stroke-linecap':'round'}),
+      el('circle', {cx:44, cy:44, r:9, fill:'#2D5A43'}),
+      el('path', {d:'M40.5 44l2.4 2.4 4.8-5', fill:'none', stroke:'#FFFFFF', 'stroke-width':2.2, 'stroke-linecap':'round', 'stroke-linejoin':'round'})
+    ]));
+  }
+
   const themes = {
-    travel: {
-      c: ['#3B93E6', '#1A5CA8'],
-      draw: () => [
-        el('rect', {x:31, y:13.5, width:11, height:9, rx:2, fill:'#FFE7A8', transform:'rotate(12 36.5 18)'}),
-        el('path', {d:'M23 19.5v-3.2a2.5 2.5 0 0 1 2.5-2.5h9a2.5 2.5 0 0 1 2.5 2.5v3.2', fill:'none', stroke:'#DDF0FF', 'stroke-width':2.8, 'stroke-linecap':'round'}),
-        el('rect', {x:13, y:19, width:34, height:27, rx:5.5, fill:'#F9FCFF'}),
-        el('rect', {x:20, y:19, width:3.8, height:27, fill:'#EA9B42'}),
-        el('rect', {x:36.2, y:19, width:3.8, height:27, fill:'#EA9B42'}),
-        el('rect', {x:25.8, y:28, width:8.4, height:6, rx:1.8, fill:'#2A74C8'}),
-        el('path', {d:'M28 31h4', stroke:'#EAF4FF', 'stroke-width':1.5, 'stroke-linecap':'round'}),
-        el('rect', {x:18, y:45.5, width:4, height:2.5, rx:1.2, fill:'#CFE6FC'}),
-        el('rect', {x:38, y:45.5, width:4, height:2.5, rx:1.2, fill:'#CFE6FC'})
-      ]
-    },
     finance: {
-      c: ['#2F9E72', '#176749'],
+      bg: '#EAEFE8',
       draw: () => [
-        el('rect', {x:15.5, y:14.5, width:18, height:11, rx:3, fill:'#BCEBD4'}),
-        el('circle', {cx:38.5, cy:19, r:7, fill:'#F7C95B'}),
-        el('circle', {cx:38.5, cy:19, r:4.4, fill:'none', stroke:'#C98416', 'stroke-width':1.4}),
-        el('rect', {x:12.5, y:20.5, width:35, height:25.5, rx:5.5, fill:'#FAFDFB'}),
-        el('path', {d:'M13.5 26.8h33', stroke:'#D7EAE0', 'stroke-width':1.4}),
-        el('rect', {x:35.5, y:29.5, width:13, height:8.5, rx:4.25, fill:'#1F7A56'}),
-        el('circle', {cx:40, cy:33.75, r:2.1, fill:'#F8D36E'})
+        el('rect', {x:14, y:21, width:34, height:25, rx:6, fill:'#2D5A43'}),
+        el('rect', {x:14, y:25, width:34, height:5, fill:'#234735'}),
+        el('circle', {cx:40, cy:17, r:6.5, fill:'#DFB45F'}),
+        el('circle', {cx:40, cy:17, r:3.6, fill:'none', stroke:'#B07E2A', 'stroke-width':1.3}),
+        el('rect', {x:35, y:32, width:14, height:8, rx:4, fill:'#F9F7F1'}),
+        el('circle', {cx:40, cy:36, r:2, fill:'#C47843'})
       ]
     },
     reading: {
-      c: ['#E26E4D', '#AD4028'],
+      bg: '#F4EAE2',
       draw: () => [
-        el('rect', {x:11.5, y:19.5, width:37, height:26, rx:3.5, fill:'#7A2715', 'fill-opacity':.32}),
-        el('path', {d:'M13 17.5c6 0 12 .8 17 3.8v23c-5-2.6-11-3.3-17-3.3a1.5 1.5 0 0 1-1.5-1.5V19a1.5 1.5 0 0 1 1.5-1.5z', fill:'#FFFDF8'}),
-        el('path', {d:'M47 17.5c-6 0-12 .8-17 3.8v23c5-2.6 11-3.3 17-3.3a1.5 1.5 0 0 0 1.5-1.5V19a1.5 1.5 0 0 0-1.5-1.5z', fill:'#F6EDE2'}),
-        el('path', {d:'M16.5 25.5h8.5M16.5 30.5h8.5M16.5 35.5h6.5', stroke:'#D6C0AA', 'stroke-width':1.8, 'stroke-linecap':'round'}),
-        el('path', {d:'M35.5 18.6h5v14.8l-2.5-2.3-2.5 2.3z', fill:'#F2B84B'})
+        el('path', {d:'M14 18c6 0 11.5.9 16 3.6v23c-4.5-2.4-10-3.1-16-3.1a2 2 0 0 1-2-2V20a2 2 0 0 1 2-2z', fill:'#FFFFFF', stroke:'#B66A4A', 'stroke-width':1.6}),
+        el('path', {d:'M46 18c-6 0-11.5.9-16 3.6v23c4.5-2.4 10-3.1 16-3.1a2 2 0 0 0 2-2V20a2 2 0 0 0-2-2z', fill:'#FBF6F0', stroke:'#B66A4A', 'stroke-width':1.6}),
+        el('path', {d:'M17.5 26h7.5M17.5 31h7.5M17.5 36h5.5', stroke:'#C7A693', 'stroke-width':1.8, 'stroke-linecap':'round'}),
+        el('path', {d:'M35.5 19h5v14.5l-2.5-2.2-2.5 2.2z', fill:'#C47843'})
       ]
     },
     plan: {
-      c: ['#536CE0', '#3144AC'],
+      bg: '#E8EEF2',
       draw: () => [
-        el('rect', {x:13, y:15.5, width:34, height:31.5, rx:6, fill:'#FFFFFF'}),
-        el('path', {d:'M13 21.5a6 6 0 0 1 6-6h22a6 6 0 0 1 6 6v4H13z', fill:'#E85E50'}),
-        el('rect', {x:20.5, y:11.5, width:3.6, height:7.8, rx:1.8, fill:'#DDE6FF'}),
-        el('rect', {x:35.9, y:11.5, width:3.6, height:7.8, rx:1.8, fill:'#DDE6FF'}),
-        el('rect', {x:18.5, y:29.5, width:5.5, height:4.5, rx:1.4, fill:'#CFD8F5'}),
-        el('rect', {x:27.2, y:29.5, width:5.5, height:4.5, rx:1.4, fill:'#CFD8F5'}),
-        el('rect', {x:36, y:29.5, width:5.5, height:4.5, rx:1.4, fill:'#CFD8F5'}),
-        el('rect', {x:18.5, y:36.8, width:5.5, height:4.5, rx:1.4, fill:'#CFD8F5'}),
-        el('rect', {x:27.2, y:35.8, width:14.3, height:6.6, rx:3.3, fill:'#3E6E59'}),
-        el('path', {d:'M31.6 39.1l1.8 1.8 3.6-3.6', fill:'none', stroke:'#FFFFFF', 'stroke-width':1.8, 'stroke-linecap':'round', 'stroke-linejoin':'round'})
+        el('rect', {x:13, y:16, width:34, height:31, rx:7, fill:'#FFFFFF', stroke:'#46617A', 'stroke-width':1.6}),
+        el('path', {d:'M13 22a6 6 0 0 1 6-6h22a6 6 0 0 1 6 6v3.5H13z', fill:'#C46850'}),
+        el('path', {d:'M22 12v6M38 12v6', stroke:'#46617A', 'stroke-width':2.4, 'stroke-linecap':'round'}),
+        el('rect', {x:19, y:30, width:5, height:4.5, rx:1.4, fill:'#D4DFEA'}),
+        el('rect', {x:27.5, y:30, width:5, height:4.5, rx:1.4, fill:'#D4DFEA'}),
+        el('rect', {x:36, y:30, width:5, height:4.5, rx:1.4, fill:'#D4DFEA'}),
+        el('rect', {x:19, y:37.5, width:5, height:4.5, rx:1.4, fill:'#D4DFEA'}),
+        el('rect', {x:27.5, y:36.8, width:13.5, height:6, rx:3, fill:'#2D5A43'}),
+        el('path', {d:'M31.8 39.8l1.6 1.6 3.2-3.2', fill:'none', stroke:'#FFFFFF', 'stroke-width':1.7, 'stroke-linecap':'round', 'stroke-linejoin':'round'})
       ]
     },
     habit: {
-      c: ['#48A469', '#257345'],
+      bg: '#2E5845',
       draw: () => [
-        el('circle', {cx:30, cy:30, r:17.5, fill:'none', stroke:'#FFFFFF', 'stroke-opacity':.22, 'stroke-width':3}),
-        el('path', {d:'M30 12.5a17.5 17.5 0 1 1-14.3 27.6', fill:'none', stroke:'#E2FAE7', 'stroke-width':3, 'stroke-linecap':'round'}),
-        el('path', {d:'M30 41.5V27', stroke:'#FFFFFF', 'stroke-width':2.7, 'stroke-linecap':'round'}),
-        el('path', {d:'M30 33c-7.4 0-10.8-4.7-10-10.5 5.9-.4 10 3.2 10 10.5z', fill:'#D4F7DB'}),
-        el('path', {d:'M30 29.2c7.8 0 11.4-5.1 10.6-11.2-6.3-.4-10.6 3.5-10.6 11.2z', fill:'#FFFFFF'})
+        el('circle', {cx:30, cy:30, r:18, fill:'none', stroke:'#FFFFFF', 'stroke-opacity':.18, 'stroke-width':2.6}),
+        el('path', {d:'M30 12a18 18 0 1 1-14.6 28.4', fill:'none', stroke:'#CBE5D5', 'stroke-width':2.6, 'stroke-linecap':'round'}),
+        el('path', {d:'M30 42V27', stroke:'#F9F7F1', 'stroke-width':2.5, 'stroke-linecap':'round'}),
+        el('path', {d:'M30 33.5c-7 0-10.2-4.4-9.5-10 5.6-.4 9.5 3 9.5 10z', fill:'#9AC6AC'}),
+        el('path', {d:'M30 29.5c7.4 0 10.8-4.8 10-10.6-6-.4-10 3.3-10 10.6z', fill:'#F9F7F1'})
       ]
     },
     recipe: {
-      c: ['#EE8B3B', '#C6551B'],
+      bg: '#F6ECE1',
       draw: () => [
-        el('path', {d:'M23 19.2c0-2.2 1.8-2.6 1.8-4.5M30 17.6c0-2.2 1.8-2.6 1.8-4.5M37 19.2c0-2.2 1.8-2.6 1.8-4.5', fill:'none', stroke:'#FFE8CA', 'stroke-width':2.1, 'stroke-linecap':'round'}),
-        el('path', {d:'M11.5 29.5h4.5M44 29.5h4.5', stroke:'#FFF4E6', 'stroke-width':3.2, 'stroke-linecap':'round'}),
-        el('path', {d:'M15 28h30v8.5a11 11 0 0 1-11 11h-8a11 11 0 0 1-11-11z', fill:'#FFFDF9'}),
-        el('rect', {x:13.5, y:23.5, width:33, height:4.8, rx:2.4, fill:'#FFE0B5'}),
-        el('rect', {x:26.5, y:20.4, width:7, height:3.3, rx:1.65, fill:'#FFFDF9'}),
-        el('rect', {x:18, y:33.5, width:24, height:3.2, rx:1.6, fill:'#F0A15E', 'fill-opacity':.55})
-      ]
-    },
-    research: {
-      c: ['#7255C8', '#463094'],
-      draw: () => [
-        el('path', {d:'M25.5 14.5h9v9.2l9.3 16.1a4.2 4.2 0 0 1-3.6 6.2H19.8a4.2 4.2 0 0 1-3.6-6.2l9.3-16.1z', fill:'#F9F7FF'}),
-        el('path', {d:'M21.8 32.5h16.4l3.4 6a2.2 2.2 0 0 1-1.9 3.5H20.3a2.2 2.2 0 0 1-1.9-3.5z', fill:'#58D3B9'}),
-        el('rect', {x:23, y:12.5, width:14, height:3, rx:1.5, fill:'#E3DCFF'}),
-        el('circle', {cx:27, cy:37.4, r:1.8, fill:'#FFFFFF', 'fill-opacity':.86}),
-        el('circle', {cx:33.5, cy:35.6, r:1.3, fill:'#FFFFFF', 'fill-opacity':.78}),
-        el('path', {d:'M43.5 15l1.1 2.9 2.9 1.1-2.9 1.1-1.1 2.9-1.1-2.9-2.9-1.1 2.9-1.1z', fill:'#F9D876'})
+        el('path', {d:'M23.5 19c0-2 1.6-2.4 1.6-4.2M30 17.5c0-2 1.6-2.4 1.6-4.2M36.5 19c0-2 1.6-2.4 1.6-4.2', fill:'none', stroke:'#C47843', 'stroke-width':2, 'stroke-linecap':'round'}),
+        el('path', {d:'M12 29.5h4M44 29.5h4', stroke:'#8E4B2F', 'stroke-width':3, 'stroke-linecap':'round'}),
+        el('path', {d:'M15.5 28h29v8a10.5 10.5 0 0 1-10.5 10.5h-8A10.5 10.5 0 0 1 15.5 36z', fill:'#C47843'}),
+        el('rect', {x:14, y:23.5, width:32, height:4.5, rx:2.25, fill:'#8E4B2F'}),
+        el('rect', {x:26.5, y:20.4, width:7, height:3.1, rx:1.55, fill:'#8E4B2F'}),
+        el('path', {d:'M21 35h18', stroke:'#F9F0E3', 'stroke-width':2.4, 'stroke-linecap':'round', 'stroke-opacity':.75})
       ]
     },
     notes: {
-      c: ['#E2A832', '#B57613'],
+      bg: '#F5EFE1',
       draw: () => [
-        el('path', {d:'M16 12.5h19.5L45 22v22.5a3.5 3.5 0 0 1-3.5 3.5H16a3.5 3.5 0 0 1-3.5-3.5V16a3.5 3.5 0 0 1 3.5-3.5z', fill:'#FFFDF7'}),
-        el('path', {d:'M35.5 12.5V19a3 3 0 0 0 3 3H45z', fill:'#F0D594'}),
-        el('path', {d:'M18 24.5h13M18 30.5h17M18 36.5h11', stroke:'#D7C294', 'stroke-width':2.2, 'stroke-linecap':'round'}),
+        el('path', {d:'M16 13h19l9.5 9.5V44a3.5 3.5 0 0 1-3.5 3.5H16a3.5 3.5 0 0 1-3.5-3.5V16.5A3.5 3.5 0 0 1 16 13z', fill:'#FFFFFF', stroke:'#C5A872', 'stroke-width':1.5}),
+        el('path', {d:'M35 13v6.5a3 3 0 0 0 3 3h6.5z', fill:'#EADAB6'}),
+        el('path', {d:'M18.5 25h12.5M18.5 31h16M18.5 37h10', stroke:'#C9B48B', 'stroke-width':2.1, 'stroke-linecap':'round'}),
         el('g', {transform:'rotate(-38 39 39)'}, [
-          el('rect', {x:31, y:36.2, width:15.5, height:5.6, rx:1.6, fill:'#334B40'}),
-          el('rect', {x:43, y:36.2, width:3.6, height:5.6, rx:1.4, fill:'#E56D54'}),
-          el('path', {d:'M31 36.2l-4.2 2.8 4.2 2.8z', fill:'#F5D99F'})
+          el('rect', {x:31.5, y:36.4, width:14.5, height:5.2, rx:1.6, fill:'#2D5A43'}),
+          el('rect', {x:43, y:36.4, width:3.2, height:5.2, rx:1.2, fill:'#C47843'}),
+          el('path', {d:'M31.5 36.4l-4 2.6 4 2.6z', fill:'#E9CFA0'})
         ])
       ]
     },
     photo: {
-      c: ['#D85B7B', '#A12F4F'],
+      bg: '#F2E7E5',
       draw: () => [
-        el('rect', {x:13.5, y:16, width:28, height:30, rx:4, fill:'#FCE8EE', 'fill-opacity':.6, transform:'rotate(-8 27.5 31)'}),
-        el('rect', {x:16.5, y:14.5, width:29.5, height:31.5, rx:4.5, fill:'#FFFFFF'}),
-        el('rect', {x:19.5, y:17.5, width:23.5, height:19.5, rx:2.5, fill:'#F8D9E2'}),
-        el('circle', {cx:24.8, cy:22.8, r:2.6, fill:'#F7BA52'}),
-        el('path', {d:'M19.5 37l6.8-8.2 4.8 5.2 3.6-3.8 8.3 6.8z', fill:'#B9496B'}),
-        el('path', {d:'M27.5 37l5.8-6.4 9.7 6.4z', fill:'#882D49'})
+        el('rect', {x:13.5, y:16, width:28, height:29.5, rx:4.5, fill:'#E8D5D0', transform:'rotate(-7 27.5 31)'}),
+        el('rect', {x:16.5, y:14.5, width:29, height:31, rx:5, fill:'#FFFFFF', stroke:'#B68D84', 'stroke-width':1.3}),
+        el('rect', {x:19.5, y:17.5, width:23, height:19, rx:2.5, fill:'#F3E6DA'}),
+        el('circle', {cx:25.2, cy:22.8, r:2.7, fill:'#D99A5B'}),
+        el('path', {d:'M19.5 36.5l6.5-7.6 4.6 4.8 3.6-3.6 8.3 6.4z', fill:'#6A8B76'}),
+        el('path', {d:'M27.5 36.5l5.5-6 9.5 6z', fill:'#3D624E'})
       ]
     },
     dev: {
-      c: ['#435666', '#24323E'],
+      bg: '#2A3336',
       draw: () => [
-        el('rect', {x:11.5, y:15.5, width:37, height:29, rx:5.5, fill:'#18222B', stroke:'#9BB3C7', 'stroke-opacity':.35, 'stroke-width':1.2}),
-        el('circle', {cx:17, cy:20.5, r:1.5, fill:'#E86A5B'}),
-        el('circle', {cx:22, cy:20.5, r:1.5, fill:'#EFC05B'}),
-        el('circle', {cx:27, cy:20.5, r:1.5, fill:'#5CC485'}),
-        el('path', {d:'M18.5 28.5l4.6 4-4.6 4', fill:'none', stroke:'#6FE3B2', 'stroke-width':2.5, 'stroke-linecap':'round', 'stroke-linejoin':'round'}),
-        el('rect', {x:26.5, y:34.5, width:9, height:2.5, rx:1.25, fill:'#D5E3EE'})
+        el('rect', {x:11.5, y:15.5, width:37, height:29, rx:6, fill:'#1D2426', stroke:'#6B7F82', 'stroke-opacity':.36, 'stroke-width':1.2}),
+        el('circle', {cx:17, cy:20.5, r:1.5, fill:'#D6725E'}),
+        el('circle', {cx:22, cy:20.5, r:1.5, fill:'#DFB45F'}),
+        el('circle', {cx:27, cy:20.5, r:1.5, fill:'#73A987'}),
+        el('path', {d:'M18.5 28.5l4.4 3.8-4.4 3.8', fill:'none', stroke:'#8AC4A3', 'stroke-width':2.4, 'stroke-linecap':'round', 'stroke-linejoin':'round'}),
+        el('rect', {x:26.5, y:34.2, width:9, height:2.4, rx:1.2, fill:'#D8E0DD'})
       ]
     }
   };
   const fallbacks = [
     {
-      c: ['#4C7C65', '#2D5241'],
+      bg: '#E7F0EB',
       draw: () => [
-        el('rect', {x:14, y:14.5, width:14.5, height:31, rx:4.2, fill:'#FAFDFB'}),
-        el('rect', {x:31.5, y:14.5, width:14.5, height:14, rx:4.2, fill:'#CFE8D8'}),
-        el('rect', {x:31.5, y:31.5, width:14.5, height:14, rx:4.2, fill:'#F5D37E'})
+        el('rect', {x:14, y:14.5, width:14.5, height:31, rx:4.5, fill:'#2D5A43'}),
+        el('rect', {x:31.5, y:14.5, width:14.5, height:14, rx:4.5, fill:'#FFFFFF', stroke:'#2D5A43', 'stroke-width':1.5}),
+        el('rect', {x:31.5, y:31.5, width:14.5, height:14, rx:4.5, fill:'#D99A5B'})
       ]
     },
     {
-      c: ['#31818E', '#1B535F'],
+      bg: '#E6EFF0',
       draw: () => [
-        el('circle', {cx:30, cy:30, r:16.5, fill:'none', stroke:'#D7F3F7', 'stroke-width':2.6, 'stroke-opacity':.78}),
-        el('path', {d:'M30 17l5.2 13-5.2-2.6L24.8 30z', fill:'#FFFFFF'}),
-        el('path', {d:'M30 43l5.2-13-5.2 2.6L24.8 30z', fill:'#F6C967'}),
-        el('circle', {cx:30, cy:30, r:2.3, fill:'#1D5662'})
+        el('circle', {cx:30, cy:30, r:16.5, fill:'#FFFFFF', stroke:'#456E75', 'stroke-width':1.8}),
+        el('path', {d:'M30 17.5l4.8 12.5-4.8-2.4-4.8 2.4z', fill:'#2D5A43'}),
+        el('path', {d:'M30 42.5l4.8-12.5-4.8 2.4-4.8-2.4z', fill:'#C67B48'}),
+        el('circle', {cx:30, cy:30, r:2.2, fill:'#F9F7F1'})
       ]
     },
     {
-      c: ['#C8725A', '#954935'],
+      bg: '#F4EAE2',
       draw: () => [
-        el('rect', {x:15, y:15, width:30, height:10, rx:3.5, fill:'#FCE6DC', 'fill-opacity':.65}),
-        el('rect', {x:13, y:24.5, width:34, height:11, rx:3.8, fill:'#FDEEE7', 'fill-opacity':.86}),
-        el('rect', {x:15, y:34.5, width:30, height:10.5, rx:3.8, fill:'#FFFFFF'})
+        el('rect', {x:16, y:15, width:28, height:10, rx:3.5, fill:'#E8CFC0'}),
+        el('rect', {x:13.5, y:24.5, width:33, height:11, rx:4, fill:'#FFFFFF', stroke:'#C47843', 'stroke-width':1.4}),
+        el('rect', {x:16, y:35, width:28, height:10, rx:3.5, fill:'#C47843'})
       ]
     },
     {
-      c: ['#5B6AA8', '#3A4578'],
+      bg: '#EAECE9',
       draw: () => [
-        el('rect', {x:13, y:15, width:34, height:30, rx:5.5, fill:'#F8FAFF'}),
-        el('path', {d:'M13 20.5a5.5 5.5 0 0 1 5.5-5.5h23a5.5 5.5 0 0 1 5.5 5.5v2.5H13z', fill:'#D6DDF8'}),
-        el('rect', {x:17, y:26.5, width:11, height:14, rx:2.8, fill:'#97A6E2'}),
-        el('rect', {x:31, y:26.5, width:12, height:6, rx:2.2, fill:'#C8D1F5'}),
-        el('rect', {x:31, y:34.5, width:12, height:6, rx:2.2, fill:'#E2E7FB'})
+        el('rect', {x:14, y:14, width:32, height:32, rx:9, fill:'#FFFFFF', stroke:'#45534E', 'stroke-width':1.6}),
+        el('path', {d:'M22 25h16M22 31h12M22 37h9', stroke:'#45534E', 'stroke-width':2.4, 'stroke-linecap':'round'}),
+        el('circle', {cx:39, cy:37, r:3.3, fill:'#2D5A43'})
       ]
     }
   ];
 
-  const text = String(title || '');
   let theme;
-  if (/出行|旅行|旅游|行李|机票|酒店|交通|东京|地铁|路线|trip|travel|pack|flight|hotel|transit|map/i.test(text)) theme = themes.travel;
-  else if (/记账|开支|支出|消费|预算|账单|财务|钱包|工资|报销|汇率|expense|budget|finance|money|wallet|bill|cost/i.test(text)) theme = themes.finance;
+  if (/记账|开支|支出|消费|预算|账单|财务|钱包|工资|报销|汇率|expense|budget|finance|money|wallet|bill|cost/i.test(text)) theme = themes.finance;
   else if (/阅读|读书|书单|书目|书籍|书架|小说|read|book|library|novel|shelf/i.test(text)) theme = themes.reading;
   else if (/计划|日程|日历|周计划|待办|任务|清单|排期|提醒|番茄|plan|calendar|schedule|todo|task|week|agenda|checklist/i.test(text)) theme = themes.plan;
   else if (/习惯|打卡|坚持|每日|运动|健身|跑步|冥想|喝水|睡眠|健康|habit|streak|daily|fitness|health|run|sleep/i.test(text)) theme = themes.habit;
   else if (/菜谱|食谱|美食|做饭|烹饪|今晚吃|晚餐|午餐|早餐|菜单|点餐|咖啡|甜点|吃|餐|recipe|dinner|food|cook|meal|kitchen|dish|cafe|menu/i.test(text)) theme = themes.recipe;
-  else if (/科研|论文|学术|实验|研究|课题|文献|雷达|模型|框架|对比|选型|开源|arxiv|paper|research|lab|science|study|benchmark|repo|radar/i.test(text)) theme = themes.research;
   else if (/笔记|日记|随笔|灵感|备忘|写作|文档|草稿|摘要|知识|note|memo|journal|diary|write|draft|doc|wiki/i.test(text)) theme = themes.notes;
   else if (/照片|相册|摄影|图片|画廊|回忆|我们|胶片|photo|album|gallery|camera|memory/i.test(text)) theme = themes.photo;
   else if (/代码|编程|开发|调试|接口|终端|脚本|code|dev|api|script|cli/i.test(text)) theme = themes.dev;
@@ -360,22 +360,16 @@ function appIcon(title, hash) {
     theme = fallbacks[h % fallbacks.length];
   }
 
-  const grad = el('linearGradient', {id: uid, x1:0, y1:0, x2:.85, y2:1}, [
-    el('stop', {offset:'0%', 'stop-color': theme.c[0]}),
-    el('stop', {offset:'100%', 'stop-color': theme.c[1]})
-  ]);
   const svg = el('svg', {viewBox:'0 0 60 60', width:'100%', height:'100%', 'aria-hidden':'true'}, [
-    el('defs', null, [grad]),
-    el('rect', {width:60, height:60, rx:15, fill:`url(#${uid})`}),
-    ...theme.draw(),
-    el('rect', {x:.75, y:.75, width:58.5, height:58.5, rx:14.25, fill:'none', stroke:'#FFFFFF', 'stroke-opacity':.22, 'stroke-width':1.5})
+    el('rect', {width:60, height:60, rx:15, fill:theme.bg}),
+    ...theme.draw()
   ]);
-  const wrap = element('span', 'tile-icon');
-  wrap.append(svg);
-  return wrap;
+  return finish(svg);
 }
 function menu(open) {
-  $('#menu-panel').hidden = !open;
+  open = !!open && !wideDesk.matches;
+  $('#menu-panel').hidden = !wideDesk.matches && !open;
+  document.body.classList.toggle('menu-open',open);
   $('#menu').setAttribute('aria-expanded',String(open));
 }
 function language() {
@@ -387,17 +381,15 @@ function language() {
     'close-app':'close','close-drawer':'close',expand:document.body.classList.contains('expanded')?'shrink':'expand'})) {
     $('#'+id).setAttribute('aria-label',t(key));
   }
-  $('#examples').setAttribute('aria-label',t('appHub'));
+  $('#examples').setAttribute('aria-label',t('more'));
   $('#desk-close').setAttribute('aria-label',t('closeDesk'));
   $('#logout').textContent = locale === 'zh' ? '退出登录' : 'Sign out';
   $('#search').placeholder = t('search');
   galleryLanguage();
   $('#archive-toggle').textContent = t(archived ? 'gallery' : 'library');
-  $('#quick').replaceChildren(...starters[locale].map(([title,prompt]) => button(title,'starter',() => {
-    goal.value = prompt;
-    goal.dispatchEvent(new Event('input'));
-    goal.focus();
-  })));
+  $('#quick-apps').setAttribute('aria-label',t('navApps'));
+  $('#create').setAttribute('aria-label',t('send'));
+  $('#nav-phone').hidden = !nativePhone;
   controls();
   renderGallery();
 }
@@ -428,16 +420,16 @@ async function refreshGallery() {
   renderGallery();
 }
 function renderGallery() {
+  renderNavigation();
   if (current) {
     $('#gallery-selection').hidden=$('#gallery-pages').hidden=true;
     return;
   }
   const query = $('#search').value.toLowerCase().trim();
-  const blank = !building && !apps.length && !gallery.hasApps && !archived && !query;
-  $('.hub-bar').hidden = board.hidden = !$('#desk').hidden && blank;
-  const empty = $('#desk').hidden && blank;
+  const empty = $('#desk').hidden;
+  $('.hub-bar').hidden = board.hidden = false;
   document.body.classList.toggle('is-empty',empty);
-  document.body.classList.toggle('has-apps',!empty);
+  document.body.classList.toggle('has-apps',!!apps.length);
   $('#welcome').hidden = !empty;
   $('[data-text="apps"]').textContent = t(archived ? 'archiveTitle' : 'apps');
   const items = gallerySlice(query);
@@ -448,9 +440,10 @@ function renderGallery() {
     tile.append(appIcon(building,0),element('span','tile-label',t('generating')));
     board.append(tile);
   }
-  if (!items.length && !empty && !building) {
+  if (!items.length && !building) {
     const hidden=!archived && !query && gallery.hasApps;
-    board.append(element('div','empty',hidden?bilingual('应用都在「已归档」中。','All your apps are in the archive.'):t('none')));
+    if (!hidden && !archived && !query) board.append(libraryStart());
+    else board.append(element('div','empty',hidden?bilingual('应用都在「已归档」中。','All your apps are in the archive.'):t('none')));
   }
   for (const [index,app] of items.entries()) {
     const tile = button('','tile',() => selectOrOpen(app));
@@ -500,6 +493,11 @@ async function route() {
     history.replaceState(null,'','/'+location.hash);
   }
   const id = /^#app\/([\w.-]{1,96})$/.exec(location.hash)?.[1];
+  if (!current) {
+    homeDraft=goal.value;
+    if (id) returnView=deskView;
+  }
+  if (!id) deskView=location.hash==='#apps'?'apps':'chat';
   if (current) {
     current.draft = goal.value;
     current.revision = revision;
@@ -512,7 +510,11 @@ async function route() {
   goal.style.height = '';
   controls();
   renderGallery();
-  if (!id) return refreshGallery();
+  if (!id) {
+    goal.value=homeDraft;
+    goal.oninput();
+    return refreshGallery();
+  }
   const path = '/api/apps/' + id;
   const app = await api(path).catch(error=>{
     if (error.status!==404 || seq!==loadSequence) throw error;
@@ -544,6 +546,7 @@ async function route() {
   goal.oninput();
   showProgress();
   renderGallery();
+  rememberApp(id);
   if (hasConflicts(id)) conflictsDrawer();
   else if (pinHelpFor===id) {pinHelpFor=null; const target=current; await manage(); showPinHelp(target);}
 }
@@ -563,6 +566,7 @@ function frameFor(app,preview=false) {
 }
 function renderStage() {
   current.view.replaceChildren(current.spec.mode === 'html' ? frameFor(current) : renderNode(current.spec.root,current.id,0));
+  if (current.spec.mode==='a2ui') decoratePlanner(current);
 }
 function contextFor(app,extra) {
   const view = app.view;
@@ -575,7 +579,7 @@ function contextFor(app,extra) {
   return {tab,selected:selected.slice(0,80),keys:[...(choice.length ? choice : checks)].map(el=>el.dataset.key).slice(0,80),
     ...app.context,...extra};
 }
-async function listen(id) {
+async function listen(id,progress=notice) {
   if (android) {
     let retries = 0;
     for (;;) {
@@ -591,7 +595,7 @@ async function listen(id) {
       }
       if (job.status === 'done') return job;
       if (['failed','interrupted'].includes(job.status)) throw new Error(job.error || t('proseError'));
-      if (['repairing','validating'].includes(job.status)) notice(t(job.status));
+      if (['repairing','validating'].includes(job.status)) progress(t(job.status));
       await new Promise(resolve => setTimeout(resolve,900));
     }
   }
@@ -599,7 +603,7 @@ async function listen(id) {
     const sse = new EventSource('/api/jobs/' + id + '/events');
     sse.onmessage = event => {
       const job = JSON.parse(event.data);
-      if (['repairing','validating'].includes(job.status)) notice(t(job.status));
+      if (['repairing','validating'].includes(job.status)) progress(t(job.status));
       if (job.status === 'done') { sse.close(); resolve(job); }
       if (['failed','interrupted'].includes(job.status)) {
         sse.close();
@@ -640,12 +644,12 @@ function generate(data, edit) {
     else location.hash = 'app/' + job.app_id;
   });
 }
-// The desktop remembers only receipt IDs in this tab. Closing it starts a fresh thread.
+// Remember receipt IDs, never the private content of a phone result.
 const turns = $('#desk-turns');
 function saveDesk() {
-  const ids = [...turns.children].map(turn => turn.dataset.id).slice(-24);
-  sessionStorage.setItem('ulemi.desk',JSON.stringify(ids));
-  $('#desk').hidden = !ids.length;
+  const ids = [...turns.children].filter(turn => !turn.dataset.local).map(turn => turn.dataset.id).slice(-24);
+  if (phoneSpace) sessionStorage.setItem('ulemi.desk.'+phoneSpace,JSON.stringify(ids));
+  $('#desk').hidden = !turns.childElementCount;
   renderGallery();
 }
 $('#desk-close').onclick = () => {
@@ -779,21 +783,27 @@ function confirmTool(node,row) {
     content.dir = 'auto';
     fields.append(element('dt','',label),content);
   }
-  field(row.server_id ? 'MCP' : t('connectionAccount'),row.account);
+  field(t('connectionAccount'),row.account);
+  if (row.scope) field(t('permissionScope'),row.scope);
   for (const [key,value] of Object.entries(row.args)) {
     const id = key === 'to' && row.name === 'calendar_create_event' ? 'end' : key;
     field(row.server_id ? key : t('field_' + id),typeof value === 'object' ? JSON.stringify(value,null,2) : value);
   }
   const actions = element('div','tool-confirm-actions actions');
-  node.replaceChildren(element('strong','',row.server_id ? row.title+' / '+row.name : t(row.name)),fields,actions);
+  node.replaceChildren(element('strong','',row.server_id ? row.title : t(row.name)),fields,actions);
   return new Promise(resolve => {
-    function decide(confirmed) {
-      approve.disabled = decline.disabled = true;
-      resolve(confirmed);
+    function decide(confirmed,always=false) {
+      for (const child of actions.children) child.disabled=true;
+      resolve(always ? {confirmed,always} : {confirmed});
     }
     const approve = button(t('connectionConfirm'),'primary',() => decide(true));
     const decline = button(t('connectionCancel'),'quiet',() => decide(false));
-    actions.append(decline,approve);
+    if (row.can_remember){
+      approve.textContent=t('once');
+      approve.className='quiet';
+      actions.append(button(t('always'),'primary',()=>decide(true,true)));
+    }
+    actions.append(approve,decline);
   });
 }
 async function askDesk(prompt,restore) {
@@ -801,7 +811,7 @@ async function askDesk(prompt,restore) {
   const id = restore || requestId();
   const turn = addTurn(id,prompt);
   const pending = turn.lastChild;
-  const active = () => turn.isConnected && turns.lastChild === turn && !location.hash && !goal.value;
+  const active = () => !restore && turn.isConnected && turns.lastChild === turn && !location.hash && !goal.value;
   const drop = () => { turn.remove(); saveDesk(); };
   const poll = () => api('/api/desk/' + encodeURIComponent(id));
   try {
@@ -820,13 +830,16 @@ async function askDesk(prompt,restore) {
     row = await settled(row);
     if (!turn.isConnected) return;
     if (row.intent === 'confirm_tool' && row.status === 'done') {
+      if(row.expires_at && Date.now()>=row.expires_at){pending.textContent=t('expired');return;}
       const choice = confirmTool(pending,row);
+      void taskSnapshot();
       if (turn === turns.lastChild) turns.scrollTop = Math.max(0,turn.offsetTop - turns.offsetTop - 16);
       const confirmed = await choice;
       if (!turn.isConnected) return;
       pending.className = 'desk-pending';
       pending.textContent = t('working');
-      row = await settled(await api('/api/desk/' + encodeURIComponent(id) + '/confirm','POST',{confirmed}));
+      row = await settled(await api('/api/desk/' + encodeURIComponent(id) + '/confirm','POST',confirmed));
+      void taskSnapshot();
     }
     if (!turn.isConnected) return;
     if (row.status !== 'done') {
@@ -837,6 +850,7 @@ async function askDesk(prompt,restore) {
       turn.dataset.answered = '';
       pending.remove();
       showAnswer(turn,row);
+      if (row.remembered && !row.automatic) turn.append(element('small','',t('remembered')));
       if (turn === turns.lastChild) turns.scrollTop = Math.max(0,turn.offsetTop - turns.offsetTop - 16);
       return;
     }
@@ -850,14 +864,15 @@ async function askDesk(prompt,restore) {
     }
     if (row.job_id) {
       pending.textContent = t('generating');
-      await listen(row.job_id);
+      await listen(row.job_id, label=>{pending.textContent=label;});
       if (active()) { resetGallery(); archived = false; $('#search').value = ''; language(); notice(''); }
       gallery.channel?.postMessage({action:'refresh',items:[]});
       await refreshGallery();
     }
-    const open = () => { drop(); location.hash = 'app/' + row.app_id; };
-    if (active()) open();
-    else pending.replaceWith(button(row.title || t('apps'),'quiet',open));
+    if (!row.app_id) return drop();
+    const jump=active();
+    pending.replaceWith(appResult(row));
+    if (jump) openPinnedApp(row.app_id);
   } catch (error) {
     if (restore && error.status === 404) return drop();
     pending.className = 'desk-error';
@@ -905,7 +920,11 @@ function showProgress() {
   const id = current.id, reply = $('#reply'), row = latest.get(id);
   const live = running(id);
   reply.replaceChildren();
-  reply.hidden = !live.length && (!row || current.dismissed===row.id);
+  const rendered = row?.status==='done' && row.tools?.some(tool=>tool.changes?.length) &&
+    ((row.action==='plan' && current.view.querySelector('.planner-travel')) ||
+     (row.action==='watch' && current.view.querySelector('.planner-papers')) ||
+     (current.spec.mode==='html' && current.spec.actions?.some(a=>a.id===row.action && a.steps.some(step=>step.op==='set_field'))));
+  reply.hidden = !live.length && (!row || rendered || current.dismissed===row.id);
   if (row && !document.hidden) localStorage.setItem(seenKey(id),row.id);
   if (reply.hidden) return;
   for (const task of live) {
@@ -1037,11 +1056,50 @@ function describe(action) {
     return [t(step.op),label(step.field),step.title,step.url,step.contains].filter(Boolean).join(' ');
   }).join(' → ');
 }
-function runAction(name,context,fromFrame=false) {
-  const action=current.spec.actions?.find(a=>a.id===name);
-  if (!action) throw new Error(t('unknown'));
-  if ((fromFrame || action.steps.some(s=>['fetch_page','analyze','search_papers'].includes(s.op))) &&
-       !confirm(action.label+'\n\n'+describe(action))) throw new Error(t('canceled'));
+// Approval belongs to one declared action and immutable version. Free-form
+// frame prompts still require review each time.
+function actionKey(app,action){return [app.id,app.version,action.id].join('/');}
+function actionAllowed(app,action){
+  return phoneSpace && storedValue('actions',{})[actionKey(app,action)]===true;
+}
+function allowAction(app,action,enabled){
+  const rules=storedValue('actions',{});
+  const key=actionKey(app,action);
+  if(enabled)rules[key]=true;else delete rules[key];
+  storeValue('actions',rules);
+}
+async function runAction(name,context,fromFrame=false) {
+  const app=current,action=app?.spec.actions?.find(a=>a.id===name);
+  if(!action)throw new Error(t('unknown'));
+  if(fromFrame || action.steps.some(s=>['fetch_page','analyze','search_papers'].includes(s.op))){
+    const active=!fromFrame || (navigator.userActivation?.isActive && Date.now()-(app.lastAction||0)>1000);
+    if(!active || !actionAllowed(app,action)){
+      const canceled=()=>new Error(t('canceled'));
+      if(!phoneSpace){
+        if(!confirm(action.label+'\n\n'+describe(action)))throw canceled();
+      }else{
+        const modal=$('#drawer');
+        if(modal.open)throw canceled();
+        const body=titled('permissionScope');
+        body.append(element('h3','',action.label),element('p','',describe(action)),
+          element('p','',tr('仅限当前版本的这项操作，可在应用管理中撤销。','Only this action in this version. Revoke it in Manage.')));
+        const choice=await new Promise(resolve=>{
+          let answer;
+          const choose=value=>()=>{answer=value;modal.close();};
+          const timer=setTimeout(choose(null),90000);
+          modal.addEventListener('close',()=>{clearTimeout(timer);resolve(answer);},{once:true});
+          const buttons=actionsLine();
+          if(active)buttons.append(button(t('always'),'primary',choose('always')));
+          buttons.append(button(t('once'),active?'quiet':'primary',choose('once')),
+            button(t('connectionCancel'),'quiet',choose(null)));
+          body.append(buttons);
+        });
+        if(!choice||current!==app||document.hidden)throw canceled();
+        if(choice==='always')allowAction(app,action,true);
+      }
+    }
+    app.lastAction=Date.now();
+  }
   return ask(action.label,context,name);
 }
 function recordHash(text, radix = 36) {
@@ -1055,6 +1113,7 @@ const hasConflicts = id => [...conflicts.values()].some(change=>change.app===id)
 function applyRecord(app,key,value,previous) {
   const store=records.get(app.id);
   if (value===undefined) store.delete(key); else store.set(key,value);
+  if (app.planner || app.spec.mode==='a2ui') queueMicrotask(()=>refreshPlanner(app));
   if (key.startsWith('html.')) {
     app.view.querySelector('iframe')?.contentWindow.postMessage({bridge:'ulemi',action:'storage',
       key:value?.key ?? previous?.key,value:value?.value ?? null},'*');
@@ -1344,69 +1403,6 @@ function drawer(mode) {
   if (!$('#drawer').open) $('#drawer').showModal();
   return $('#drawer-body');
 }
-async function connectionsDrawer() {
-  const body = drawer('connections');
-  const section = element('div','connections');
-  const warning = element('p','connection-warning',t('connectionWarning'));
-  const loading = element('p','mono',t('working'));
-  section.append(warning,loading);
-  body.append(section);
-  let rows;
-  try { rows = await api('/api/connections'); }
-  catch (error) { loading.textContent = error.message; return; }
-  if (!section.isConnected || !$('#drawer').open) return;
-  loading.remove();
-  rows = rows.filter(row => row.account || row.available.length);
-  if (!rows.length) section.append(element('p','mono',t('connectionEmpty')));
-  for (const row of rows) {
-    const item = element('article','connection receipt');
-    const service = t('service_' + row.id);
-    const select = element('select','connection-account');
-    select.setAttribute('aria-label',service + ' ' + t('connectionAccount'));
-    const off = new Option(t(row.account ? 'connectionDisconnect' : 'connectionOff'),'');
-    select.append(off);
-    for (const account of new Set([...row.available, row.account])) {
-      if (account) select.append(new Option(account,account));
-    }
-    select.value = row.account;
-    select.disabled = select.options.length <= 1;
-    const feedback = element('p','notice');
-    feedback.hidden = true;
-    feedback.setAttribute('role','status');
-    select.onchange = async () => {
-      const account = select.value, expected = row.account;
-      if (expected === account) return;
-      if (account && !confirm([t('connectionAllow'),service,account,t('connectionWarning')].join('\n\n'))) {
-        select.value = expected;
-        return;
-      }
-      select.disabled = true;
-      feedback.hidden = true;
-      try {
-        await api('/api/connections/' + encodeURIComponent(row.id),'PUT',{account,expected});
-        row.account = account;
-        off.textContent = t(account ? 'connectionDisconnect' : 'connectionOff');
-      } catch (error) {
-        if (error.status === 409 && section.isConnected && $('#drawer').open) {
-          await connectionsDrawer();
-          return;
-        }
-        select.value = expected;
-        feedback.textContent = error.message;
-        feedback.hidden = false;
-      } finally { select.disabled = false; }
-    };
-    const details = element('details','connection-tools');
-    details.append(element('summary','',row.tools.length + (locale === 'zh' ? '' : ' ') + t('connectionTools')));
-    const list = element('ul');
-    for (const tool of row.tools) {
-      list.append(element('li','',t(tool.name) + (tool.write ? ' (' + t('connectionWrite') + ')' : '')));
-    }
-    details.append(list);
-    item.append(element('strong','',service),select,details,feedback);
-    section.append(item);
-  }
-}
 async function memoryDrawer() {
   const body = drawer('memory');
   const status = await api('/api/memory');
@@ -1585,7 +1581,7 @@ async function schedulesDrawer() {
     const url=path+'/'+schedule.id;
     const status=schedule.stale ? t('changed') : schedule.enabled ?
       t('next')+' '+new Date(schedule.next_at).toLocaleString(locale) : t('paused');
-    row.append(element('strong','',schedule.prompt+'  '+t(intervals[schedule.interval_ms]||schedule.interval_ms/60000+' min')),element('p','',status));
+    row.append(element('strong','',(schedule.topic||schedule.prompt)+'  '+t(intervals[schedule.interval_ms]||schedule.interval_ms/60000+' min')),element('p','',status));
     if (schedule.last_at) row.append(element('p','mono',t('last')+' '+new Date(schedule.last_at).toLocaleString(locale)+' '+t(schedule.last_status)));
     const actions=actionGroup();
     if (!schedule.stale) actions.append(button(t(schedule.enabled?'pause':'resume'),'quiet',safe(async()=>{
@@ -1617,17 +1613,28 @@ async function schedulesDrawer() {
   const date=new Date(Date.now()+3600000);
   start.value=new Date(+date-date.getTimezoneOffset()*60000).toISOString().slice(0,16);
   const info=element('p','mono'), submit=element('button','primary',t('schedule'));
-  name.onchange=()=>{info.textContent=describe(options[name.selectedIndex]);};
+  const topic=element('input');
+  topic.maxLength=120;
+  topic.value=records.get(app.id)?.get('node.topic')||'';
+  topic.placeholder=bilingual('固定追踪的论文主题','Fixed paper topic');
+  topic.setAttribute('aria-label',topic.placeholder);
+  name.onchange=()=>{
+    const a=options[name.selectedIndex];
+    topic.hidden=a.steps[0].op!=='search_papers';
+    topic.required=!topic.hidden;
+    info.textContent=describe(a);
+  };
   name.onchange();
-  form.append(info,submit);
+  form.append(topic,info,submit);
   form.onsubmit=safe(async e=>{
     e.preventDefault();
     const first_at=Date.parse(start.value);
     if (first_at<Date.now()) return alert(t('future'));
-    if (!confirm([t('confirmSchedule'),name.selectedOptions[0].text,info.textContent,new Date(first_at).toLocaleString(locale),interval.selectedOptions[0].text].join('\n'))) return;
+    if (!topic.hidden && !topic.value.trim()) return topic.focus();
     submit.disabled=true;
     try {
-      await api(path,'POST',{action:name.value,expected_version:app.version,confirmed:true,first_at,interval_ms:Number(interval.value),request_id:requestId()});
+      await api(path,'POST',{action:name.value,expected_version:app.version,confirmed:true,first_at,interval_ms:Number(interval.value),request_id:requestId(),time_zone:timeZone(),topic:topic.hidden?undefined:topic.value.trim()});
+      void taskSnapshot();
       await schedulesDrawer();
     } finally {submit.disabled=false;}
   });
@@ -1645,8 +1652,10 @@ async function manage() {
     actionGroup(sourceButton(body,() => app.spec),button(t('versions'),'quiet',safe(versionsDrawer)),button(t('schedules'),'quiet',safe(schedulesDrawer))));
   if (hasConflicts(app.id)) body.append(button(t('conflicts'),'quiet',conflictsDrawer));
   if (app.spec.agent) {
-    body.append(element('p','',app.spec.agent.instructions),
-      element('p','mono',t('permissions')+'  '+app.spec.agent.tools.map(t).join(' / ')));
+    const detail=element('details','receipt');
+    detail.append(element('summary','',t('permissions')),
+      element('p','',app.spec.agent.tools.map(t).join(' / ')||bilingual('没有额外权限','No additional permissions')));
+    body.append(detail);
   }
   if (app.spec.actions?.length) body.append(element('h3','',t('action')));
   for (const action of app.spec.actions||[]) {
@@ -1655,6 +1664,7 @@ async function manage() {
       $('#drawer').close();
       await runAction(action.id);
     })),element('p','mono',describe(action)));
+    if(actionAllowed(app,action))row.append(actionButton(tr('撤销始终允许','Revoke always allow'),()=>{allowAction(app,action,false);return manage();}));
     body.append(row);
   }
 }
@@ -1663,7 +1673,7 @@ $('#composer').addEventListener('submit',safe(async event => {
   const prompt = goal.value.trim();
   if (generating.has(current?.id) || !prompt) return;
   const owner=current;
-  const request = !current ? askDesk(prompt) : revision ? generate({prompt},current) : ask(prompt,undefined,undefined,true);
+  const request = !current ? personalMessage(prompt) : revision ? generate({prompt},current) : ask(prompt,undefined,undefined,true);
   goal.value='';
   goal.oninput();
   try { await request; } catch(e) {
@@ -1682,7 +1692,8 @@ goal.onkeydown = event => {
     $('#composer').requestSubmit();
   }
 };
-$('#app-hub').onclick = $('#examples').onclick = safe(miniHub);
+$('#app-hub').onclick = safe(miniHub);
+$('#examples').onclick = safe(quickActions);
 $('#extensions').onclick = safe(extensions);
 $('#mode').onclick = () => { revision = !revision; controls(); goal.focus(); };
 function followRegion() {
@@ -1729,7 +1740,7 @@ $('#archive-toggle').onclick = safe(async () => {
   archived = !archived;
   $('#search').value = '';
   language();
-  if (location.hash) location.hash = '';
+  if (location.hash!=='#apps') location.hash='apps';
   else await refreshGallery();
 });
 $('#memory').onclick = safe(memoryDrawer);
@@ -1737,13 +1748,13 @@ $('#connections').onclick = safe(connectionsDrawer);
 $('#activity').onclick = $('#history').onclick = safe(activityDrawer);
 $('#manage').onclick = safe(manage);
 $('#close-drawer').onclick = () => $('#drawer').close();
-$('#minimize').onclick = () => location.hash = '';
+$('#minimize').onclick = backFromApp;
 $('#close-app').onclick = safe(async()=>{
   const app=current;
   await flush(app.id);
   if (current!==app) return;
   closeView(app.id);
-  location.hash='';
+  backFromApp();
 });
 document.addEventListener('visibilitychange',()=>{
   if (!document.hidden && current) {showProgress(); void safe(syncRecords)(current);}
@@ -1752,10 +1763,11 @@ document.addEventListener('visibilitychange',()=>{
 $('#notice').onclick = () => notice('');
 function workspaceBack() {
   if ($('#drawer').open) $('#drawer').close();
-  else if (!$('#menu-panel').hidden) menu(false);
+  else if (document.body.classList.contains('menu-open')) menu(false);
   else if (document.body.classList.contains('expanded')) expand(false);
-  else if (location.hash) location.hash = '';
-  else if (!$('#desk').hidden) $('#desk-close').click();
+  else if (current) backFromApp();
+  else if (location.hash==='#apps' && !gallery.selected && !$('#search').value && !archived) location.hash='';
+  else if (deskView==='chat') return false;
   else if (gallery.selected) { gallery.selected=null; renderGallery(); }
   else if ($('#search').value) { $('#search').value = ''; $('#search').oninput(); }
   else if (archived) $('#archive-toggle').click();
@@ -1774,7 +1786,10 @@ function receiveText(text) {
   goal.oninput();
   goal.focus();
 }
-if (android) {
+if (nativePhone) {
+  $('#logout').hidden = false;
+  $('#logout').onclick=safe(()=>phoneRequest('signOut'));
+} else if (android) {
   $('#logout').hidden = false;
   $('#logout').onclick = () => { location.href = 'ulemi://logout'; };
 } else if (!navigator.userAgent.includes('UlemiMobile/')) {
@@ -1784,14 +1799,14 @@ if (android) {
     $('#logout').onclick = safe(async () => {
       const response = await fetch('/auth/logout',{method:'POST'});
       if (!response.ok) throw new Error(t('failed'));
-      sessionStorage.removeItem('ulemi.desk');
+      if(phoneSpace)sessionStorage.removeItem('ulemi.desk.'+phoneSpace);
       localStorage.setItem('ulemi.logout',String(Date.now()));
       location.replace('/login');
     });
   }).catch(() => {});
   window.addEventListener('storage',event => {
     if (event.key === 'ulemi.logout') {
-      sessionStorage.removeItem('ulemi.desk');
+      if(phoneSpace)sessionStorage.removeItem('ulemi.desk.'+phoneSpace);
       location.replace('/login');
     }
   });
@@ -1809,7 +1824,7 @@ document.addEventListener('click',event => {
 });
 document.addEventListener('keydown',event => {
   if ($('#drawer').open || event.isComposing) return;
-  if (event.key === 'Escape' && !$('#menu-panel').hidden) { menu(false); $('#menu').focus(); return; }
+  if (event.key === 'Escape' && document.body.classList.contains('menu-open')) { menu(false); $('#menu').focus(); return; }
   if (event.target.closest('input,textarea,[contenteditable]')) return;
   if (event.key === 'Escape' && !current && gallery.selected) { gallery.selected=null; renderGallery(); return; }
   if (event.key === 'Escape' && current) {
@@ -1818,15 +1833,16 @@ document.addEventListener('keydown',event => {
   }
   if (!current && apps.length && (event.key === '/' || ((event.ctrlKey || event.metaKey) && event.key === 'k'))) {
     event.preventDefault();
-    $('#search').focus();
+    if (deskView!=='apps') {location.hash='apps';window.addEventListener('hashchange',()=>$('#search').focus(),{once:true});} else $('#search').focus();
   }
 });
 window.addEventListener('hashchange',safe(route));
 initStudio();
+initPersonal();
 initGallery();
 startLauncher();
 followRuns();
 language();
 if (location.hash) safe(refreshGallery)();
 safe(route)();
-for (const id of JSON.parse(sessionStorage.getItem('ulemi.desk') || '[]')) void askDesk('',id);
+void restoreWorkspace();

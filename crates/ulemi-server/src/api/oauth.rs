@@ -140,18 +140,62 @@ async fn read(mut response: reqwest::Response) -> Api<Value> {
     Ok(value)
 }
 
-pub(super) async fn finish(name: &str, origin: &str, code: &str, verifier: &str) -> Api<String> {
-    static SLOTS: Semaphore = Semaphore::const_new(12);
-    static CLIENT: LazyLock<reqwest::Result<Client>> = LazyLock::new(|| {
-        Client::builder()
-            .https_only(true)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent("Ulemi")
-            .connect_timeout(Duration::from_secs(4))
-            .timeout(Duration::from_secs(10))
-            .build()
-    });
+static SLOTS: Semaphore = Semaphore::const_new(12);
+static CLIENT: LazyLock<reqwest::Result<Client>> = LazyLock::new(|| {
+    Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .user_agent("Ulemi")
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(10))
+        .build()
+});
+
+fn scope(service: &str) -> Option<&'static str> {
+    Some(match service {
+        "github" => "repo",
+        "drive" => {
+            "openid email https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/drive.file"
+        }
+        "calendar" => {
+            "openid email https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.calendarlist.readonly https://www.googleapis.com/auth/calendar.freebusy"
+        }
+        "tasks" => "openid email https://www.googleapis.com/auth/tasks",
+        "contacts" => "openid email https://www.googleapis.com/auth/contacts.readonly",
+        "chat" => {
+            "openid email https://www.googleapis.com/auth/chat.spaces.readonly https://www.googleapis.com/auth/chat.messages.readonly"
+        }
+        "gmail" => {
+            "openid email https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.compose"
+        }
+        _ => return None,
+    })
+}
+
+pub(super) fn for_service(service: &str) -> Option<&'static str> {
+    scope(service)?;
+    let name = if service == "github" {
+        "github"
+    } else {
+        "google"
+    };
+    (std::env::var_os("ULEMI_PUBLIC_ORIGIN").is_some() && enabled(name)).then_some(name)
+}
+
+pub(super) fn begin_link(service: &str, origin: &str, state: &str, verifier: &str) -> Api<String> {
+    let mut p = provider(for_service(service).ok_or_else(denied)?)?;
+    let (client_id, _) = p.credentials()?;
+    p.scope = scope(service).ok_or_else(denied)?;
+    let mut url = p.authorize(&client_id, origin, state, verifier)?;
+    if p.name == "google" {
+        url.push_str("&access_type=offline&prompt=consent");
+    }
+    Ok(url)
+}
+
+async fn exchange(name: &str, origin: &str, code: &str, verifier: &str) -> Api<(Value, Value)> {
     let provider = provider(name)?;
     let (id, secret) = provider.credentials()?;
     let redirect = provider.callback(origin, verifier)?;
@@ -186,7 +230,109 @@ pub(super) async fn finish(name: &str, origin: &str, code: &str, verifier: &str)
         .send()
         .await
         .map_err(|_| unavailable())?;
-    provider.subject(&read(response).await?)
+    let user = read(response).await?;
+    provider.subject(&user)?;
+    Ok((user, token))
+}
+
+pub(super) async fn finish(name: &str, origin: &str, code: &str, verifier: &str) -> Api<String> {
+    let (user, _) = exchange(name, origin, code, verifier).await?;
+    provider(name)?.subject(&user)
+}
+
+fn process(service: &str, user: &Value, token: Value) -> Api<Value> {
+    let name = if service == "github" {
+        "github"
+    } else {
+        "google"
+    };
+    let subject = provider(name)?.subject(user)?;
+    let field = if name == "github" { "login" } else { "email" };
+    let account = user[field]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 320 && !s.contains(char::is_control))
+        .ok_or_else(denied)?;
+    if name == "google" && user["email_verified"] != true {
+        return Err(denied());
+    }
+    let credentials = credential(service, &token, None)?;
+    Ok(json!({"account":account,"subject":subject,"credentials":credentials}))
+}
+
+fn credential(service: &str, token: &Value, old: Option<&Value>) -> Api<Value> {
+    // The user may grant only a subset. Never activate an operation whose
+    // scope was missing at authorization time.
+    let scopes = token["scope"]
+        .as_str()
+        .or_else(|| old?["scope"].as_str())
+        .ok_or_else(denied)?
+        .to_owned();
+    for need in scope(service).ok_or_else(denied)?.split_whitespace() {
+        let need = if need == "email" {
+            "https://www.googleapis.com/auth/userinfo.email"
+        } else {
+            need
+        };
+        if !scopes
+            .split([',', ' '])
+            .any(|s| s == need || need.ends_with("/userinfo.email") && s == "email")
+        {
+            return Err(denied());
+        }
+    }
+    let access = token["access_token"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 8192 && s.bytes().all(|b| b.is_ascii_graphic()))
+        .ok_or_else(denied)?;
+    let refresh = token["refresh_token"]
+        .as_str()
+        .or_else(|| old?["refresh"].as_str());
+    let expires = token["expires_in"]
+        .as_u64()
+        .map(|ttl| now() + u128::from(ttl.min(86400 * 365)) * 1000);
+    if service != "github" && expires.is_none() {
+        return Err(denied());
+    }
+    Ok(json!({"access":access,"refresh":refresh,"expires":expires,"scope":scopes}))
+}
+
+pub(super) async fn finish_link(
+    service: &str,
+    origin: &str,
+    code: &str,
+    verifier: &str,
+) -> Api<Value> {
+    let (user, token) = exchange(
+        for_service(service).ok_or_else(denied)?,
+        origin,
+        code,
+        verifier,
+    )
+    .await?;
+    process(service, &user, token)
+}
+
+pub(super) async fn renew(service: &str, old: &Value) -> Api<Value> {
+    let provider = provider(for_service(service).ok_or_else(denied)?)?;
+    let (id, secret) = provider.credentials()?;
+    let refresh = old["refresh"].as_str().ok_or_else(denied)?;
+    let _slot = SLOTS.try_acquire().map_err(|_| unavailable())?;
+    let response = CLIENT
+        .as_ref()
+        .map_err(|_| unavailable())?
+        .post(provider.token)
+        .header(header::ACCEPT, "application/json")
+        .form(&[
+            ("client_id", id.as_str()),
+            ("client_secret", secret.as_str()),
+            ("refresh_token", refresh),
+            ("grant_type", "refresh_token"),
+        ])
+        .send()
+        .await
+        .map_err(|_| unavailable())?;
+    let token = read(response).await?;
+    credential(service, &token, Some(old))
 }
 
 #[cfg(test)]
@@ -195,6 +341,46 @@ mod tests {
 
     const ORIGIN: &str = "https://ulemi.example";
     const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+
+    #[test]
+    fn connection_scopes_are_independent_from_login_and_refresh_is_bounded() {
+        let work = scope("calendar").unwrap();
+        assert!(!work.contains("drive") && !work.contains("gmail"));
+        let user = json!({"sub":"verified-123","email":"guest@example.test","email_verified":true});
+        let token = json!({"access_token":"credential","scope":work,"refresh_token":"refresh","expires_in":1});
+        let record = process("calendar", &user, token.clone()).unwrap();
+        assert_eq!(record["subject"], "verified-123");
+        assert!(process("drive", &user, token.clone()).is_err());
+        let mut unverified = user;
+        unverified["email_verified"] = json!(false);
+        assert!(process("calendar", &unverified, token).is_err());
+        let old = &record["credentials"];
+        let renewed = credential(
+            "calendar",
+            &json!({"access_token":"another","expires_in":3600}),
+            Some(old),
+        )
+        .unwrap();
+        assert_eq!(renewed["refresh"], "refresh");
+        assert_eq!(renewed["access"], "another");
+        assert!(
+            credential(
+                "calendar",
+                &json!({"access_token":"another","expires_in":3600,"scope":"openid"}),
+                Some(old)
+            )
+            .is_err()
+        );
+        assert!(
+            process(
+                "github",
+                &json!({"id":9,"login":"guest"}),
+                json!({"access_token":"abc","scope":""})
+            )
+            .is_err()
+        );
+        assert!(scope("unknown").is_none());
+    }
 
     #[test]
     fn minimal_scopes_and_s256_match_rfc7636() {

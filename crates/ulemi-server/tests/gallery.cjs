@@ -182,6 +182,7 @@ test('hundreds of apps, atomic gallery commands and desktop/phone controls',{tim
     const openMenu=async()=>page.locator('#cards .app-more').first().click();
     const act=label=>page.locator('.gallery-actions').getByRole('button',{name:label,exact:true}).click();
     await page.goto(origin);
+    await page.click(width<1024?'#quick-apps':'#nav-apps');
     await count(312);await compact();
     assert.equal(await tiles.count(),48);
     await page.click('#gallery-next');

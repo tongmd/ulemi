@@ -23,6 +23,19 @@ const OWNER: &str = "owner";
 #[derive(Clone)]
 pub(super) struct Authenticated;
 
+#[derive(Clone)]
+pub(super) struct LinkContext {
+    hub: Hub,
+    workspace: String,
+}
+
+struct Link {
+    workspace: String,
+    state: State,
+    service: String,
+    revision: Option<String>,
+}
+
 struct Accounts {
     origin: String,
     password: String,
@@ -48,7 +61,9 @@ enum Challenge {
         remaining: u8,
     },
     Device(String),
+    Start(Box<Link>),
     OAuth {
+        link: Option<Box<Link>>,
         name: String,
         verifier: String,
         next: String,
@@ -58,7 +73,7 @@ enum Challenge {
 fn seconds() -> u64 {
     (now() / 1000) as u64
 }
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut text = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -378,6 +393,23 @@ pub async fn service(state: State, db: &FilePath) -> Result<Router, StartupError
                 )
             }),
         )
+        .route(
+            "/assets/bear.png",
+            get(|| async { asset("image/png", include_bytes!("../../../../assets/bear.png")) }),
+        )
+        .route(
+            "/assets/icon.png",
+            get(|| async { asset("image/png", include_bytes!("../../../../assets/icon.png")) }),
+        )
+        .route(
+            "/favicon-96x96.png",
+            get(|| async {
+                asset(
+                    "image/png",
+                    include_bytes!("../../../../assets/favicon-96x96.png"),
+                )
+            }),
+        )
         .route("/ulemi.apk", get(android_package))
         .route("/auth/options", get(options))
         .route("/auth/owner", post(owner))
@@ -386,6 +418,7 @@ pub async fn service(state: State, db: &FilePath) -> Result<Router, StartupError
         .route("/auth/email/verify", post(email_verify))
         .route("/auth/device", post(pair))
         .route("/auth/device/exchange", post(exchange))
+        .route("/auth/link/{ticket}", get(begin_link))
         .route("/auth/{provider}", get(authorize))
         .route("/auth/{provider}/callback", get(callback))
         .layer(DefaultBodyLimit::max(4096));
@@ -470,6 +503,12 @@ async fn dispatch(Extract(h): Extract<Hub>, mut req: Request) -> Api<Response> {
     };
     let app = h.workspace(&id).await?;
     req.extensions_mut().insert(Authenticated);
+    if req.uri().path().ends_with("/authorize") {
+        req.extensions_mut().insert(LinkContext {
+            hub: h,
+            workspace: id,
+        });
+    }
     req.headers_mut().remove(header::AUTHORIZATION);
     req.headers_mut().remove(header::COOKIE);
     Ok(app.oneshot(req).await.unwrap())
@@ -719,17 +758,87 @@ struct OAuthQuery {
     code: String,
 }
 
+// Native apps launch the system browser with a single-use handoff, never a
+// session token. The same workspace must be signed in at start AND callback.
+impl LinkContext {
+    pub(super) async fn issue(
+        self,
+        state: State,
+        service: String,
+        revision: Option<String>,
+    ) -> Api<Json<Value>> {
+        let ticket = random();
+        let mut pending = self.hub.pending.lock().await;
+        pending.limit(format!("links/{}", self.workspace), 30, 60)?;
+        let link = Link {
+            workspace: self.workspace,
+            state,
+            service,
+            revision,
+        };
+        pending.add(digest(&ticket), Challenge::Start(Box::new(link)), 600)?;
+        Ok(Json(
+            json!({"url":format!("{}/auth/link/{ticket}",self.hub.origin)}),
+        ))
+    }
+}
+
+fn link_path(path: &str) -> bool {
+    path.strip_prefix("/auth/link/")
+        .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+async fn begin_link(
+    Extract(h): Extract<Hub>,
+    headers: HeaderMap,
+    Path(ticket): Path<String>,
+) -> Api<Response> {
+    let path = format!("/auth/link/{ticket}");
+    if !link_path(&path) {
+        return Err(Fault::missing());
+    }
+    let Ok(workspace) = h.identity(&headers).await else {
+        return Ok(Redirect::to(&format!("/login?next={path}")).into_response());
+    };
+    let mut pending = h.pending.lock().await;
+    let key = digest(&ticket);
+    if !matches!(pending.challenges.get(&key),Some((_,Challenge::Start(l))) if l.workspace==workspace)
+    {
+        return Ok(Redirect::to("/?connected=error").into_response());
+    }
+    let Challenge::Start(link) = pending.take(&key)? else {
+        return Err(denied());
+    };
+    let name = oauth::for_service(&link.service)
+        .ok_or_else(denied)?
+        .to_owned();
+    let (browser, state, verifier) = (random(), random(), random());
+    let url = oauth::begin_link(&link.service, &h.origin, &state, &verifier)?;
+    pending.add(
+        digest(&format!("{name}:{browser}:{state}")),
+        Challenge::OAuth {
+            name,
+            verifier,
+            next: "/".into(),
+            link: Some(link),
+        },
+        600,
+    )?;
+    Ok(h.set(Redirect::to(&url).into_response(), "oauth", &browser, 600))
+}
+
 async fn authorize(
     Extract(h): Extract<Hub>,
     headers: HeaderMap,
     Path(name): Path<String>,
     Query(params): Query<OAuthQuery>,
 ) -> Api<Response> {
-    let next = if params.next == "/login?device=1" || cell_link(&params.next) {
-        params.next
-    } else {
-        "/".into()
-    };
+    let next =
+        if params.next == "/login?device=1" || cell_link(&params.next) || link_path(&params.next) {
+            params.next
+        } else {
+            "/".into()
+        };
     let browser = random();
     let state = random();
     let verifier = random();
@@ -739,6 +848,7 @@ async fn authorize(
     pending.add(
         digest(&format!("{name}:{browser}:{state}")),
         Challenge::OAuth {
+            link: None,
             name,
             verifier,
             next,
@@ -757,6 +867,7 @@ async fn callback(
     let browser = h.cookie(&headers, "oauth").unwrap_or_default();
     let key = digest(&format!("{name}:{browser}:{}", params.state));
     let Ok(Challenge::OAuth {
+        link,
         name,
         verifier,
         next,
@@ -764,6 +875,27 @@ async fn callback(
     else {
         return Ok(Redirect::to("/login?error=1").into_response());
     };
+    if let Some(link) = link {
+        let result = async {
+            if h.identity(&headers).await? != link.workspace {
+                return Err(denied());
+            }
+            let record =
+                oauth::finish_link(&link.service, &h.origin, &params.code, &verifier).await?;
+            if h.identity(&headers).await? != link.workspace {
+                return Err(denied());
+            }
+            connections::linked(&link.state, &link.service, link.revision.clone(), record).await
+        }
+        .await;
+        let status = if result.is_ok() {
+            link.service.as_str()
+        } else {
+            "error"
+        };
+        let response = Redirect::to(&format!("/?connected={status}")).into_response();
+        return Ok(h.set(response, "oauth", "", 0));
+    }
     let result = oauth::finish(&name, &h.origin, &params.code, &verifier).await;
     let response = match result {
         Ok(subject) => {

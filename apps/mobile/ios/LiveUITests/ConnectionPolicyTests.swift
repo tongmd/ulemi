@@ -31,17 +31,6 @@ final class ConnectionPolicyTests: XCTestCase {
 }
 
 final class OnboardingPolicyTests: XCTestCase {
-    func testFirstLoginReturnAndExplicitReplay() {
-        XCTAssertFalse(OnboardingPolicy.shouldPresent(signedIn: false, completed: false))
-        XCTAssertTrue(OnboardingPolicy.shouldPresent(signedIn: true, completed: false))
-        XCTAssertFalse(OnboardingPolicy.shouldPresent(signedIn: true, completed: true))
-        XCTAssertFalse(OnboardingPolicy.shouldPresent(signedIn: false, completed: true))
-        // Logging out does not reset the guide preference. Replay is an explicit
-        // account-menu presentation and never writes this preference to false.
-        let defaults = UserDefaults(suiteName: UUID().uuidString)!
-        defaults.set(true, forKey: "liveui.onboarding.completed.v1")
-        XCTAssertFalse(OnboardingPolicy.shouldPresent(signedIn: true, completed: defaults.bool(forKey: "liveui.onboarding.completed.v1")))
-    }
     func testReduceMotionHasNoLaunchDelay() {
         XCTAssertEqual(OnboardingPolicy.launchDelay(reduceMotion: true), 0)
         XCTAssertLessThanOrEqual(OnboardingPolicy.launchDelay(reduceMotion: false), 700_000_000)
@@ -92,21 +81,25 @@ final class WorkspacePresentationTests: XCTestCase {
             let path = try XCTUnwrap(Bundle(for: WorkspacePresentationTests.self).url(forResource: name, withExtension: type))
             return try String(contentsOf: path, encoding: .utf8)
         }
-        let shell = try asset("index", "html").components(separatedBy: "\n").filter {
+        let logo = try XCTUnwrap(UIImage(named: "BrandMark")?.pngData()?.base64EncodedString())
+        let shell = try asset("index", "html")
+            .replacingOccurrences(of: "/assets/bear.png", with: "data:image/png;base64," + logo).components(separatedBy: "\n").filter {
             !$0.contains("<link ") && !$0.contains("<script ")
         }.joined(separator: "\n")
-        let scripts = try ["studio", "hub", "app"].map { "<script>" + (try asset($0, "js")) + "</script>" }
+        let scripts = try ["studio", "hub", "planners", "personal", "app"].map { "<script>" + (try asset($0, "js")) + "</script>" }
         // The real client runs in an isolated web store with no server or user account.
         let services = """
         <script>
         window.EventSource = class { close() {} };
         window.fetch = async url => {
-          const result = url.startsWith('/api/apps?') ? {apps:[]} : [];
+          const result = url.startsWith('/api/apps?') ? {apps:[]} :
+            url === '/api/phone' ? {space:'fixture',devices:[],drafts:[]} : [];
           return new Response(JSON.stringify(result), {headers:{'Content-Type':'application/json'}});
         };
         </script>
         """
-        return shell.replacingOccurrences(of: "</body>", with: services + scripts.joined() + "</body>")
+        let styles = "<style>" + (try asset("planners", "css")) + "</style>"
+        return shell.replacingOccurrences(of: "</body>", with: styles + services + scripts.joined() + "</body>")
     }
 
     private func evaluate(_ expression: String, in page: WKWebView) async throws -> Any {

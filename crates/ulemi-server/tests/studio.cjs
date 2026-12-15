@@ -214,6 +214,7 @@ test('home shortcuts reopen the same workspace app, including from another tab',
   const tile = page.locator('.mini-tile[data-demo="daily-draw"]');
   const journal = tab => tab.frameLocator('#canvas iframe:visible');
   await page.click('#examples');
+  await page.locator('#drawer-body .personal-row').filter({hasText:/应用中心|Mini apps/}).click();
   await tile.waitFor();
   const demos = await page.locator('.mini-tile').evaluateAll(items => items.map(el => el.dataset.demo));
   assert.deepEqual(demos.sort(), ['reading', 'packing', 'dinner', 'research', ...entries.map(item => item.id)].sort());
@@ -231,6 +232,7 @@ test('home shortcuts reopen the same workspace app, including from another tab',
   await page.click('#close-app');
   await page.waitForURL(url => url.pathname === '/' && !url.hash);
   await page.click('#examples');
+  await page.locator('#drawer-body .personal-row').filter({hasText:/应用中心|Mini apps/}).click();
   await tile.locator('.mini-open').waitFor();
   await tile.click();
   assert.equal(await journal(page).getByLabel('我的回答').inputValue(), answer);

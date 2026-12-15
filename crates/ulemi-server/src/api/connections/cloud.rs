@@ -1,0 +1,482 @@
+//! Workspace OAuth uses only fixed service endpoints. Reuse the typed adapters'
+//! allowlists before building requests and their bounded output projections.
+use super::*;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use reqwest::{Client, RequestBuilder, Url};
+use std::sync::LazyLock;
+
+const RECONNECT: &str = "Reconnect your account";
+const FAILED: &str = "Service request failed. Check account access and service availability.";
+static SLOTS: Semaphore = Semaphore::const_new(16);
+static CLIENT: LazyLock<reqwest::Result<Client>> = LazyLock::new(|| {
+    Client::builder()
+        .user_agent("Ulemi")
+        .no_proxy()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(20))
+        .build()
+});
+
+pub(super) async fn token(state: &State, id: &str, record: &Value) -> Result<String, String> {
+    let rev = record["revision"].as_str().ok_or(CHANGED)?;
+    let purpose = format!("{}/{rev}", key(id));
+    let read = |row: &Value| {
+        state
+            .providers
+            .unprotect(&purpose, &row["credential"])
+            .map_err(|_| RECONNECT)
+    };
+    let fresh = |v: &Value| {
+        v["expires"]
+            .as_u64()
+            .is_none_or(|t| u128::from(t) > now() + 60_000)
+    };
+    let access = |v: Value| {
+        v["access"]
+            .as_str()
+            .map(String::from)
+            .ok_or_else(|| RECONNECT.to_owned())
+    };
+    let data = read(record)?;
+    if fresh(&data) {
+        return access(data);
+    }
+    // Serialize only expired tokens. Re-read the snapshot after waiting for
+    // a concurrent refresh, and never overwrite a disconnected account.
+    static REFRESH: [Mutex<()>; 64] = [const { Mutex::const_new(()) }; 64];
+    let bucket = rev
+        .bytes()
+        .fold(0usize, |a, b| (a * 31 + b as usize) % REFRESH.len());
+    let _lock = REFRESH[bucket].lock().await;
+    let old = connected(state, &state.store.snapshot(), id)
+        .filter(|r| r["revision"] == rev)
+        .cloned()
+        .ok_or(CHANGED)?;
+    let data = read(&old)?;
+    if fresh(&data) {
+        return access(data);
+    }
+    let updated = oauth::renew(id, &data).await.map_err(|_| RECONNECT)?;
+    let mut next = old.clone();
+    next["credential"] = state
+        .providers
+        .protect(&purpose, &updated)
+        .map_err(|_| RECONNECT)?;
+    state
+        .store
+        .write(Mutation {
+            guards: vec![Guard::Expected(Table::Preferences, key(id), Some(old))],
+            changes: vec![Change(Table::Preferences, key(id), Some(next))],
+            ..Mutation::default()
+        })
+        .await
+        .map_err(|_| CHANGED)?;
+    access(updated)
+}
+
+fn url(base: &str, segments: &[&str]) -> Url {
+    let mut url = Url::parse(base).expect("static service endpoint");
+    url.path_segments_mut()
+        .unwrap()
+        .pop_if_empty()
+        .extend(segments);
+    url
+}
+
+fn rfc3339(seconds: u64) -> String {
+    chrono::DateTime::from_timestamp(seconds as i64, 0)
+        .unwrap()
+        .to_string()
+        .replace(" UTC", "Z")
+        .replace(' ', "T")
+}
+
+fn draft(args: &Value) -> String {
+    let address = args["to"].as_str().unwrap();
+    let subject = STANDARD.encode(args["subject"].as_str().unwrap());
+    let body = STANDARD.encode(args["body"].as_str().unwrap());
+    let body = body
+        .as_bytes()
+        .chunks(76)
+        .map(|s| std::str::from_utf8(s).unwrap())
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    let message = format!(
+        "To: {address}\r\nSubject: =?UTF-8?B?{subject}?=\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{body}\r\n"
+    );
+    URL_SAFE_NO_PAD.encode(message)
+}
+
+fn build(
+    client: &Client,
+    name: &str,
+    args: &Value,
+    argv: &[String],
+) -> Result<RequestBuilder, String> {
+    if name.starts_with("github_") {
+        let endpoint = format!("https://api.github.com/{}", argv[5]);
+        let fields = argv[6..]
+            .chunks_exact(2)
+            .filter_map(|p| p[1].split_once('='))
+            .collect::<HashMap<_, _>>();
+        return Ok(if write(name) {
+            client.post(endpoint).json(&fields)
+        } else {
+            client.get(endpoint).query(&fields)
+        });
+    }
+    const DRIVE: &str = "https://www.googleapis.com/drive/v3/files";
+    const TASKS: &str = "https://tasks.googleapis.com/tasks/v1";
+    const CAL: &str = "https://www.googleapis.com/calendar/v3";
+    const MAIL: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
+    const SLIDES: &str = "https://slides.googleapis.com/v1/presentations";
+    let arg = |k: &str| args[k].as_str().unwrap_or_default();
+    let cal = args["calendar_id"].as_str().unwrap_or("primary");
+    let list = args["list_id"].as_str().unwrap_or("@default");
+    let file_fields = "id,name,mimeType,modifiedTime,size,webViewLink";
+    let req = match name {
+        "drive_list" | "drive_search" => {
+            let q = if name == "drive_list" {
+                format!("'{}' in parents", args["folder_id"].as_str().unwrap_or("root"))
+            } else {
+                format!(
+                    "fullText contains '{}'",
+                    arg("query").replace('\\', "\\\\").replace('\'', "\\'")
+                )
+            };
+            client.get(DRIVE).query(&[
+                ("pageSize", "15"),
+                ("q", &format!("trashed=false and {q}")),
+                ("fields", &format!("files({file_fields})")),
+            ])
+        }
+        "drive_get" => client
+            .get(url(DRIVE, &[arg("file_id")]))
+            .query(&[("fields", file_fields)]),
+        "docs_read" => client
+            .get(url(DRIVE, &[arg("doc_id"), "export"]))
+            .query(&[("mimeType", "text/plain")]),
+        "docs_create" => {
+            let mut body = json!({"name":arg("title"),"mimeType":"application/vnd.google-apps.document"});
+            if let Some(folder) = args.get("folder_id") {
+                body["parents"] = json!([folder]);
+            }
+            client.post(DRIVE).query(&[("fields", file_fields)]).json(&body)
+        }
+        "docs_append" => client
+            .post(url(
+                "https://docs.googleapis.com/v1/documents",
+                &[&format!("{}:batchUpdate", arg("doc_id"))],
+            ))
+            .json(&json!({"requests":[{"insertText":{"endOfSegmentLocation":{},"text":arg("text")}}]})),
+        "sheets_read" => client.get(url(
+            "https://sheets.googleapis.com/v4/spreadsheets",
+            &[arg("spreadsheet_id"), "values", arg("range")],
+        )),
+        "calendar_list" => client
+            .get(url(CAL, &["users", "me", "calendarList"]))
+            .query(&[("maxResults", "15")]),
+        "calendar_events" | "calendar_search" => {
+            let start = (now() / 1000) as u64;
+            let date = |k: &str, default: u64| match args[k].as_str() {
+                Some(s) if s.len() == 10 => format!("{s}T00:00:00Z"),
+                Some(s) => s.to_owned(),
+                None => rfc3339(default),
+            };
+            let end = start + 86400 * if name == "calendar_events" { 7 } else { 30 };
+            let req = client.get(url(CAL, &["calendars", cal, "events"])).query(&[
+                ("timeMin", date("from", start)),
+                ("timeMax", date("to", end)),
+                ("singleEvents", "true".into()),
+                ("orderBy", "startTime".into()),
+                ("maxResults", "15".into()),
+            ]);
+            if name == "calendar_search" {
+                req.query(&[("q", arg("query"))])
+            } else {
+                req
+            }
+        }
+        "calendar_freebusy" => client.post(url(CAL, &["freeBusy"])).json(&json!({
+            "timeMin":args["from"],"timeMax":args["to"],"items":[{"id":cal}]
+        })),
+        "calendar_create_event" => {
+            let mut body =
+                json!({"summary":args["title"],"start":{"dateTime":args["from"]},"end":{"dateTime":args["to"]}});
+            for f in ["location", "description"] {
+                if let Some(v) = args.get(f) {
+                    body[f] = v.clone();
+                }
+            }
+            client
+                .post(url(CAL, &["calendars", cal, "events"]))
+                .query(&[("sendUpdates", "none")])
+                .json(&body)
+        }
+        "tasks_lists" => client
+            .get(url(TASKS, &["users", "@me", "lists"]))
+            .query(&[("maxResults", "15")]),
+        "tasks_list" => client
+            .get(url(TASKS, &["lists", list, "tasks"]))
+            .query(&[("maxResults", "15"), ("showCompleted", "false")]),
+        "tasks_create" => {
+            let mut body = json!({"title":args["title"]});
+            if args["due"].is_string() {
+                body["due"] = json!(format!("{}T00:00:00Z", arg("due")));
+            }
+            if let Some(v) = args.get("notes") {
+                body["notes"] = v.clone();
+            }
+            client.post(url(TASKS, &["lists", list, "tasks"])).json(&body)
+        }
+        "gmail_search" | "gmail_messages" => client
+            .get(url(
+                MAIL,
+                &[if name == "gmail_search" { "threads" } else { "messages" }],
+            ))
+            .query(&[("q", arg("query")), ("maxResults", "10")]),
+        "gmail_thread" => client
+            .get(url(MAIL, &["threads", arg("id")]))
+            .query(&[("format", "metadata")]),
+        "gmail_get" => client.get(url(MAIL, &["messages", arg("id")])),
+        "gmail_draft" => client
+            .post(url(MAIL, &["drafts"]))
+            .json(&json!({"message":{"raw":draft(args)}})),
+        "contacts_search" => client
+            .get("https://people.googleapis.com/v1/people:searchContacts")
+            .query(&[
+                ("query", arg("query")),
+                ("readMask", "names,emailAddresses,phoneNumbers"),
+                ("pageSize", "10"),
+            ]),
+        "chat_spaces" => client.get("https://chat.googleapis.com/v1/spaces?pageSize=15"),
+        "chat_messages" => client
+            .get(format!("https://chat.googleapis.com/v1/{}/messages", arg("space")))
+            .query(&[("orderBy", "createTime desc"), ("pageSize", "10")]),
+        "slides_list" => client
+            .get(url(SLIDES, &[arg("presentation_id")]))
+            .query(&[("fields", "slides(objectId)")]),
+        "slides_read" => client.get(url(SLIDES, &[arg("presentation_id"), "pages", arg("slide_id")])),
+        _ => return Err("Unknown connected service".into()),
+    };
+    Ok(req)
+}
+
+fn body(part: &Value) -> Option<String> {
+    if part["mimeType"] == "text/plain" && part["filename"].as_str().is_none_or(|s| s.is_empty()) {
+        let raw = part["body"]["data"].as_str()?.trim_end_matches('=');
+        let bytes = URL_SAFE_NO_PAD.decode(raw).ok()?;
+        return Some(String::from_utf8_lossy(&bytes).into_owned());
+    }
+    part["parts"].as_array()?.iter().find_map(body)
+}
+
+fn normalize(name: &str, mut data: Value) -> Value {
+    let map = |k: &str, transform: fn(&Value) -> Value| {
+        Value::Array(
+            data[k]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(transform)
+                .collect(),
+        )
+    };
+    match name {
+        "drive_search" | "drive_list" => data
+            .get_mut("files")
+            .map(Value::take)
+            .unwrap_or_else(|| json!([])),
+        "calendar_events" | "calendar_search" | "calendar_list" | "tasks_list" | "tasks_lists" => {
+            data.get_mut("items")
+                .map(Value::take)
+                .unwrap_or_else(|| json!([]))
+        }
+        "calendar_freebusy" => data["calendars"].take(),
+        "gmail_get" => {
+            if let Some(text) = body(&data["payload"]) {
+                data["body"] = json!(text);
+            }
+            data
+        }
+        "gmail_draft" => {
+            data["draftId"] = data["id"].take();
+            data
+        }
+        "contacts_search" => map("results", |r| {
+            let p = &r["person"];
+            json!({"name":p["names"][0]["displayName"],"email":p["emailAddresses"][0]["value"],"phone":p["phoneNumbers"][0]["value"]})
+        }),
+        "chat_spaces" => map(
+            "spaces",
+            |r| json!({"name":r["displayName"],"resource":r["name"],"type":r["spaceType"]}),
+        ),
+        "chat_messages" => map(
+            "messages",
+            |r| json!({"text":r["text"],"sender":r["sender"]["displayName"],"createTime":r["createTime"]}),
+        ),
+        "slides_list" => Value::Array(
+            data["slides"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .map(|(i, v)| json!({"objectId":v["objectId"],"number":i+1}))
+                .collect(),
+        ),
+        "slides_read" => {
+            let text = |v: &Value| {
+                v["pageElements"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|el| {
+                        el["shape"]["text"]["textElements"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                    })
+                    .filter_map(|r| r["textRun"]["content"].as_str().map(String::from))
+                    .take(40)
+                    .collect::<Vec<_>>()
+            };
+            json!({"textElements":text(&data).iter().map(|v|json!({"text":v})).collect::<Vec<_>>(),
+                "notes":text(&data["slideProperties"]["notesPage"]).join("\n")})
+        }
+        _ => data,
+    }
+}
+
+pub(super) async fn request(
+    name: &str,
+    args: &Value,
+    argv: &[String],
+    token: &str,
+) -> Result<Value, String> {
+    let _slot = SLOTS.try_acquire().map_err(|_| "Account services busy")?;
+    let client = CLIENT.as_ref().map_err(|_| FAILED)?;
+    let request = build(client, name, args, argv)?;
+    let mut response = request
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|_| FAILED)?;
+    if response.status() == StatusCode::UNAUTHORIZED {
+        return Err(RECONNECT.into());
+    }
+    if !response.status().is_success() {
+        return Err(FAILED.into());
+    }
+    let mut raw = vec![];
+    while let Some(chunk) = response.chunk().await.map_err(|_| FAILED)? {
+        if raw.len() + chunk.len() > 2_097_152 {
+            return Err("Result too large. Narrow your query.".into());
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    if String::from_utf8_lossy(&raw).contains(token) {
+        return Err(FAILED.into());
+    }
+    if name == "docs_read" {
+        return Ok(Value::String(String::from_utf8_lossy(&raw).into_owned()));
+    }
+    let data = serde_json::from_slice(&raw).map_err(|_| FAILED)?;
+    Ok(normalize(name, data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn request(name: &str, args: &Value) -> reqwest::Request {
+        let _ = rustls_rustcrypto::provider().install_default();
+        build(
+            CLIENT.as_ref().unwrap(),
+            name,
+            args,
+            &plan(name, args).unwrap(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+    }
+    fn json_body(req: &reqwest::Request) -> Value {
+        serde_json::from_slice(req.body().unwrap().as_bytes().unwrap()).unwrap()
+    }
+    #[test]
+    fn typed_writes_never_invite_or_send() {
+        let event = json!({"title":"Review","from":"2028-01-05T01:00:00Z","to":"2028-01-05T02:00:00Z","calendar_id":"team#calendar@example.com"});
+        let call = request("calendar_create_event", &event);
+        assert_eq!(call.url().host_str(), Some("www.googleapis.com"));
+        assert_eq!(
+            call.url().path(),
+            "/calendar/v3/calendars/team%23calendar@example.com/events"
+        );
+        assert_eq!(call.url().query(), Some("sendUpdates=none"));
+        let data = json_body(&call);
+        assert_eq!(data["summary"], "Review");
+        assert!(data.get("attendees").is_none());
+        let mut invalid = event;
+        invalid["attendees"] = json!(["person@example.com"]);
+        assert!(plan("calendar_create_event", &invalid).is_err());
+        let args = json!({"to":"a@example.com","subject":"出行","body":"Meet at 7.\r\nBcc: invisible@example.com"});
+        let mail = request("gmail_draft", &args);
+        assert_eq!(mail.url().path(), "/gmail/v1/users/me/drafts");
+        let raw = URL_SAFE_NO_PAD
+            .decode(json_body(&mail)["message"]["raw"].as_str().unwrap())
+            .unwrap();
+        let raw = String::from_utf8(raw).unwrap();
+        assert!(raw.starts_with("To: a@example.com\r\nSubject: =?UTF-8?B?"));
+        assert!(!raw.contains("Bcc:"));
+        assert!(plan("gmail_send", &args).is_err());
+        let gh = request(
+            "github_comment",
+            &json!({"repo":"example/test","number":"3","body":"Thanks!"}),
+        );
+        assert_eq!(
+            gh.url().as_str(),
+            "https://api.github.com/repos/example/test/issues/3/comments"
+        );
+        assert_eq!(json_body(&gh)["body"], "Thanks!");
+    }
+
+    #[test]
+    fn typed_reads_encode_untrusted_values_and_project_minimal_data() {
+        let list = request("calendar_events", &json!({}));
+        assert!(
+            list.url()
+                .query_pairs()
+                .any(|(k, v)| k == "timeMin" && v.contains('T') && v.ends_with('Z'))
+        );
+        let drive = request("drive_search", &json!({"query":"O'Connell"}));
+        assert_eq!(drive.url().host_str(), Some("www.googleapis.com"));
+        assert!(
+            drive
+                .url()
+                .query_pairs()
+                .any(|(k, v)| k == "q" && v.contains("O\\'Connell"))
+        );
+        let gh = request(
+            "github_search_issues",
+            &json!({"query":"is:open&admin=true","repo":"org/app"}),
+        );
+        assert!(
+            gh.url()
+                .query_pairs()
+                .any(|(k, v)| k == "q" && v == "repo:org/app is:open&admin=true")
+        );
+        assert!(!gh.url().query_pairs().any(|(k, _)| k == "admin"));
+        let part =
+            json!({"mimeType":"text/plain","body":{"data":URL_SAFE_NO_PAD.encode("Message body")}});
+        let data = normalize(
+            "gmail_get",
+            json!({"id":"ab","payload":{"parts":[{"mimeType":"text/plain","filename":"test.log","body":{"data":"Zg"}},part]}}),
+        );
+        assert_eq!(
+            mail::output("gmail_get", data),
+            json!({"id":"ab","body":"Message body"})
+        );
+    }
+}

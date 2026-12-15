@@ -81,7 +81,8 @@ test('packing workbench with local actions, conflicts, schedules and version res
   }
 
   await page.goto('/');
-  await page.locator('#examples').click();
+  await page.click('#examples');
+  await page.locator('#drawer-body .personal-row').filter({hasText:/应用中心|Mini apps/}).click();
   await button('Trip Packing').click();
   await page.locator('#stage-title').getByText('Trip Packing', {exact: true}).waitFor();
   const id = new URL(page.url()).hash.split('/')[1];
@@ -109,6 +110,7 @@ test('packing workbench with local actions, conflicts, schedules and version res
   await draft.fill('Unsent draft');
   await page.locator('#minimize').click();
   await page.locator('#stage').waitFor({state: 'hidden'});
+  await page.click('#nav-apps');
   await page.locator(`#cards [data-id="${id}"][data-state="open"]`).click();
   await notes.waitFor();
   assert.ok(await notes.evaluate((field, before) => field === before, original));
@@ -169,7 +171,8 @@ test('packing workbench with local actions, conflicts, schedules and version res
   await form.waitFor();
   assert.deepEqual(await form.locator('select').first().locator('option').allTextContents(), ['Save unpacked items']);
   await form.locator('select').last().selectOption('3600000');
-  await confirm(page, button('Add schedule'), /Save unpacked items[\s\S]*Hourly/);
+  assert.equal(await form.locator('select').last().locator('option:checked').innerText(), 'Hourly');
+  await button('Add schedule').click();
   await button('Pause').click();
   await button('Resume').waitFor();
   const schedules = () => api(app + '/schedules');
@@ -212,12 +215,19 @@ test('packing workbench with local actions, conflicts, schedules and version res
     await delay(100);
   }
   assert.equal((await schedules())[0].last_status,'done');
+  const [pending]=await api('/api/schedules');
+  assert.ok(pending.unread && pending.last_checked_at >= pending.last_at);
+  assert.equal(pending.batch.job_id,pending.last_job_id);
+  const replies=await Promise.all([1,2].map(()=>page.request.put(app+'/schedules/'+plan.id+'/read',{data:{slot:pending.batch.slot}})));
+  assert.ok(replies.every(response=>response.ok()));
+  assert.equal((await schedules())[0].unread,false);
   assert.equal(Object.keys(await api(app+'/notes')).length,2);
   assert.equal((await page.request.delete(app+'/schedules/'+plan.id)).status(),204);
 
   // The excerpt action should receive only the user's highlighted passage.
   await page.locator('#minimize').click();
-  await page.locator('#examples').click();
+  await page.click('#examples');
+  await page.locator('#drawer-body .personal-row').filter({hasText:/应用中心|Mini apps/}).click();
   await button('Research Card Workbench').click();
   const source=page.locator('textarea[data-key="node.source"]');
   await source.fill('First paragraph.\nSecond paragraph.');

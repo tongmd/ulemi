@@ -1,13 +1,15 @@
 :root {
   color-scheme: light;
-  --bg: #F2F5F3; --surface: #FFFFFF; --soft: #F4F7F5; --input: #EEF2EF; --tint: #E6EFEA;
-  --line: rgba(29, 53, 41, .10); --line-strong: rgba(29, 53, 41, .18);
-  --ink: #1D3127; --muted: #64756C; --placeholder: #78887F;
-  --accent: #426857; --accent-hover: #345647; --accent-soft: #E5EFE9;
-  --danger-ink: #9E3320; --danger-soft: #FCF3F0;
-  --shadow: 0 2px 10px rgba(22, 42, 32, .05), 0 1px 2px rgba(22, 42, 32, .04);
+  --bg: #F9F7F1; --surface: #FFFFFF; --soft: #F3F0E7; --input: #F2EFE7; --tint: #E8F1EC;
+  --line: rgba(31, 36, 31, .08); --line-strong: rgba(31, 36, 31, .16);
+  --ink: #1F241F; --muted: #565F56; --placeholder: #757E74;
+  --accent: #2D5A43; --accent-hover: #234735; --accent-soft: #E8F1EC;
+  --amber: #C47843; --amber-soft: #F7ECE2;
+  --danger-ink: #A33B2C; --danger-soft: #F9EAE7;
+  --shadow: 0 10px 30px rgba(31, 36, 31, .06), 0 1px 3px rgba(31, 36, 31, .04);
+  --serif: "Songti SC", "STSong", "Noto Serif SC", Georgia, serif;
   --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font: 14px/1.55 -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", system-ui, sans-serif;
+  font: 14px/1.55 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Segoe UI", system-ui, sans-serif;
 }
 *, *::before, *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }

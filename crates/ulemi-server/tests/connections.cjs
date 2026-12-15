@@ -1,4 +1,5 @@
 // ULEMI_BIN=/path/to/ulemi node --test crates/ulemi-server/tests/connections.cjs
+// ULEMI_TEST_BROWSER=chromium or webkit also exercises the visible desktop and phone flows.
 'use strict';
 
 const assert = require('node:assert/strict');
@@ -32,9 +33,16 @@ if (name === 'gh' && args[0] === 'api' && args.at(-1) === 'user') {
 } else if (name === 'gog' && args.includes('--account=${email}') && args.includes('sheets')) {
   reply([['region','cost'],['East','10'],['East'],['East','12.5']]);
 } else if (name === 'gog' && args.includes('--account=${email}') && args.includes('gmail')) {
-  if (args.includes('search')) reply([{id:'abc123', subject:'Private invoice', token}]);
+  if (args.includes('search')) {
+    const start=Date.now();
+    const deliver=()=>{
+      if(args.includes('subject:paused') && !require('node:fs').existsSync(process.env.HOME+'/release') && Date.now()-start<8000) return setTimeout(deliver,20);
+      reply([{id:'abc123', subject:'Private invoice', token}]);
+    };
+    deliver();
+  }
   else if (args.includes('drafts') && args.includes('create')) {
-    setTimeout(() => reply({draftId:'draft001', message:{id:'abc123', raw: token}}), 100);
+    setTimeout(() => reply({draftId:'draft001', message:{id:'abc123', raw: token}}), args.includes('--subject=In-flight')?1500:100);
   } else process.exitCode = 1;
 } else process.exitCode = 1;
 `;
@@ -57,6 +65,7 @@ async function start(children, dir, model, enabled) {
       if (match) accept(match[1]);
     });
   });
+  child.origin=origin;
   return async function request(path, status = 200, data, method = data ? 'POST' : 'GET') {
     const response = await fetch(origin + '/api/' + path, {method, redirect:'error',
       headers: {'content-type':'application/json'}, body: JSON.stringify(data)});
@@ -121,6 +130,10 @@ test('account tools require opt-in, isolate private reads, and execute approved 
         if (input.content === 'profile') call('github_profile', {});
         else if (input.content === 'sheet') call('sheets_read',{spreadsheet_id:'example',range:'A1:B4'});
         else if (input.content === 'private') call('gmail_search', {query:'subject:invoice'});
+        else if (input.content === 'paused') call('gmail_search', {query:'subject:paused'});
+        else if (input.content === 'publish') call('github_comment',{repo:'unit/test',number:'12',body:'Outside'});
+        else if (input.content === 'interrupted') call('gmail_draft',{...draft,subject:'In-flight'});
+        else if (input.content === 'recipient') call('gmail_draft',{...draft,to:'another@example.test'});
         else call('gmail_draft', draft);
       }
       res.end(JSON.stringify({output}));
@@ -146,7 +159,7 @@ test('account tools require opt-in, isolate private reads, and execute approved 
     await rm(dir, {recursive:true, force:true});
   });
   const off = await start(children, dir, model, false);
-  const api = await start(children, dir, model, true);
+  let api = await start(children, dir, model, true);
   const connect = (client, id, account, expected = '', code = 204) =>
     client('connections/' + id, code, {account, expected}, 'PUT');
   const confirm = (id, confirmed) => api('desk/' + id + '/confirm', 200, {confirmed});
@@ -184,9 +197,21 @@ test('account tools require opt-in, isolate private reads, and execute approved 
   const blocked = await turn('private', 'failed');
   assert.deepEqual(blocked.tools[0], {name:'gmail_search', ok:true});
 
+  // A read started under an earlier connection must never reach the model.
+  const reading=turn('paused','failed');
+  const started=async ()=>(await calls()).some(args=>args.includes('subject:paused'));
+  for(let i=0;i<100 && !(await started());i++) await delay(20);
+  assert.ok(await started());
+  await connect(api,'gmail','',email);
+  await connect(api,'gmail',email);
+  await writeFile(join(dir,'release'),'');
+  const discarded=await reading;
+  assert.ok(!discarded.tools.length && !JSON.stringify(discarded).includes('Private invoice'));
+
   // A proposal does not outlive access to its selected account.
   assert.equal((await turn('stale')).intent, 'confirm_tool');
   await connect(api, 'gmail', '', email);
+  assert.ok(!(await api('desk')).some(row=>row.id==='stale'));
   const stale = await confirm('stale', true);
   assert.equal(stale.status, 'failed');
   await connect(api, 'gmail', email);
@@ -211,7 +236,8 @@ test('account tools require opt-in, isolate private reads, and execute approved 
   assert.equal(done.status, 'done');
   assert.equal(done.args, undefined);
   assert.deepEqual(done.tools, [{name:'gmail_draft', ok:true}]);
-  assert.match(done.answer, /draft001/);
+  assert.equal(done.tool_result.draftId,'draft001');
+  assert.match(done.answer,/尚未发送/);
   assert.deepEqual(await confirm('approve', true), done);
   assert.deepEqual(await submit('approve'), done);
   const work = await writes();
@@ -219,4 +245,113 @@ test('account tools require opt-in, isolate private reads, and execute approved 
   assert.deepEqual(work[0].slice(-6), ['gmail','drafts','create','--to=' + draft.to,'--subject=' + draft.subject,'--body=' + draft.body]);
   assert.deepEqual((await api('desk')).find(row => row.id === done.id), done);
   assert.deepEqual(errors, []);
+
+  // Keep the same workspace on disk. One-time approval never becomes sticky.
+  const restart = async (signal='SIGTERM') => {
+    const server=children.at(-1), closed=once(server,'close');
+    server.kill(signal); await closed;
+    api=await start(children,dir,model,true);
+  };
+  const grants=async ()=>(await api('connections')).find(s=>s.id==='gmail').permissions;
+  const pending=async ()=>(await api('desk')).filter(r=>r.intent==='confirm_tool').map(r=>r.id).sort();
+  const allow=id=>api('desk/'+id+'/confirm',200,{confirmed:true,always:true});
+  const revoke=id=>api('permissions/'+id,204,undefined,'DELETE');
+  assert.deepEqual(await grants(),[]);
+  const first=await turn('first');
+  assert.equal(first.can_remember,true);
+  assert.ok(first.expires_at>first.at);
+  assert.ok(first.scope.includes(draft.to));
+  assert.equal((await turn('publish')).can_remember,false);
+  await api('desk/publish/confirm',422,{confirmed:true,always:true});
+  await turn('racing');
+  await restart();
+  assert.deepEqual(await pending(),['first','publish','racing']);
+  await confirm('publish',false);
+  await Promise.all(Array.from({length:24},()=>allow('first')));
+  assert.equal((await writes()).length,2);
+  assert.deepEqual(await pending(),['racing']);
+  assert.equal((await grants()).length,1);
+  const [rule]=await grants();
+  assert.equal(rule.name,'gmail_draft');
+  await restart();
+  assert.deepEqual(await grants(),[rule]);
+  // Replay the same request from multiple devices and verify exactly one write.
+  const results=await Promise.all(Array.from({length:20},()=>turn('repeat')));
+  assert.ok(results.every(r=>r.automatic && r.remembered && !r.args));
+  assert.equal((await writes()).length,3);
+  assert.ok((await grants())[0].last_used>rule.last_used);
+  assert.equal((await turn('recipient')).intent,'confirm_tool');
+  await confirm('recipient',false);
+  await Promise.all([revoke(rule.id),revoke(rule.id)]);
+  assert.deepEqual(await grants(),[]);
+  assert.deepEqual(await pending(),[]);
+  assert.equal((await allow('racing')).status,'failed');
+  assert.equal((await writes()).length,3);
+  assert.equal((await turn('again')).intent,'confirm_tool');
+  await allow('again');
+  assert.equal((await writes()).length,4);
+  // Simulate a crash after a remote request has left the server but before
+  // its receipt. Neither recovery nor replay may trigger a second write.
+  await submit('interrupted');
+  for(let i=0;i<150 && (await writes()).length<5;i++) await delay(20);
+  assert.equal((await writes()).length,5);
+  await restart('SIGKILL');
+  const interrupted=await turn('interrupted','failed');
+  assert.ok(interrupted.automatic && !interrupted.args);
+  assert.match(interrupted.error,/重启/);
+  assert.deepEqual(await confirm('interrupted',true),interrupted);
+  assert.deepEqual((await api('desk')).find(row=>row.id==='interrupted'),interrupted);
+  assert.equal((await writes()).length,5);
+  await connect(api,'gmail','',email);
+  await connect(api,'gmail',email);
+  assert.deepEqual(await grants(),[]);
+  assert.equal((await turn('reconnected')).intent,'confirm_tool');
+  await confirm('reconnected',false);
+  assert.deepEqual(await pending(),[]);
+  if(process.env.ULEMI_TEST_BROWSER){
+    const engine=require('playwright')[process.env.ULEMI_TEST_BROWSER];
+    const options=process.env.ULEMI_TEST_BROWSER_PATH?{executablePath:process.env.ULEMI_TEST_BROWSER_PATH}:{};
+    const browser=await engine.launch(options).catch(()=>engine.launch({channel:'chrome'}));
+    t.after(()=>browser.close());
+    const origin=children.at(-1).origin;
+    for (const width of [1366,360]){
+      const mobile=width<800;
+      const page=await browser.newPage({viewport:{width,height:800},isMobile:mobile,hasTouch:mobile,locale:mobile?'zh-CN':'en-US'});
+      page.setDefaultTimeout(8000);
+      page.on('pageerror',e=>errors.push(e.message));
+      await page.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
+      await page.goto(origin);
+      const send=async prompt=>{
+        await page.fill('#goal',prompt);
+        await page.click('#create');
+        return page.locator('.desk-turn').filter({hasText:prompt}).last();
+      };
+      const prompt='Prepare a Gmail draft for '+draft.to+' today '+width;
+      const chosen=await send(prompt);
+      await chosen.getByRole('button',{name:/Always allow|始终允许/}).click();
+      await chosen.locator('.desk-answer').waitFor();
+      const [rule]=await grants();
+      assert.equal(rule.name,'gmail_draft');
+      await page.reload();
+      const repeat=await send(prompt+' next time');
+      await repeat.locator('.desk-answer').waitFor();
+      assert.equal(await repeat.locator('.tool-confirm').count(),0);
+      if(mobile)await page.click('#menu');
+      await page.click('#connections');
+      const drawer=page.locator('#drawer-body');
+      await drawer.getByText('Gmail',{exact:true}).click();
+      await drawer.getByText(rule.scope,{exact:true}).waitFor();
+      const [remove]=await Promise.all([page.waitForResponse(r=>r.url().includes('/api/permissions/')),drawer.getByRole('button',{name:/Revoke|撤销/}).click()]);
+      assert.equal(remove.status(),204);
+      assert.deepEqual(await grants(),[]);
+      await page.click('#close-drawer');
+      const declined=await send(prompt+' after removal');
+      await declined.getByRole('button',{name:/Cancel|取消/}).click();
+      await declined.locator('.desk-answer').waitFor();
+      assert.deepEqual(errors,[]);
+      await page.close();
+    }
+    assert.equal((await writes()).length,9);
+  }
+  assert.deepEqual(errors,[]);
 });

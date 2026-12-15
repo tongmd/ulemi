@@ -71,6 +71,10 @@ function pinRow(app) {
       if (current===app && pin.isConnected) {
         const link=miniPath(app.id)+'?pin=1';
         // Leave the workspace and any unsent drafts intact.
+        if (iosPhone) {
+          await phoneRequest('openSafari',{path:miniPath(app.id)});
+          return showPinHelp(app);
+        }
         const target=element('a'); target.href=link;target.target='_blank';target.rel='noopener';
         target.click();
         showPinHelp(app);

@@ -56,9 +56,18 @@ impl GuestLimits {
             )
         })?;
         let mut request = request.clone();
+        // Executable UI and its tests need a longer answer than regular chat.
+        // An explicit operator limit takes precedence for every request.
+        let json_mode = request["response_format"]["type"] == "json_object"
+            || request["text"]["format"]["type"] == "json_object";
+        let cap = if json_mode && std::env::var_os("ULEMI_GUEST_MAX_OUTPUT_TOKENS").is_none() {
+            8192
+        } else {
+            BUDGET.output
+        };
         match path {
             "responses" => {
-                request["max_output_tokens"] = json!(BUDGET.output);
+                request["max_output_tokens"] = json!(cap);
                 if request["tools"]
                     .as_array()
                     .is_some_and(|tools| tools.iter().any(|tool| tool["type"] == "web_search"))
@@ -66,7 +75,7 @@ impl GuestLimits {
                     request["max_tool_calls"] = json!(1);
                 }
             }
-            "chat/completions" => request["max_completion_tokens"] = json!(BUDGET.output),
+            "chat/completions" => request["max_completion_tokens"] = json!(cap),
             _ => return Err(config_error()),
         }
         let body = serde_json::to_vec(&request).map_err(|_| config_error())?;
@@ -251,10 +260,52 @@ impl Providers {
             file.write_all(&key)
                 .and_then(|_| file.as_file().sync_all())
                 .map_err(|_| config_error())?;
-            file.persist_noclobber(path).map_err(|_| config_error())?;
+            if let Err(err) = file.persist_noclobber(path)
+                && err.error.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(config_error());
+            }
         }
         let bytes = std::fs::read(path).map_err(|_| config_error())?;
         Aes256Gcm::new_from_slice(&bytes).map_err(|_| config_error())
+    }
+
+    // Bind encrypted service tokens to a purpose, service and connection ID.
+    // Each workspace already has its own independently generated key.
+    pub(super) fn protect(&self, purpose: &str, data: &Value) -> Api<Value> {
+        let mut nonce = [0; 12];
+        getrandom::fill(&mut nonce).map_err(|_| config_error())?;
+        let bytes = serde_json::to_vec(data).map_err(|_| config_error())?;
+        let data = self
+            .cipher(true)?
+            .encrypt(
+                &Nonce::from(nonce),
+                aes_gcm::aead::Payload {
+                    msg: &bytes,
+                    aad: purpose.as_bytes(),
+                },
+            )
+            .map_err(|_| config_error())?;
+        Ok(json!({"value":STANDARD.encode(data),"nonce":nonce}))
+    }
+
+    pub(super) fn unprotect(&self, purpose: &str, stored: &Value) -> Api<Value> {
+        let nonce: [u8; 12] =
+            serde_json::from_value(stored["nonce"].clone()).map_err(|_| config_error())?;
+        let blob = STANDARD
+            .decode(stored["value"].as_str().ok_or_else(config_error)?)
+            .map_err(|_| config_error())?;
+        let bytes = self
+            .cipher(false)?
+            .decrypt(
+                &Nonce::from(nonce),
+                aes_gcm::aead::Payload {
+                    msg: &blob,
+                    aad: purpose.as_bytes(),
+                },
+            )
+            .map_err(|_| config_error())?;
+        serde_json::from_slice(&bytes).map_err(|_| config_error())
     }
 
     fn seal(&self, selection: &Selection) -> Api<Value> {

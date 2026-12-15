@@ -330,7 +330,7 @@ pub(super) async fn launch(
 ) -> Api<(StatusCode, Json<Value>)> {
     Ok((
         StatusCode::ACCEPTED,
-        Json(start_turn(state, id, turn, user_chat).await?),
+        Json(start_turn(state, id, turn, user_chat, false).await?),
     ))
 }
 
@@ -341,7 +341,7 @@ pub(super) async fn app_ai(
 ) -> Api<Json<Value>> {
     let mut events = state.runs.updates.subscribe();
     let key = key(&id, &turn.request_id);
-    let mut row = start_turn(state.clone(), id.clone(), turn, user_chat).await?;
+    let mut row = start_turn(state.clone(), id.clone(), turn, user_chat, false).await?;
     while row["status"] == "running" {
         match events.recv().await {
             Ok(update) if update["app_id"] == id && update["id"] == row["id"] => row = update,
@@ -353,10 +353,21 @@ pub(super) async fn app_ai(
 }
 
 pub(super) async fn start(state: State, id: String, turn: Turn) -> Api<Value> {
-    start_turn(state, id, turn, false).await
+    start_turn(state, id, turn, false, true).await
 }
 
-async fn start_turn(state: State, id: String, mut turn: Turn, user_chat: bool) -> Api<Value> {
+async fn start_turn(
+    state: State,
+    id: String,
+    mut turn: Turn,
+    user_chat: bool,
+    internal: bool,
+) -> Api<Value> {
+    if !internal
+        && (turn.context.get("schedule").is_some() || turn.request_id.starts_with("sched-"))
+    {
+        return Err(Fault::bad("Reserved scheduler fields"));
+    }
     if !identifier(&id)
         || !identifier(&turn.request_id)
         || turn.prompt.len() > 24_000
@@ -493,20 +504,22 @@ async fn finish(state: &State, key: &str, id: &str, row: &mut Value) -> Result<(
         at,
         row["id"].as_str().ok_or(Error::Storage)?
     );
+    let mut changes = vec![
+        Change(Table::Jobs, key.into(), Some(row.clone())),
+        Change(Table::Jobs, format!("active/{key}"), None),
+        Change(
+            Table::Jobs,
+            format!("latest/{id}"),
+            Some(public(row.clone())),
+        ),
+        Change(Table::Activity, event, Some(public(row.clone()))),
+        trace,
+    ];
+    schedules::publish(state, id, row, &mut changes);
     persist_job(
         &state.store,
         Mutation {
-            changes: vec![
-                Change(Table::Jobs, key.into(), Some(row.clone())),
-                Change(Table::Jobs, format!("active/{key}"), None),
-                Change(
-                    Table::Jobs,
-                    format!("latest/{id}"),
-                    Some(public(row.clone())),
-                ),
-                Change(Table::Activity, event, Some(public(row.clone()))),
-                trace,
-            ],
+            changes,
             ..Mutation::default()
         },
     )

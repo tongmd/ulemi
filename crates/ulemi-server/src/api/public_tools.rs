@@ -141,6 +141,42 @@ fn publication_date(item: &Value) -> Option<chrono::NaiveDate> {
     )
 }
 
+// Crossref titles and journal names sometimes contain escaped XML. Decode
+// one layer as plain text, keeping unknown entities and literal ampersands.
+fn publication_text(raw: &str) -> String {
+    let mut text = String::with_capacity(raw.len());
+    for (index, part) in raw.split('&').enumerate() {
+        if index == 0 {
+            text.push_str(part);
+            continue;
+        }
+        if let Some((name, rest)) = part.split_once(';') {
+            let decoded = match name {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some(char::from(39)),
+                "nbsp" => Some(' '),
+                _ => name
+                    .strip_prefix("#x")
+                    .or_else(|| name.strip_prefix("#X"))
+                    .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+                    .or_else(|| name.strip_prefix('#')?.parse().ok())
+                    .and_then(char::from_u32),
+            };
+            if let Some(c) = decoded.filter(|c| !c.is_control()) {
+                text.push(c);
+                text.push_str(rest);
+                continue;
+            }
+        }
+        text.push('&');
+        text.push_str(part);
+    }
+    text
+}
+
 // Preserve relevance-based searches for chat. Watch actions narrow the fixed
 // endpoint to recent papers, and verify exact dates again in the response.
 pub(super) async fn papers(args: &Value, recent: bool) -> Result<Value, String> {
@@ -197,6 +233,8 @@ pub(super) async fn papers(args: &Value, recent: bool) -> Result<Value, String> 
         if recent && !date.is_some_and(|d| (start..=end).contains(&d)) {
             continue;
         }
+        let title = publication_text(title);
+        let venue = item["container-title"][0].as_str().map(publication_text);
         let lower = title.to_lowercase();
         if recent && words.iter().all(|word| !lower.contains(word)) {
             continue;
@@ -207,7 +245,7 @@ pub(super) async fn papers(args: &Value, recent: bool) -> Result<Value, String> 
         let link = format!("https://doi.org/{doi}");
         works.push(
             json!({"title":title,"doi":doi,"url":link,"date":date.map(|d|d.to_string()),
-            "year":item["published"]["date-parts"][0][0],"venue":item["container-title"][0]}),
+            "year":item["published"]["date-parts"][0][0],"venue":venue}),
         );
     }
     if recent {
@@ -258,6 +296,19 @@ pub(super) async fn run(name: &str, args: &Value) -> Option<Result<Value, String
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn crossref_metadata_is_decoded_once_as_text() {
+        assert_eq!(
+            publication_text("Applied Materials &amp; Interfaces"),
+            "Applied Materials & Interfaces"
+        );
+        assert_eq!(
+            publication_text("R&D &#945; &#x3b2; &lt; 2 &amp;lt;"),
+            "R&D α β < 2 &lt;"
+        );
+        assert_eq!(publication_text("A&#13;B &unknown;"), "A&#13;B &unknown;");
+    }
+
     #[tokio::test]
     async fn fixed_destinations_and_parameters() {
         assert!(run("unknown", &Value::Null).await.is_none());

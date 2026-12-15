@@ -3,24 +3,27 @@
     <!-- Phone-width spacing (comfortable from 320dp narrow phones up to standard portrait phones) -->
     <dimen name="login_screen_padding_horizontal">20dp</dimen>
     <dimen name="login_card_padding_horizontal">20dp</dimen>
-    <dimen name="login_title_size">26sp</dimen>
+    <dimen name="login_title_size">23sp</dimen>
+    <dimen name="login_welcome_size">14sp</dimen>
 
-    <!-- Compact vertical rhythm (< 540dp height, e.g. landscape or short viewports) -->
-    <dimen name="login_screen_padding_top">14dp</dimen>
-    <dimen name="login_screen_padding_bottom">18dp</dimen>
-    <dimen name="login_mark_frame_size">50dp</dimen>
-    <dimen name="login_brand_title_margin_top">8dp</dimen>
+    <!-- Compact vertical rhythm (< 540dp height, e.g. landscape, split-screen, or short viewports) -->
+    <dimen name="login_screen_padding_top">16dp</dimen>
+    <dimen name="login_screen_padding_bottom">20dp</dimen>
+    <dimen name="login_mark_frame_size">76dp</dimen>
+    <dimen name="login_mark_padding">10dp</dimen>
+    <dimen name="login_brand_title_margin_top">12dp</dimen>
     <dimen name="login_welcome_margin_top">4dp</dimen>
-    <dimen name="login_card_margin_top">14dp</dimen>
+    <dimen name="login_card_margin_top">16dp</dimen>
     <dimen name="login_card_padding_vertical">18dp</dimen>
 
-    <!-- Fixed tactile geometry -->
-    <dimen name="login_mark_padding">4dp</dimen>
+    <!-- Tactile warm-paper geometry -->
     <dimen name="login_field_gap">14dp</dimen>
-    <dimen name="login_card_radius">22dp</dimen>
-    <dimen name="login_control_radius">14dp</dimen>
-    <dimen name="login_message_radius">12dp</dimen>
-    <dimen name="login_mark_radius">16dp</dimen>
-    <dimen name="login_control_min_height">52dp</dimen>
+    <dimen name="login_button_gap">10dp</dimen>
+    <dimen name="login_card_radius">26dp</dimen>
+    <dimen name="login_control_radius">16dp</dimen>
+    <dimen name="login_button_radius">999dp</dimen>
+    <dimen name="login_message_radius">14dp</dimen>
+    <dimen name="login_control_min_height">50dp</dimen>
+    <dimen name="login_secondary_min_height">46dp</dimen>
     <dimen name="login_progress_size">42dp</dimen>
 </resources>

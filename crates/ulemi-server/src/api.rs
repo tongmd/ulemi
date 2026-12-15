@@ -23,6 +23,7 @@ mod gallery;
 mod git_export;
 mod github;
 mod google;
+mod grants;
 mod launcher;
 mod library;
 mod lookup;
@@ -30,6 +31,7 @@ mod mail;
 mod mcp;
 mod oauth;
 mod overview;
+mod phone;
 mod provider;
 mod public_tools;
 #[cfg(test)]
@@ -71,6 +73,7 @@ pub struct State {
     canon: Option<Canon>,
     streams: Arc<Mutex<HashMap<String, broadcast::Sender<Value>>>>,
     workers: Arc<Semaphore>,
+    builds: Arc<Semaphore>,
     token: Option<Arc<str>>,
 }
 impl State {
@@ -106,6 +109,7 @@ impl State {
             canon,
             streams: Arc::default(),
             workers: Arc::new(Semaphore::new(32)),
+            builds: Arc::new(Semaphore::new(32)),
             token: token.map(Into::into),
         }
     }
@@ -159,10 +163,31 @@ pub async fn startup(state: &State) -> Result<(), Error> {
 
 pub fn router(state: State) -> Router {
     Router::<provider::Workspace>::new()
+        .route(
+            "/auth/options",
+            get(|| async { Json(json!({"signed_in":false})) }),
+        )
         .route("/api/provider", get(provider::read).put(provider::set))
         .route(
             "/",
             get(|| async { Html(include_str!("../../../web/index.html")) }),
+        )
+        .route(
+            "/personal.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../../../web/personal.js"),
+                )
+            }),
+        )
+        .route(
+            "/assets/bear.png",
+            get(|| async { asset("image/png", include_bytes!("../../../assets/bear.png")) }),
+        )
+        .route(
+            "/assets/icon.png",
+            get(|| async { asset("image/png", include_bytes!("../../../assets/icon.png")) }),
         )
         .route(
             "/app.js",
@@ -229,6 +254,25 @@ pub fn router(state: State) -> Router {
         .route("/api/overview", get(overview::get))
         .route("/api/experiments", post(experiment::submit))
         .route("/api/experiments/{id}", get(experiment::read))
+        .route("/api/apps/{id}/day", post(library::revise_day))
+        .route(
+            "/planners.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../../../web/planners.js"),
+                )
+            }),
+        )
+        .route(
+            "/planners.css",
+            get(|| async {
+                asset(
+                    "text/css; charset=utf-8",
+                    include_bytes!("../../../web/planners.css"),
+                )
+            }),
+        )
         .route("/api/library", get(library::catalog))
         .route("/api/library/{id}/open", post(library::open))
         .route("/mini/{id}/", get(launcher::open))
@@ -293,6 +337,13 @@ pub fn router(state: State) -> Router {
         .route("/api/desk/{id}/confirm", post(desk::confirm))
         .route("/api/connections", get(connections::list))
         .route(
+            "/api/connections/{id}/authorize",
+            post(connections::authorize),
+        )
+        .route("/api/permissions/{id}", axum::routing::delete(desk::revoke))
+        .route("/api/schedules", get(schedules::all))
+        .route("/api/phone", get(phone::list).post(phone::update))
+        .route(
             "/api/connections/{id}",
             axum::routing::put(connections::select),
         )
@@ -329,6 +380,10 @@ pub fn router(state: State) -> Router {
         .route(
             "/api/apps/{id}/schedules/{schedule_id}",
             axum::routing::put(schedules::update).delete(schedules::remove),
+        )
+        .route(
+            "/api/apps/{id}/schedules/{schedule_id}/read",
+            axum::routing::put(schedules::mark_read),
         )
         .route("/api/apps/{id}/versions", get(versions::history))
         .route("/api/apps/{id}/versions/{version}", get(versions::read))
@@ -641,7 +696,7 @@ async fn enqueue_with_receipt(
         return Err(Fault::bad("invalid operation for this app"));
     }
     let permit = state
-        .workers
+        .builds
         .clone()
         .try_acquire_owned()
         .map_err(|_| Error::Overloaded)?;
@@ -708,18 +763,18 @@ async fn generate(
     state: &State,
     task: &Generation,
     stream: &broadcast::Sender<Value>,
-) -> Api<AppSpec> {
+) -> Api<(AppSpec, Value)> {
     if let Some(demo) = &task.input.demo {
         let zh = task.input.locale.as_deref() == Some("zh");
         let value = match ulemi_core::demo(demo, zh) {
             Some(spec) => spec,
             None => library::app(demo, zh)?,
         };
-        return AppSpec::parse(value).map_err(Fault::bad);
+        return Ok((AppSpec::parse(value).map_err(Fault::bad)?, Value::Null));
     }
     let old = task.old.as_ref().map(app_spec).transpose()?;
     if let (Some(old), Some(patch)) = (&old, &task.input.patch) {
-        return old.revised(patch.clone()).map_err(Fault::bad);
+        return Ok((old.revised(patch.clone()).map_err(Fault::bad)?, Value::Null));
     }
     let (recalled, saved) = tokio::join!(state.recall(&task.input.prompt), async {
         local_preferences(&state.store)
@@ -751,23 +806,38 @@ async fn generate(
         preferences,
         task.input.prompt
     );
-    if let Some(old) = &task.old {
-        prompt.push_str(&format!("\nREVISION OVERRIDE: Return a JSON object with one key patch containing a compact RFC 6902 JSON Patch array against this exact spec. Preserve existing component IDs and untouched components. Do not return a whole app. Current spec: {}", old["spec"]));
+    if let Some(old) = &old {
+        prompt.push_str(&format!(
+            "\nREVISION OVERRIDE: {} Current spec: {}",
+            versions::REVISION,
+            library::editing_source(old)
+        ));
     }
     let _ = stream.send(json!({"status":"generating"}));
     let validate = |raw: &str| {
         let mut value: Value =
             serde_json::from_str(raw).map_err(|e| format!("Expected valid JSON, {e}"))?;
-        match &old {
-            Some(spec) => spec.revised(value.get_mut("patch").map(Value::take).unwrap_or(value)),
+        let check = value
+            .as_object_mut()
+            .and_then(|o| o.remove("check"))
+            .unwrap_or(Value::Null);
+        let spec = match &old {
+            Some(spec) => versions::revise(spec, &value),
             None => AppSpec::parse(value),
+        }?;
+        if old.is_none() && matches!(spec, AppSpec::Html { .. }) && !check.is_array() {
+            return Err("Supply a check array that exercises the primary interaction and verifies the result in the browser".to_string());
         }
+        Ok::<_, String>((spec, check))
     };
     let value = state.model.generate(&prompt).await?;
     match validate(&value) {
         Ok(spec) => Ok(spec),
         Err(error) => {
-            prompt.push_str(&format!("\nInvalid output (data): {value}\nValidation error: {error}. Fix the invalid output. Return only corrected JSON."));
+            if value.len() < 14_000 && prompt.len() + value.len() < 45_000 {
+                prompt.push_str(&format!("\nInvalid output (data): {value}"));
+            }
+            prompt.push_str(&format!("\nValidation error: {error}. Correct it. Keep the code compact; remove repetition and use the built-in classes. Return only complete JSON."));
             validate(&state.model.generate(&prompt).await?).map_err(Fault::bad)
         }
     }
@@ -1199,6 +1269,20 @@ struct RuntimeQuery {
     v: Option<u64>,
 }
 
+// Bundled mini apps carry their complete, self-contained stylesheet.
+fn mini_styles(html: &str) -> &'static str {
+    if html.starts_with("<html ")
+        && html
+            .lines()
+            .next()
+            .is_some_and(|s| s.contains("data-tool="))
+    {
+        ""
+    } else {
+        include_str!("../../../web/mini.css")
+    }
+}
+
 async fn runtime(
     Extract(state): Extract<State>,
     Path(id): Path<String>,
@@ -1228,11 +1312,13 @@ async fn runtime(
         .replace('<', "\\u003c");
     let bridge = include_str!("../../../web/runtime.js");
     let content = format!(
-        "<!doctype html><meta charset=\"utf-8\"><script>window.__ulemiRecords=JSON.parse({});{bridge}</script>{html}",
-        json!(data)
+        "<!doctype html><meta charset=\"utf-8\"><style>{}</style><script data-cfasync=\"false\">window.__ulemiRecords=JSON.parse({});{bridge}</script>{}",
+        mini_styles(html),
+        json!(data),
+        html.replace("<script>", r#"<script data-cfasync="false">"#)
     );
     Ok(([
-        (header::CACHE_CONTROL,"no-store"),
+        (header::CACHE_CONTROL,"no-store, no-transform"),
         (header::CONTENT_SECURITY_POLICY,"sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"),
     ],Html(content)).into_response())
 }

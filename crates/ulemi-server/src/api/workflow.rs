@@ -122,7 +122,15 @@ pub(super) async fn run(
     update.guards.push(Guard::Version(account_key(id), version));
     let mut changes = Vec::new();
     let mut sources = Vec::new();
-    let watch = format!("paper-watch/{prefix}{}", action.id);
+    let claim = schedules::claim(&snapshot, id, &action.id, context)?;
+    let mut subscription = String::new();
+    let mut pinned = None;
+    if let Some((guard, schedule, topic)) = claim {
+        update.guards.push(guard);
+        subscription = format!("{schedule}/");
+        pinned = topic;
+    }
+    let watch = format!("paper-watch/{prefix}{subscription}{}", action.id);
     let mut rows: Vec<String> = Vec::new();
     for step in &action.steps {
         progress(step.name())?;
@@ -143,16 +151,25 @@ pub(super) async fn run(
                 rows.push(Value::Object(data).to_string());
             }
             Step::SearchPapers { field, empty } => {
-                let (path, query) = required(field)?;
-                expect(&snapshot, &mut update, &path);
-                let papers = public_tools::papers(&json!({"query":query}), true).await?;
+                let query = if let Some(topic) = pinned.as_deref() {
+                    topic
+                } else {
+                    let (path, query) = required(field)?;
+                    expect(&snapshot, &mut update, &path);
+                    query
+                };
+                let args = json!({"query":query});
+                let papers = schedules::paper_search(state, id, &action.id, context, query, || {
+                    public_tools::papers(&args, true)
+                })
+                .await?;
                 let current = state.store.snapshot();
                 for item in papers["works"].as_array().ok_or("Missing papers")? {
                     let doi = item["doi"]
                         .as_str()
                         .ok_or("Missing DOI")?
                         .to_ascii_lowercase();
-                    let key = format!("paper/{prefix}{doi}");
+                    let key = format!("paper/{prefix}{subscription}{doi}");
                     if current.get(Table::Idempotency, &key).is_some() {
                         continue;
                     }
@@ -246,6 +263,9 @@ pub(super) async fn run(
                 let prompt = format!("{instructions}\n{prompt}");
                 rows = lines(&state.model.analyze(prompt.trim(), &rows.join("\n")).await?);
             }
+            // A watch adds an independent note. It must not replace the
+            // visible result of a concurrent, unrelated search in the app.
+            Step::SetField { .. } if pinned.is_some() => (),
             Step::SetField { field } => {
                 let (path, key, old) = input(field)?;
                 let value = rows.join("\n");

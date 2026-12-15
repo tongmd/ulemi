@@ -1,16 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Ulemi</string>
-    <string name="login_welcome">Your personal workspace</string>
-    <string name="password_hint">Login code or workspace password</string>
-    <string name="brand_mark_description">Ulemi mark</string>
-    <string name="submit">Enter workspace</string>
+    <string name="login_title">Hi, I\'m Ulemi</string>
+    <string name="login_welcome">Your personal companion, sign in to begin</string>
+    <string name="password_hint">Code or password</string>
+    <string name="brand_mark_description">Ulemi bear mark</string>
+    <string name="submit">Sign in to Ulemi</string>
     <string name="retry">Try again</string>
-    <string name="wrong_password">Incorrect password, please try again</string>
+    <string name="wrong_password">That password didn\'t match, please try again</string>
     <string name="network_error">Unable to connect right now, please check your network and try again</string>
-    <string name="empty_password">Enter a login code or workspace password</string>
+    <string name="empty_password">Please enter a login code or password</string>
     <string name="no_browser">No browser app available</string>
-    <string name="invalid_code">Invalid or used login code. Get a new code and try again.</string>
-    <string name="browser_login">Google, GitHub or email</string>
+    <string name="invalid_code">This login code is invalid or already used, please get a new one</string>
+    <string name="browser_login">Continue with Google, GitHub, or email</string>
     <string name="logout_unconfirmed">Signed out locally. Server sign-out could not be confirmed.</string>
 </resources>

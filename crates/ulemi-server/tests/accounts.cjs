@@ -43,7 +43,7 @@ test('browser challenges, single-use device codes and durable isolated workspace
     server.stderr.on('data',chunk=>{log+=chunk;if(log.includes('Ulemi listening on '+origin))ready();});
   });
   await start();
-  browser=await chromium.launch();
+  browser=await chromium.launch().catch(()=>chromium.launch({channel:'chrome'}));
   const context=()=>browser.newContext({baseURL:origin,viewport:{width:360,height:780},serviceWorkers:'block'});
   const guest=await context(), owner=await context();
   const post=(ctx,path,data={})=>ctx.request.post('/auth/'+path,{headers:{Origin:origin},data,maxRedirects:0});
@@ -111,6 +111,53 @@ test('browser challenges, single-use device codes and durable isolated workspace
   const basic=value=>'Basic '+Buffer.from('stone:'+value).toString('base64');
   device=await request.newContext({baseURL:origin,extraHTTPHeaders:{Authorization:basic(token)}});
   assert.equal((await post(owner,'owner',{password})).status(),204);
+  // A browser and a native session can start the same handoff. A different
+  // workspace cannot consume it. Keep the entire test off the public network.
+  const begin=await device.post('/api/connections/github/authorize',{data:{expected:''}});
+  assert.equal(begin.status(),200);
+  const grant=(await begin.json()).url;
+  assert.match(new URL(grant).pathname,/^\/auth\/link\/[0-9a-f]{64}$/);
+  assert.equal((await getNoRedirect(owner,grant)).headers().location,'/?connected=error');
+  const link=await getNoRedirect(guest,grant);
+  const params=new URL(link.headers().location).searchParams;
+  assert.equal(params.get('scope'),'repo');
+  assert.equal(params.get('code_challenge_method'),'S256');
+  assert.equal((await getNoRedirect(guest,grant)).headers().location,'/?connected=error');
+  const cb='/auth/github/callback?error=access_denied&state='+params.get('state');
+  assert.equal((await getNoRedirect(guest,cb)).headers().location,'/?connected=error');
+  assert.equal((await getNoRedirect(guest,cb)).headers().location,'/login?error=1');
+  for (const width of [360,1366]) {
+    const view=await guest.newPage();
+    view.setDefaultTimeout(6000);
+    await view.setViewportSize({width,height:800});
+    const errors=[];
+    view.on('pageerror',e=>errors.push(e.message));
+    await view.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
+    await view.goto('/');
+    if (width<800) await view.click('#menu');
+    await view.click('#connections');
+    const sheet=view.locator('#drawer-body');
+    await sheet.getByText('Notion',{exact:true}).click();
+    const input=sheet.locator('input[type=password]');
+    await input.fill('local-test-value');
+    await view.click('#close-drawer');
+    await view.waitForFunction(()=>!document.querySelector('#drawer-body input[type=password]')?.value);
+    if (width<800) await view.click('#menu');
+    await view.click('#connections');
+    await sheet.getByText(/Google (Calendar|日历)/).click();
+    const [start,response]=await Promise.all([
+      view.waitForRequest('https://accounts.google.com/**'),
+      view.waitForResponse(r=>r.url().endsWith('/api/connections/calendar/authorize')),
+      sheet.getByRole('button',{name:/Sign in to connect|登录并连接/}).click(),
+    ]);
+    assert.equal(response.status(),200);
+    assert.ok(start,'OAuth authorization did not leave the workspace');
+    const scopes=new URL(start.url()).searchParams.get('scope');
+    assert.ok(scopes.includes('/auth/calendar.events') && !scopes.includes('drive'));
+    assert.deepEqual(errors,[]);
+    await view.close();
+  }
+  assert.ok((await (await guest.request.get('/api/connections')).json()).every(s=>!s.account));
   const install=async (ctx,label)=>{
     const res=await ctx.request.post('/api/library/packing/open',{headers:{Origin:origin},data:{request_id:randomUUID()}});
     assert.equal(res.status(),202);
