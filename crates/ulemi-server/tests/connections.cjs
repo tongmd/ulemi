@@ -25,7 +25,11 @@ const name = require('node:path').basename(process.argv[1]);
 require('node:fs').appendFileSync(process.env.HOME + '/calls', JSON.stringify([name, ...args]) + '\\n');
 const token = '${secret}';
 console.error(token);
-const reply = value => console.log(JSON.stringify(value));
+const reply = value => {
+  const send = () => console.log(JSON.stringify(value));
+  if (require('node:fs').existsSync(process.env.HOME + '/slow-' + name)) setTimeout(send,10000);
+  else send();
+};
 if (name === 'gh' && args[0] === 'api' && args.at(-1) === 'user') {
   reply({login:'${login}', token});
 } else if (name === 'gog' && args.slice(-2).join(' ') === 'auth list') {
@@ -189,6 +193,19 @@ test('account tools require opt-in, isolate private reads, and execute approved 
   await connect(api, 'gmail', email);
   await connect(api, 'github', login);
   await connect(api, 'drive', email);
+  // A slow host probe affects only its suggestions, never a saved account.
+  for (const [cli, slow, fast, other] of [['gh','github','gmail',email],['gog','gmail','github',login]]) {
+    const marker = join(dir,'slow-'+cli);
+    await writeFile(marker,'');
+    const started = Date.now();
+    const partial = await api('connections');
+    assert.ok(Date.now()-started < 7000,'Connection list waited for a stalled CLI');
+    await rm(marker);
+    assert.deepEqual(partial.find(s=>s.id===slow).available,[]);
+    assert.ok(partial.find(s=>s.id===slow).account);
+    assert.deepEqual(partial.find(s=>s.id===fast).available,[other]);
+  }
+  assert.deepEqual((await api('connections')).find(s=>s.id==='gmail').available,[email]);
   const summary = await turn('sheet');
   assert.equal(summary.answer,'Totals verified.');
   assert.deepEqual(summary.tools,[{name:'sheets_read',ok:true},{name:'analyze_table',ok:true}]);

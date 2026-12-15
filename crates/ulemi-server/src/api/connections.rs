@@ -221,12 +221,29 @@ fn accounts(profiles: &Value, id: &str) -> Vec<String> {
         .collect()
 }
 
+// Host suggestions are optional. Bound each probe independently so a stalled
+// CLI cannot hide the other accounts or delay OAuth for the full command timeout.
+// Selecting an account and executing tools still run the full identity checks.
+async fn discover<T: Default>(service: &str, probe: impl Future<Output = T>) -> T {
+    let millis = if oauth::for_service(service).is_some() {
+        1500
+    } else {
+        4000
+    };
+    tokio::time::timeout(Duration::from_millis(millis), probe)
+        .await
+        .unwrap_or_default()
+}
+
 pub(super) async fn list(Extract(state): Extract<State>) -> Json<Value> {
     let mut list = Vec::new();
     let defs = definitions();
     let host = enabled(&state);
     let (github, profiles) = if host {
-        tokio::join!(github_user(), google_profiles())
+        tokio::join!(
+            discover("github", github_user()),
+            discover("drive", google_profiles())
+        )
     } else {
         (None, Value::Null)
     };
