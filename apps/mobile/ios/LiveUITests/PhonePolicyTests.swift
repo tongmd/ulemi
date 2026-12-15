@@ -37,6 +37,33 @@ final class PhonePolicyTests: XCTestCase {
         }
     }
 
+    func testDictationRequiresARecentSingleUseTap() throws {
+        let now = ContinuousClock.Instant.now
+        for language in ["zh-CN", "en-US"] {
+            let args = ["lang":language]
+            var tap: ContinuousClock.Instant? = now.advanced(by: .milliseconds(-200))
+            XCTAssertEqual(try PhonePolicy.dictationLanguage(args, tap: &tap, now: now), language)
+            XCTAssertNil(tap)
+            XCTAssertThrowsError(try PhonePolicy.dictationLanguage(args, tap: &tap, now: now))
+            for offset in [Duration.seconds(-2), .milliseconds(1)] {
+                tap = now.advanced(by: offset)
+                XCTAssertThrowsError(try PhonePolicy.dictationLanguage(args, tap: &tap, now: now))
+                XCTAssertNil(tap)
+            }
+        }
+    }
+
+    func testDictationOnlyAcceptsLanguage() {
+        for args in [[:], ["lang":"zh"], ["lang":"en-US "], ["lang":true], ["lang":"zh-CN","extra":"x"]] as [[String: Any]] {
+            var tap: ContinuousClock.Instant? = .now
+            XCTAssertThrowsError(try PhonePolicy.dictationLanguage(args, tap: &tap))
+            XCTAssertNil(tap)
+        }
+        for error in [PhoneIssue.speechPermission, .speechUnavailable, .speechEmpty] {
+            XCTAssertTrue(error.message.contains(localText("keyboard dictation", "键盘听写")))
+        }
+    }
+
     func testPayloadValidation() throws {
         XCTAssertEqual(PhonePolicy.requestID(NSNumber(value: 10)), 10)
         for id in [true, -3, 0, 0.5, "1", 9_007_199_254_740_992] as [Any] {

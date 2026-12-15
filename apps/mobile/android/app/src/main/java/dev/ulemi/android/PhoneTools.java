@@ -1,6 +1,8 @@
 package dev.ulemi.android;
 
 import static android.Manifest.permission.*;
+import static android.app.Activity.RESULT_CANCELED;
+import static android.app.Activity.RESULT_OK;
 import static android.content.pm.PackageManager.PERMISSION_GRANTED;
 
 import android.content.*;
@@ -8,6 +10,7 @@ import android.net.Uri;
 import android.provider.CalendarContract;
 import android.provider.ContactsContract;
 import android.provider.Settings;
+import android.speech.RecognizerIntent;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.Consumer;
@@ -23,6 +26,13 @@ final class PhoneTools {
         1, 1, 20, TimeUnit.SECONDS, new ArrayBlockingQueue<>(16));
     private Reply permissionReply;
     private volatile int generation;
+    // Request codes are activity-wide. Do not reuse a detached session's code
+    // if the user opens another workspace before a recognizer returns.
+    private static int nextVoiceCode = 4096;
+    private int voiceCode;
+    private Reply voiceReply;
+    private String transcript;
+    private final Runnable expireVoice = this::clearVoice;
 
     PhoneTools(MainActivity activity) {
         this.activity = activity;
@@ -34,6 +44,7 @@ final class PhoneTools {
     void detach() {
         generation++;
         permissionReply = null;
+        clearVoice();
         worker.getQueue().clear();
     }
 
@@ -125,6 +136,63 @@ final class PhoneTools {
         status(reply);
     }
 
+    private void clearVoice() {
+        activity.getWindow().getDecorView().removeCallbacks(expireVoice);
+        voiceCode = 0;
+        voiceReply = null;
+        transcript = null;
+    }
+
+    private void dictate(String language, Reply reply) {
+        if (!"zh-CN".equals(language) && !"en-US".equals(language)) {
+            reply.fail(R.string.phone_invalid);
+            return;
+        }
+        if (voiceReply != null) { reply.fail(R.string.phone_busy); return; }
+        if (nextVoiceCode > 65535) nextVoiceCode = 4096;
+        voiceCode = nextVoiceCode++;
+        voiceReply = reply;
+        Intent speech = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE, language)
+            .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
+        try {
+            activity.startActivityForResult(speech, voiceCode);
+            activity.getWindow().getDecorView().postDelayed(expireVoice, 120_000);
+        } catch (RuntimeException unavailable) {
+            clearVoice();
+            reply.fail(R.string.dictation_unavailable);
+        }
+    }
+
+    // Android delivers the result before onResume, possibly while the
+    // workspace is locked. Keep it in memory until the same shell is unlocked.
+    void voiceResult(int request, int result, Intent data) {
+        if (voiceReply == null || voiceCode == 0 || request != voiceCode) return;
+        voiceCode = 0;
+        if (result == RESULT_CANCELED || result == RecognizerIntent.RESULT_NO_MATCH) {
+            transcript = "";
+        } else if (result == RESULT_OK && data != null) {
+            try {
+                var matches = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+                if (matches != null && !matches.isEmpty()) {
+                    String text = matches.get(0);
+                    if (text != null && text.length() <= 24000) transcript = text.trim();
+                }
+            } catch (RuntimeException malformed) { transcript = null; }
+        }
+    }
+
+    void resumeVoice() {
+        if (voiceReply == null || voiceCode != 0) return;
+        Reply reply = voiceReply;
+        String text = transcript;
+        clearVoice();
+        if (text == null) { reply.fail(R.string.dictation_unavailable); return; }
+        try { reply.ok(new JSONObject().put("text", text)); }
+        catch (JSONException impossible) { throw new AssertionError(impossible); }
+    }
+
     void request(int id, JSONObject message, Consumer<String> sender, boolean userInitiated) {
         Reply reply = new Reply(id, sender);
         try {
@@ -136,6 +204,10 @@ final class PhoneTools {
                 return;
             }
             switch (action) {
+                case "dictate" -> {
+                    if (userInitiated) dictate(args.getString("lang"), reply);
+                    else reply.fail(R.string.phone_foreground);
+                }
                 case "connect" -> {
                     if (userInitiated) connect(args.getJSONArray("scopes"), reply);
                     else reply.fail(R.string.phone_foreground);

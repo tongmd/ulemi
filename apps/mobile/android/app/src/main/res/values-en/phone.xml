@@ -4,6 +4,7 @@
     <string name="phone_busy">Your phone is busy. Try again in a moment.</string>
     <string name="phone_permission">Allow access in Connections or restore permission in system settings.</string>
     <string name="phone_unavailable">No app on your phone can handle this action.</string>
+    <string name="dictation_unavailable">System dictation is unavailable. Try the microphone on your keyboard.</string>
     <string name="phone_invalid">Check the details, date and time.</string>
     <string name="phone_foreground">Return to Ulemi and try again.</string>
     <string name="phone_no_calendar">Enable a writable personal calendar on your phone first.</string>

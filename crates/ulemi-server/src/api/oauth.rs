@@ -137,6 +137,17 @@ pub(super) fn begin(name: &str, origin: &str, state: &str, verifier: &str) -> Ap
     provider.authorize(&id, origin, state, verifier)
 }
 
+// An extra login identity uses the sign-in client, never account-tool access.
+pub(super) fn begin_identity(name: &str, origin: &str, state: &str, verifier: &str) -> Api<String> {
+    let mut p = provider(name)?;
+    let (id, _) = p.credentials(ClientRole::Login)?;
+    if name == "google" {
+        p.scope = "openid email";
+    }
+    let url = p.authorize(&id, origin, state, verifier)?;
+    Ok(format!("{url}&prompt=select_account"))
+}
+
 async fn read(mut response: reqwest::Response) -> Api<Value> {
     if !response.status().is_success() {
         return Err(if response.status().is_client_error() {
@@ -268,6 +279,46 @@ async fn exchange(
 pub(super) async fn finish(name: &str, origin: &str, code: &str, verifier: &str) -> Api<String> {
     let (user, _) = exchange(name, ClientRole::Login, origin, code, verifier).await?;
     provider(name)?.subject(&user)
+}
+
+pub(super) async fn finish_identity(
+    name: &str,
+    origin: &str,
+    code: &str,
+    verifier: &str,
+) -> Api<(String, String)> {
+    let (user, _) = exchange(name, ClientRole::Login, origin, code, verifier).await?;
+    let subject = provider(name)?.subject(&user)?;
+    let label = if name == "google" {
+        let address = user["email"]
+            .as_str()
+            .filter(|s| {
+                user["email_verified"] == true && s.len() <= 320 && !s.contains(char::is_control)
+            })
+            .ok_or_else(denied)?;
+        let (local, domain) = address
+            .split_once('@')
+            .filter(|(l, d)| !l.is_empty() && !d.is_empty())
+            .ok_or_else(denied)?;
+        let prefix: String = local.chars().take(2).collect();
+        let suffix = if local.chars().count() > 3 {
+            &local[local.char_indices().last().unwrap().0..]
+        } else {
+            ""
+        };
+        format!("{prefix}•••{suffix}@{domain}")
+    } else {
+        user["login"]
+            .as_str()
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 100
+                    && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            })
+            .ok_or_else(denied)?
+            .to_owned()
+    };
+    Ok((subject, label))
 }
 
 fn process(service: &str, user: &Value, token: Value) -> Api<Value> {

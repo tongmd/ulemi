@@ -141,6 +141,59 @@ test('browser challenges, single-use device codes and durable isolated workspace
   const cb='/auth/github/callback?error=access_denied&state='+params.get('state');
   assert.equal((await getNoRedirect(guest,cb)).headers().location,'/?connected=error');
   assert.equal((await getNoRedirect(guest,cb)).headers().location,'/login?error=1');
+  // A recognized phrase must only edit the original draft, never launch a task.
+  {
+    const view=await guest.newPage();
+    view.setDefaultTimeout(7500);
+    await view.addInitScript(()=>{
+      window.SpeechRecognition=class {
+        start(){window.testSpeech=this;}
+        stop(){this.onresult({results:[[{transcript:'杭州'}]]});this.onend();}
+        abort(){this.onend();}
+      };
+    });
+    const errors=[];
+    view.on('pageerror',e=>errors.push(e.message));
+    await view.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
+    await view.goto('/');
+    await view.waitForFunction(()=>typeof phoneSpace==='string');
+    const mic=view.locator('#dictate'), input=view.locator('#goal');
+    await input.fill('去哪里旅行');
+    await input.evaluate(el=>el.setSelectionRange(1,3));
+    await mic.click();
+    assert.equal(await mic.getAttribute('aria-pressed'),'true');
+    assert.ok(await view.locator('#create').isDisabled());
+    await mic.click();
+    await view.waitForFunction(()=>document.querySelector('#goal').value==='去杭州旅行');
+    assert.equal(await input.inputValue(),'去杭州旅行');
+    await mic.click();
+    await view.keyboard.press('Escape');
+    assert.equal(await mic.getAttribute('aria-pressed'),'false');
+    await view.evaluate(()=>window.testSpeech.stop());
+    assert.equal(await input.inputValue(),'去杭州旅行');
+    await mic.click();
+    await input.fill('保留新草稿');
+    await view.evaluate(()=>window.testSpeech.stop());
+    assert.equal(await input.inputValue(),'保留新草稿');
+    await view.evaluate(()=>galleryNew());
+    const maker=view.locator('.gallery-new');
+    await maker.locator('[data-dictate]').click();
+    await maker.locator('[data-dictate]').click();
+    assert.equal(await maker.locator('textarea').inputValue(),'杭州');
+    assert.equal(await input.inputValue(),'保留新草稿');
+    await view.click('#close-drawer');
+    await view.click('#menu');
+    await view.click('#connections');
+    await view.getByText(/^(Sign-in methods|登录方式)$/).click();
+    await view.getByText(/^(Link Google|绑定 Google)$/).click();
+    await view.locator('#drawer-body input[type=password]').fill('wrong-password');
+    await view.locator('#drawer-body .primary').click();
+    await view.locator('#drawer-body .inline-error').waitFor();
+    assert.ok(await guest.request.get('/api/login-methods').then(r=>r.ok()));
+    assert.deepEqual(errors,[]);
+    await view.close();
+  }
+
   for (const width of [360,1366]) {
     const view=await guest.newPage();
     view.setDefaultTimeout(6000);

@@ -1,3 +1,5 @@
+import AVFoundation
+import Speech
 import Contacts
 import EventKit
 import MessageUI
@@ -115,6 +117,8 @@ final class PhoneBridge: NSObject, WKScriptMessageHandlerWithReply, WKScriptMess
     private let connection: Connection
     private let gestureWorld = WKContentWorld.world(name: "ulemi.trusted-input")
     private var gesture: ContinuousClock.Instant?
+    private var voiceTap: ContinuousClock.Instant?
+    private var dictation: PhoneDictation?
     private var connecting = false
     private var requests = [Int: Task<Void, Never>]()
     private weak var composer: MFMessageComposeViewController?
@@ -133,7 +137,8 @@ final class PhoneBridge: NSObject, WKScriptMessageHandlerWithReply, WKScriptMess
         controller.add(self, contentWorld: gestureWorld, name: "ulemiTap")
         let script = """
         addEventListener('click', event => {
-          if (event.isTrusted) webkit.messageHandlers.ulemiTap.postMessage(null)
+          if (event.isTrusted) webkit.messageHandlers.ulemiTap.postMessage(
+            event.target?.closest?.('[data-dictate]') ? 'dictate' : null)
         }, {capture:true,passive:true})
         """
         controller.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart,
@@ -141,6 +146,9 @@ final class PhoneBridge: NSObject, WKScriptMessageHandlerWithReply, WKScriptMess
     }
 
     func invalidate() {
+        dictation?.cancel()
+        dictation = nil
+        voiceTap = nil
         for request in requests.values { request.cancel() }
         requests.removeAll()
         gesture = nil
@@ -159,7 +167,10 @@ final class PhoneBridge: NSObject, WKScriptMessageHandlerWithReply, WKScriptMess
     }
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-        if message.name == "ulemiTap", accepts(message) { gesture = .now }
+        guard message.name == "ulemiTap", accepts(message) else { return }
+        let mic = message.body as? String == "dictate"
+        voiceTap = mic ? .now : nil
+        gesture = mic ? nil : .now
     }
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
@@ -168,6 +179,16 @@ final class PhoneBridge: NSObject, WKScriptMessageHandlerWithReply, WKScriptMess
               let id = PhonePolicy.requestID(body["id"]), let action = body["action"] as? String,
               let args = body["args"] as? [String: Any], accepts(message, statusOnly: action == "status")
         else { replyHandler(nil, "Unavailable"); return }
+        // Always allow the authenticated document to stop its own microphone,
+        // including while a system sheet is open or the request queue is full.
+        if action == "dictate.stop" || action == "dictate.cancel" {
+            voiceTap = nil
+            let cancel = action == "dictate.cancel"
+            let status = dictation == nil ? "idle" : (cancel ? "cancelled" : "stopping")
+            if cancel { dictation?.cancel() } else { dictation?.stop() }
+            replyHandler(["ok": true, "data": ["status": status]], nil)
+            return
+        }
         guard requests[id] == nil, requests.count < 12 else {
             replyHandler(["ok": false, "error": PhoneIssue.busy.message], nil)
             return
@@ -184,7 +205,7 @@ final class PhoneBridge: NSObject, WKScriptMessageHandlerWithReply, WKScriptMess
                 guard !Task.isCancelled, accepts(message, statusOnly: action == "status")
                 else { replyHandler(nil, "Disconnected"); return }
                 replyHandler(["ok": true, "data": data], nil)
-                if action == "signOut" { model.signOut() }
+                if action == "signOut" { dictation?.cancel(); model.signOut() }
             } catch {
                 replyHandler(["ok": false, "error": (error as? PhoneIssue ?? .unavailable).message], nil)
             }
@@ -203,6 +224,18 @@ final class PhoneBridge: NSObject, WKScriptMessageHandlerWithReply, WKScriptMess
         guard let webView = model.webView, let window = webView.window,
               window.windowScene?.activationState == .foregroundActive else { throw PhoneIssue.unavailable }
         switch action {
+        case "dictate":
+            let language = try PhonePolicy.dictationLanguage(args, tap: &voiceTap)
+            guard dictation == nil, !connecting else { throw PhoneIssue.busy }
+            let voice = PhoneDictation()
+            dictation = voice
+            defer { if dictation === voice { dictation = nil } }
+            let text = try await voice.run(language: language, in: window) { [self] in
+                model.webView === webView && webView.window === window && model.connection == connection
+                    && model.authenticated && model.workspaceReady && PhonePolicy.workspace(webView.url, connection: connection)
+            }
+            if let text { return ["text": text] }
+            return ["text": "", "cancelled": true]
         case "biometric", "linkAccount":
             guard !connecting else { throw PhoneIssue.busy }
             guard let tap = gesture, tap.duration(to: .now) < .seconds(5) else { throw PhoneIssue.permission }
@@ -326,5 +359,149 @@ final class PhoneBridge: NSObject, WKScriptMessageHandlerWithReply, WKScriptMess
         case .cancelled: finishSMS(.success("cancelled"))
         default: finishSMS(.failure(PhoneIssue.unavailable))
         }
+    }
+}
+
+// One instance per tap. The web page receives only the final text.
+@MainActor
+private final class PhoneDictation {
+    private var reply: CheckedContinuation<String?, Error>?
+    private var work: Task<Void, Never>?
+    private var recognizer: SFSpeechRecognizer?
+    private var recognition: SFSpeechRecognitionTask?
+    private var request: SFSpeechAudioBufferRecognitionRequest?
+    private var engine: AVAudioEngine?
+    private var observers: [NSObjectProtocol] = []
+    private var restoreAudio: (() -> Void)?
+
+    func run(language: String, in window: UIWindow, current: @escaping () -> Bool) async throws -> String? {
+        try await withCheckedThrowingContinuation { reply in
+            self.reply = reply
+            cancelOn([UIApplication.didEnterBackgroundNotification, UIScene.didEnterBackgroundNotification,
+                      UIApplication.protectedDataWillBecomeUnavailableNotification])
+            work = Task {
+                do {
+                    try Task.checkCancellation()
+                    guard await MediaAccess.request(.audio) else { throw PhoneIssue.speechPermission }
+                    try await waitForForeground(window)
+                    guard current() else { return cancel() }
+                    let status = await withCheckedContinuation { continuation in
+                        SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
+                    }
+                    guard status == .authorized else { throw PhoneIssue.speechPermission }
+                    try await waitForForeground(window)
+                    guard current() else { return cancel() }
+                    try start(language)
+                    try await Task.sleep(for: .seconds(60))
+                    stop()
+                } catch {
+                    if !Task.isCancelled { finish(.failure(error as? PhoneIssue ?? .speechUnavailable)) }
+                }
+            }
+        }
+    }
+
+    // System permission sheets temporarily deactivate the scene. Start recording
+    // only once the requesting workspace is back in the foreground.
+    private func waitForForeground(_ window: UIWindow) async throws {
+        try Task.checkCancellation()
+        for _ in 0..<60 {
+            switch window.windowScene?.activationState {
+            case .foregroundActive: return
+            case .foregroundInactive: try await Task.sleep(for: .milliseconds(50))
+            default: throw PhoneIssue.speechUnavailable
+            }
+        }
+        throw PhoneIssue.speechUnavailable
+    }
+
+    private func cancelOn(_ names: [Notification.Name]) {
+        for name in names {
+            observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.cancel() }
+            })
+        }
+    }
+
+    private func start(_ language: String) throws {
+        guard let speech = SFSpeechRecognizer(locale: Locale(identifier: language)),
+              speech.isAvailable else { throw PhoneIssue.speechUnavailable }
+        recognizer = speech
+        let audio = AVAudioSession.sharedInstance()
+        let old = (audio.category, audio.mode, audio.categoryOptions)
+        try audio.setCategory(.record, mode: .measurement)
+        restoreAudio = {
+            try? audio.setActive(false, options: .notifyOthersOnDeactivation)
+            try? audio.setCategory(old.0, mode: old.1, options: old.2)
+        }
+        try audio.setActive(true)
+        guard audio.isInputAvailable else { throw PhoneIssue.speechUnavailable }
+        let engine = AVAudioEngine(), input = engine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else { throw PhoneIssue.speechUnavailable }
+        cancelOn([UIApplication.willResignActiveNotification, UIScene.willDeactivateNotification,
+                  AVAudioSession.interruptionNotification, AVAudioSession.mediaServicesWereResetNotification])
+        let stream = SFSpeechAudioBufferRecognitionRequest()
+        stream.requiresOnDeviceRecognition = speech.supportsOnDeviceRecognition
+        stream.shouldReportPartialResults = false
+        stream.taskHint = .dictation
+        request = stream
+        recognition = speech.recognitionTask(with: stream) { [weak self] result, error in
+            guard let result, result.isFinal else {
+                if error != nil { Task { @MainActor in self?.finish(.failure(PhoneIssue.speechUnavailable)) } }
+                return
+            }
+            let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+            Task { @MainActor in self?.finish(text.isEmpty ? .failure(PhoneIssue.speechEmpty) : .success(text)) }
+        }
+        input.installTap(onBus: 0, bufferSize: 1024, format: format, block: Self.audioTap(stream))
+        self.engine = engine
+        engine.prepare()
+        try engine.start()
+    }
+
+    // Audio taps run on the render thread. Never dispatch buffers through the UI.
+    private nonisolated static func audioTap(_ stream: SFSpeechAudioBufferRecognitionRequest) -> AVAudioNodeTapBlock {
+        { buffer, _ in stream.append(buffer) }
+    }
+
+    func stop() {
+        guard reply != nil else { return }
+        guard request != nil else { return cancel() }
+        guard engine != nil else { return } // Already waiting for the final transcript.
+        releaseMicrophone()
+        work?.cancel()
+        work = Task {
+            try? await Task.sleep(for: .seconds(6))
+            if !Task.isCancelled { finish(.failure(PhoneIssue.speechUnavailable)) }
+        }
+    }
+
+    func cancel() { finish(.success(nil)) }
+
+    private func releaseMicrophone() {
+        if let engine {
+            engine.stop()
+            engine.inputNode.removeTap(onBus: 0)
+            self.engine = nil
+            request?.endAudio()
+        }
+        restoreAudio?()
+        restoreAudio = nil
+    }
+
+    private func finish(_ result: Result<String?, Error>) {
+        guard let reply else { return }
+        self.reply = nil
+        work?.cancel()
+        work = nil
+        observers.forEach(NotificationCenter.default.removeObserver)
+        observers.removeAll()
+        releaseMicrophone()
+        recognition?.cancel()
+        recognition = nil
+        request = nil
+        recognizer = nil
+        reply.resume(with: result)
     }
 }

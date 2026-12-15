@@ -45,6 +45,24 @@ final class Transport {
     private WebMessagePort port;
     private volatile boolean closed;
 
+    // User activation alone is shared with child frames and lasts for several
+    // seconds. Only a trusted click on the shell's microphone arms one request.
+    private static final String DICTATION_GATE = """
+        (() => {
+          let until = 0;
+          window.addEventListener('click', e => {
+            until = e.isTrusted && e.target.closest?.('[data-dictate]')
+              ? performance.now() + 1200 : 0;
+          }, true);
+          window.addEventListener('blur', () => { until = 0; });
+          Object.defineProperty(window, '__ulemiTakeDictation', { value: () => {
+            const valid = until > performance.now();
+            until = 0;
+            return valid && document.hasFocus() && !document.hidden;
+          }});
+        })()
+        """;
+
     Transport(String password) { auth = basic(password); }
 
     private static String basic(String password) {
@@ -154,6 +172,7 @@ final class Transport {
 
     void attach(WebView view, PhoneTools phone) {
         detach();
+        view.evaluateJavascript(DICTATION_GATE, null);
         WebMessagePort[] pair = view.createWebMessageChannel();
         port = pair[0];
         port.setWebMessageCallback(new WebMessagePort.WebMessageCallback() {
@@ -167,10 +186,14 @@ final class Transport {
                         java.util.function.Consumer<String> reply = answer -> {
                             if (!closed && port == sender) sender.postMessage(new WebMessage(answer));
                         };
-                        if (q.optString("action").matches("connect|biometric|linkAccount")) {
+                        String action = q.optString("action");
+                        if (action.matches("connect|biometric|linkAccount|dictate")) {
                             // A status check, restored tab or generated app must never
                             // trigger the system permission sheet on its own.
-                            view.evaluateJavascript("navigator.userActivation?.isActive === true", active -> {
+                            String gate = action.equals("dictate")
+                                ? "window.__ulemiTakeDictation?.() === true"
+                                : "navigator.userActivation?.isActive === true";
+                            view.evaluateJavascript(gate, active -> {
                                 if (!closed && auth != null && port == sender) phone.request(id, q, reply, "true".equals(active));
                             });
                         } else phone.request(id, q, reply, false);

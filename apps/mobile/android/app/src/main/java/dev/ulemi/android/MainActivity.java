@@ -61,6 +61,7 @@ public final class MainActivity extends Activity {
         if (!language.equals(regionalLanguage())) { recreate(); return; }
         form.resumed();
         if (pendingLink != null && linkCode == null) finishLink(null);
+        if (ready && !locked) phone.resumeVoice();
         if (locked && autoUnlock) { autoUnlock = false; unlock(); }
     }
 
@@ -155,6 +156,7 @@ public final class MainActivity extends Activity {
             transport.resume(result);
             web.setVisibility(View.VISIBLE);
             form.opened();
+            phone.resumeVoice();
             if (linkCode != null) finishLink(linkCode);
             deliverIntent();
         });
@@ -371,6 +373,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (phone != null) phone.voiceResult(request, result, data);
         if (request != 1 || picker == null) return;
         Uri uri = result == RESULT_OK && data != null ? data.getData() : null;
         picker.onReceiveValue(uri != null && "content".equals(uri.getScheme()) ? new Uri[]{uri} : null);

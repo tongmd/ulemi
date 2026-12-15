@@ -54,6 +54,9 @@ test('same-account OAuth, PKCE, refresh and isolated grants survive restart', as
   const googleLogin = 'mock-google-login', googleAgent = 'mock-google-agent';
   const loginSecret = randomUUID(), agentSecret = randomUUID();
   secrets.push(loginSecret, agentSecret);
+  const mailer = path.join(dir, 'mail');
+  fs.writeFileSync(mailer, '#!' + process.execPath + '\nrequire("node:fs").writeFileSync(__dirname+"/otp",require("node:fs").readFileSync(0));\n', { mode: 0o700 });
+  const actors = new Map();
   const pending = new Map(),
     errors = [],
     metrics = { cal: 0, mcp: 0, refresh: 0, googleAuth: 0, githubAuth: 0, githubRead: 0 };
@@ -103,17 +106,17 @@ test('same-account OAuth, PKCE, refresh and isolated grants survive restart', as
         assert.equal(target, origin + '/auth/' + (g ? 'google' : 'github') + '/callback');
         assert.equal(sp.get('code_challenge_method'), 'S256');
         const scope = sp.get('scope');
-        const client = g ? (scope === 'openid' ? googleLogin : googleAgent) : 'mock';
+        const client = g ? (['openid', 'openid email'].includes(scope) ? googleLogin : googleAgent) : 'mock';
         assert.equal(sp.get('client_id'), client);
         assert.ok(!sp.has('client_secret'));
-        if (g && scope !== 'openid') {
+        if (client === googleAgent) {
           if (scope.includes('drive')) {
             assert.ok(scope.includes('/auth/drive.readonly') && scope.includes('/auth/drive.file'));
             assert.ok(!scope.includes('calendar'));
           } else assert.ok(scope.includes('/auth/calendar.events'));
           assert.equal(sp.get('access_type'), 'offline');
         }
-        pending.set(id, { client, scope, target, challenge: sp.get('code_challenge') });
+        pending.set(id, { client, scope, target, challenge: sp.get('code_challenge'), actor: sp.get('fixture') });
         return res.writeHead(303, { Location: target + '?state=' + sp.get('state') + '&code=' + id }).end();
       }
       if (p.endsWith('/token') || p.endsWith('/access_token')) {
@@ -133,6 +136,11 @@ test('same-account OAuth, PKCE, refresh and isolated grants survive restart', as
         assert.equal(form.get('client_secret'), g ? (grant.client === googleLogin ? loginSecret : agentSecret) : 'mock');
         assert.equal(form.get('redirect_uri'), grant.target);
         assert.equal(createHash('sha256').update(form.get('code_verifier')).digest('base64url'), grant.challenge);
+        if (grant.actor) {
+          const token = randomUUID();
+          actors.set('Bearer ' + token, grant.actor);
+          return send({ scope: grant.scope, access_token: token });
+        }
         if (g) {
           activeScope = grant.scope;
           return send({ scope: grant.scope, access_token: secrets[0], refresh_token: secrets[1], expires_in: 1 });
@@ -140,10 +148,14 @@ test('same-account OAuth, PKCE, refresh and isolated grants survive restart', as
         return send({ scope: grant.scope, access_token: secrets[3] });
       }
       if (p.endsWith('/userinfo')) {
+        const actor = actors.get(req.headers.authorization);
+        if (actor) return send({ email: 'fake' + actor + '@example.test', email_verified: actor !== 'unverified', sub: 'subject-' + actor });
         assert.equal(req.headers.authorization, 'Bearer ' + secrets[0]);
         return send({ email: 'guest@example.test', email_verified: true, sub: '123' });
       }
       if (p === '/api.github.com/user') {
+        const actor = actors.get(req.headers.authorization);
+        if (actor) return send({ id: 10000 + Number(actor), login: 'github-' + actor });
         assert.equal(req.headers.authorization, 'Bearer ' + secrets[3]);
         metrics.githubRead++;
         return send({ id: 2345, login: 'hello-github' });
@@ -200,6 +212,7 @@ test('same-account OAuth, PKCE, refresh and isolated grants survive restart', as
         PATH: dir,
         HOME: dir,
         ULEMI_TOKEN: pass,
+        ULEMI_MAILER: mailer,
         OPENAI_API_KEY: 'test',
         OPENAI_BASE_URL: provider + '/v1',
         CANON_URL: provider,
@@ -364,6 +377,7 @@ test('same-account OAuth, PKCE, refresh and isolated grants survive restart', as
       assert.ok(!(await api(owner, 'connections')).find(s => s.id === id).account);
     }
     await mobile.close();
+    await identityChecks({ api, browser, origin, provider, dir, owner, guest, start, stop });
     // Sign-in and account tools can be configured independently. Missing
     // credentials and accidentally reused clients never enable Google tools.
     for (const [env, loginEnabled, toolsEnabled] of [
@@ -394,3 +408,158 @@ test('same-account OAuth, PKCE, refresh and isolated grants survive restart', as
     mock.close();
   }
 });
+
+async function identityChecks({ api, browser, origin, provider, dir, owner, guest, start, stop }) {
+  const password = randomUUID(), email = 'fake1@example.test';
+  const context = headers => browser.newContext({ baseURL: origin, extraHTTPHeaders: headers });
+  const basic = token => ({ Authorization: 'Basic ' + Buffer.from('stone:' + token).toString('base64') });
+  const get = async (ctx, url) => {
+    assert.ok([origin, provider].includes(new URL(url, origin).origin));
+    return ctx.request.get(url, { maxRedirects: 0 });
+  };
+  const post = (ctx, path, data) => ctx.request.post(path, { data, headers: { origin } });
+  const methods = ctx => api(ctx, 'login-methods');
+  const space = async ctx => (await api(ctx, 'phone')).space;
+  const register = async (address, purpose = 'register', value = password) => {
+    const ctx = await context();
+    assert.equal((await post(ctx, '/auth/email/start', { email: address, purpose })).status(), 204);
+    const { code } = JSON.parse(fs.readFileSync(path.join(dir, 'otp'), 'utf8'));
+    assert.equal((await post(ctx, '/auth/email/verify', { code, password: value })).status(), 204);
+    return ctx;
+  };
+  const a = await register(email), b = await register('other@example.test');
+  const same = await context();
+  const native = await post(same, '/auth/email/login', { email, password, native: true });
+  assert.equal(native.status(), 200);
+  const device = await context(basic((await native.json()).token));
+  const workspace = await space(a);
+  assert.equal(await space(device), workspace);
+  assert.notEqual(await space(b), workspace);
+  const authPath = p => '/api/login-methods/' + p + '/authorize';
+  const confirm = (ctx, item, confirmed = true) => post(ctx, '/api/login-methods/confirm', { id: item.id, confirmed });
+  const revoke = (ctx, item, secret = password) => post(ctx, '/api/login-methods/revoke', { id: item.id, password: secret });
+  for (const excluded of [owner, guest]) {
+    assert.equal((await methods(excluded)).eligible, false);
+    assert.equal((await post(excluded, authPath('google'), { password })).status(), 403);
+  }
+  assert.deepEqual((await methods(a)).providers, ['google', 'github']);
+  assert.equal((await post(a, authPath('google'), { password: 'wrong' })).status(), 403);
+  assert.equal((await revoke(a, { id: 'email' })).status(), 404);
+  const authorize = async (ctx, initial, name, actor, binding) => {
+    const auth = new URL((await get(ctx, initial)).headers().location);
+    assert.equal(auth.origin, provider);
+    assert.equal(auth.searchParams.get('scope'), name === 'google' ? binding ? 'openid email' : 'openid' : '');
+    if (binding) assert.equal(auth.searchParams.get('prompt'), 'select_account');
+    auth.searchParams.set('fixture', String(actor));
+    return (await get(ctx, auth.href)).headers().location;
+  };
+  const prepare = async (ctx, name, actor, mobile = false) => {
+    const { url } = await api(ctx, 'login-methods/' + name + '/authorize', 'POST', { password, mobile });
+    const other = ctx === a ? device : a;
+    const tab = mobile ? same : ctx;
+    if (!mobile) assert.equal((await get(other, url)).headers().location, '/?login_link=error');
+    const callback = await authorize(tab, url + (mobile ? '?mobile=1' : ''), name, actor, true);
+    assert.equal((await get(owner, callback)).headers().location, '/login?error=1');
+    const result = (await get(tab, callback)).headers().location;
+    assert.equal((await get(tab, callback)).headers().location, '/login?error=1');
+    if (mobile) {
+      assert.match(result, /^ulemi:\/\/connect\?code=[0-9a-f]{64}$/);
+      const ticket = url.split('/').pop(), code = new URL(result).searchParams.get('code');
+      const complete = caller => post(caller, '/api/login-methods/' + name + '/complete', { ticket, code });
+      assert.equal((await complete(other)).status(), 410);
+      assert.equal((await complete(b)).status(), 410);
+      const replies = await Promise.all([complete(ctx), complete(ctx)]);
+      assert.deepEqual(replies.map(r => r.status()).sort(), [200, 410]);
+    } else {
+      if (actor === 'unverified') return assert.equal(result, '/?login_link=error');
+      assert.equal(result, '/?login_link=confirm');
+    }
+    const { pending } = await methods(ctx);
+    assert.equal(pending.provider, name);
+    assert.match(pending.id, /^[0-9a-f]{64}$/);
+    assert.ok(!JSON.stringify(pending).includes(email));
+    assert.equal((await confirm(other, pending)).status(), 410);
+    return pending;
+  };
+  await prepare(a, 'google', 'unverified');
+  assert.equal((await methods(a)).pending, null);
+  const cancelled = await prepare(a, 'google', 1);
+  assert.equal((await confirm(a, cancelled, false)).status(), 204);
+  assert.equal((await confirm(a, cancelled)).status(), 410);
+  assert.deepEqual((await methods(a)).identities, []);
+  const linked = [];
+  for (const name of ['google', 'github']) {
+    for (const actor of [1, 2]) {
+      const ctx = actor === 1 ? a : device;
+      const item = await prepare(ctx, name, actor, actor === 2);
+      const replies = await Promise.all([confirm(ctx, item), confirm(ctx, item)]);
+      assert.deepEqual(replies.map(r => r.status()).sort(), [204, 410]);
+      linked.push(item);
+    }
+  }
+  assert.equal((await methods(a)).identities.length, 4);
+  assert.equal((await confirm(b, await prepare(b, 'google', 1))).status(), 409);
+  assert.deepEqual((await methods(b)).identities, []);
+  assert.equal((await revoke(b, linked[0])).status(), 404);
+  const pair = await Promise.all([prepare(a, 'github', 3), prepare(b, 'github', 3)]);
+  const race = await Promise.all([confirm(a, pair[0]), confirm(b, pair[1])]);
+  assert.deepEqual(race.map(r => r.status()).sort(), [204, 409]);
+
+  // An older standalone workspace on disk has no binding index.
+  const location = path.join(dir, 'state.redb.workspaces');
+  const standalone = createHash('sha256').update('google:subject-42').digest('hex');
+  await stop();
+  fs.copyFileSync(path.join(location, fs.readdirSync(location).find(s => s.endsWith('.redb'))), path.join(location, standalone+'.redb'));
+  assert.ok(!fs.readFileSync(path.join(dir, 'state.redb.accounts')).includes(email));
+  await start();
+  assert.equal((await confirm(a, await prepare(a, 'google', 42))).status(), 409);
+  const login = async (name, actor, mobile = false) => {
+    const ctx = await context();
+    const verifier = createHash('sha256').update(randomUUID()).digest('hex');
+    const challenge = createHash('sha256').update(verifier).digest('hex');
+    const callback = await authorize(ctx, '/auth/' + name + (mobile ? '?challenge=' + challenge : ''), name, actor, false);
+    const result = (await get(ctx, callback)).headers().location;
+    if (!mobile) {
+      assert.equal(result, '/');
+      return ctx;
+    }
+    const code = new URL(result).searchParams.get('code');
+    return () => post(ctx, '/auth/mobile/exchange', { code, verifier });
+  };
+  for (const name of ['google', 'github']) {
+    for (const actor of [1, 2]) {
+      const ctx = await login(name, actor);
+      assert.equal(await space(ctx), workspace);
+      const current = (await methods(ctx)).identities.filter(m => m.current);
+      assert.equal(current.length, 1);
+      assert.equal(current[0].id, linked[(name === 'github' ? 2 : 0) + actor - 1].id);
+      const direct = createHash('sha256').update(name + ':' + (name === 'github' ? 10000 + actor : 'subject-' + actor)).digest('hex');
+      assert.ok(!fs.existsSync(path.join(location, direct+'.redb')));
+    }
+  }
+  const viaGoogle = await login('google', 1);
+  const handoff = await login('google', 1, true);
+  const m = await (await login('google', 1, true))();
+  assert.equal(m.status(), 200);
+  const viaPhone = await context(basic((await m.json()).token));
+  assert.equal(await space(viaPhone), workspace);
+  const pairCode = async () => (await post(viaGoogle, '/auth/device', {})).json();
+  const pairLogin = data => post(same, '/auth/device/exchange', data);
+  const paired = await context(basic((await (await pairLogin(await pairCode())).json()).token));
+  assert.equal(await space(paired), workspace);
+  const outstanding = await pairCode();
+  assert.equal((await revoke(a, linked[0], 'wrong')).status(), 403);
+  assert.equal((await revoke(a, linked[0])).status(), 204);
+  for (const ctx of [viaGoogle, viaPhone, paired]) assert.equal((await get(ctx, '/api/phone')).status(), 401);
+  assert.equal((await pairLogin(outstanding)).status(), 401);
+  assert.equal((await handoff()).status(), 401);
+  assert.equal(await space(a), workspace);
+  assert.equal(await space(await login('github', 1)), workspace);
+
+  const waiting = await prepare(a, 'github', 7);
+  const reset = await register(email, 'reset', randomUUID());
+  assert.equal((await confirm(a, waiting)).status(), 401);
+  assert.equal((await confirm(reset, waiting)).status(), 410);
+  assert.equal(await space(reset), workspace);
+  assert.ok(!(await methods(reset)).identities.some(m => m.id === waiting.id));
+}

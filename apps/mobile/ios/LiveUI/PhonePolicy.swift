@@ -3,8 +3,13 @@ import CryptoKit
 
 enum PhoneIssue: Error {
     case badRequest, permission, unavailable, busy, uncertain, changed
+    case speechTap, speechPermission, speechUnavailable, speechEmpty
     var message: String {
         switch self {
+        case .speechTap: return localText("Tap the microphone to start dictation.", "请轻点麦克风开始听写。")
+        case .speechPermission: return localText("Allow Microphone and Speech Recognition in Settings, or try keyboard dictation.", "请在系统设置中允许麦克风和语音识别，或使用键盘听写。")
+        case .speechUnavailable: return localText("Voice input is unavailable. Try keyboard dictation.", "语音输入暂时不可用，请试试键盘听写。")
+        case .speechEmpty: return localText("No speech detected. Try again or use keyboard dictation.", "没听清，请重试或使用键盘听写。")
         case .badRequest: return localText("Please check the details and try again.", "请核对内容后重试。")
         case .permission: return localText("Allow access in phone connections first.", "请先在手机连接里允许访问。")
         case .unavailable: return localText("This action is unavailable on this device.", "当前设备暂时无法完成此操作。")
@@ -50,6 +55,15 @@ enum PhonePolicy {
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard empty || !value.isEmpty else { throw PhoneIssue.badRequest }
         return value
+    }
+
+    static func dictationLanguage(_ args: [String: Any], tap: inout ContinuousClock.Instant?,
+                                  now: ContinuousClock.Instant = .now) throws -> String {
+        defer { tap = nil }
+        guard let pressed = tap, pressed <= now, pressed.duration(to: now) < .seconds(2) else { throw PhoneIssue.speechTap }
+        guard args.count == 1, let lang = args["lang"] as? String, lang == "zh-CN" || lang == "en-US"
+        else { throw PhoneIssue.badRequest }
+        return lang
     }
 
     static func phone(_ raw: String) throws -> String {

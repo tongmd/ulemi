@@ -75,29 +75,41 @@ pub(super) async fn login(
         return Err(denied());
     }
     let workspace = digest(&format!("email:{address}"));
+    let credential = verify(&h, &headers, &workspace, input.password).await?;
+    let token = h
+        .issue_checked(&workspace, Some(credential), None, None)
+        .await?;
+    Ok(h.email_response(token, input.native))
+}
+
+pub(super) async fn verify(
+    h: &Accounts,
+    headers: &HeaderMap,
+    workspace: &str,
+    password: String,
+) -> Api<Value> {
     {
         let mut pending = h.pending.lock().await;
-        pending.limit(ip_limit(&headers, "password"), 30, 60)?;
+        pending.limit(ip_limit(headers, "password"), 30, 60)?;
         pending.limit(format!("password/{workspace}"), 10, 300)?;
     }
     let permit = reserve()?;
-    let credential = record(&h, &workspace);
+    let credential = record(h, workspace);
     // Missing, restricted and OTP-only accounts take the same work and
     // produce the same public error as an incorrect password.
     let salt = revision(credential.as_ref())
         .map(str::to_owned)
         .unwrap_or_else(random);
     let expected = credential.as_ref().and_then(|v| v["argon2id"].as_str());
-    let actual = derive(input.password, salt, permit).await?;
+    let actual = derive(password, salt, permit).await?;
     let matches = equal(&actual, expected.unwrap_or(&"0".repeat(64)));
     if !matches
         || expected.is_none()
         || h.email_ids
             .as_ref()
-            .is_some_and(|ids| !ids.contains(&workspace))
+            .is_some_and(|ids| !ids.iter().any(|id| id == workspace))
     {
         return Err(denied());
     }
-    let token = h.issue_checked(&workspace, credential, None).await?;
-    Ok(h.email_response(token, input.native))
+    credential.ok_or_else(denied)
 }

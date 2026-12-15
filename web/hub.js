@@ -474,10 +474,14 @@ function galleryNew() {
   label.append(prompt);
   const submit=element('button','primary',bilingual('创建','Create'));
   submit.type='submit';
-  form.append(label,actionGroup(submit,button(t('appHub'),'quiet',safe(miniHub))));
+  const mic=$('#dictate').cloneNode(true);
+  mic.removeAttribute('id');
+  mic.disabled=false;
+  wireMic(mic,prompt);
+  form.append(label,actionGroup(submit,mic,button(t('appHub'),'quiet',safe(miniHub))));
   form.onsubmit=safe(async e=>{
     e.preventDefault();
-    if (!prompt.value.trim()) return;
+    if (dictation || !prompt.value.trim()) return;
     $('#drawer').close();
     await generate({prompt:prompt.value.trim()});
   });

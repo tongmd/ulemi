@@ -1,5 +1,6 @@
 //! The public endpoint authenticates before selecting a private workspace.
 //! No raw email addresses, passwords or session tokens enter the account store.
+mod identities;
 mod password;
 use super::*;
 use axum::{
@@ -67,8 +68,12 @@ enum Challenge {
     Device {
         workspace: String,
         revision: Option<String>,
+        method: Option<String>,
     },
-    Mobile(String),
+    Mobile(identities::Target),
+    Bind(identities::Attempt),
+    BindReturn(identities::Attempt, String, String),
+    Confirm(identities::Candidate),
     Start(Box<Link>),
     LinkReturn {
         link: Box<Link>,
@@ -77,6 +82,7 @@ enum Challenge {
     },
     OAuth {
         link: Option<Box<Link>>,
+        binding: Option<identities::Attempt>,
         name: String,
         verifier: String,
         next: String,
@@ -215,15 +221,18 @@ impl Accounts {
         Ok(())
     }
     async fn identity(&self, headers: &HeaderMap) -> Api<String> {
-        self.identity_revision(headers).await.map(|(id, _)| id)
+        self.identity_revision(headers).await.map(|(id, ..)| id)
     }
-    async fn identity_revision(&self, headers: &HeaderMap) -> Api<(String, Option<String>)> {
+    async fn identity_revision(
+        &self,
+        headers: &HeaderMap,
+    ) -> Api<(String, Option<String>, Option<String>)> {
         let token = self.credential(headers).ok_or_else(denied)?;
         if headers.contains_key(header::AUTHORIZATION)
             && !(token.len() == 67 && token.starts_with("ua_"))
         {
             self.check_owner(headers, &token).await?;
-            return Ok((OWNER.into(), None));
+            return Ok((OWNER.into(), None, None));
         }
         if token.len() != 67 || !token.starts_with("ua_") {
             return Err(denied());
@@ -238,10 +247,22 @@ impl Accounts {
         if session["revision"].as_str() != revision {
             return Err(denied());
         }
-        Ok((id.to_owned(), revision.map(str::to_owned)))
+        let method = session["method"].as_str();
+        if let Some(method) = method
+            && snapshot
+                .get(Table::Accounts, &identities::method_key(id, method))
+                .is_none()
+        {
+            return Err(denied());
+        }
+        Ok((
+            id.to_owned(),
+            revision.map(str::to_owned),
+            method.map(str::to_owned),
+        ))
     }
     async fn issue(&self, id: &str) -> Api<String> {
-        self.issue_checked(id, None, None).await
+        self.issue_checked(id, None, None, None).await
     }
     // Compare against the same record that was authenticated, even after
     // waiting for a password hash. Reset and session rotation commit together.
@@ -250,28 +271,37 @@ impl Accounts {
         id: &str,
         expected: Option<Value>,
         replacement: Option<Value>,
+        method: Option<&str>,
     ) -> Api<String> {
         let token = format!("ua_{}", random());
         let key = session_key(&token);
         let credential = password::key(id);
         let revision = password::revision(replacement.as_ref().or(expected.as_ref()));
-        let session = json!({"id":id,"expires":seconds()+LIFETIME,"revision":revision});
+        let session =
+            json!({"id":id,"expires":seconds()+LIFETIME,"revision":revision,"method":method});
         let mut changes = vec![Change(Table::Accounts, key.clone(), Some(session))];
         if let Some(record) = replacement {
             changes.push(Change(Table::Accounts, credential.clone(), Some(record)));
         }
+        let mut guards = vec![
+            Guard::Missing(Table::Accounts, key),
+            Guard::Expected(Table::Accounts, credential, expected),
+        ];
+        if let Some(method) = method {
+            guards.push(Guard::Present(
+                Table::Accounts,
+                identities::method_key(id, method),
+            ));
+        }
         self.registry
             .write(Mutation {
-                guards: vec![
-                    Guard::Missing(Table::Accounts, key),
-                    Guard::Expected(Table::Accounts, credential, expected),
-                ],
+                guards,
                 changes,
                 ..Default::default()
             })
             .await
             .map_err(|e| match e {
-                Error::Conflict => denied(),
+                Error::Conflict | Error::Missing => denied(),
                 other => other.into(),
             })?;
         Ok(token)
@@ -470,6 +500,17 @@ pub async fn service(state: State, db: &FilePath) -> Result<Router, StartupError
         .route("/auth/email/verify", post(email_verify))
         .route("/auth/email/login", post(password::login))
         .route("/auth/mobile/exchange", post(mobile_exchange))
+        .route("/api/login-methods", get(identities::list))
+        .route(
+            "/api/login-methods/{provider}/authorize",
+            post(identities::authorize),
+        )
+        .route(
+            "/api/login-methods/{provider}/complete",
+            post(identities::complete),
+        )
+        .route("/api/login-methods/confirm", post(identities::confirm))
+        .route("/api/login-methods/revoke", post(identities::revoke))
         .route("/api/connections/{service}/complete", post(complete_link))
         .route("/auth/device", post(pair))
         .route("/auth/device/exchange", post(exchange))
@@ -622,7 +663,7 @@ struct Code {
 }
 
 async fn pair(Extract(h): Extract<Hub>, headers: HeaderMap) -> Api<Json<Value>> {
-    let (id, revision) = h.identity_revision(&headers).await?;
+    let (id, revision, method) = h.identity_revision(&headers).await?;
     let mut pending = h.pending.lock().await;
     pending.limit(format!("pair/{id}"), 10, 60)?;
     const ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -640,6 +681,7 @@ async fn pair(Extract(h): Extract<Hub>, headers: HeaderMap) -> Api<Json<Value>> 
         Challenge::Device {
             workspace: id,
             revision,
+            method,
         },
         180,
     )?;
@@ -660,6 +702,7 @@ async fn exchange(
     let Challenge::Device {
         workspace,
         revision,
+        method,
     } = pending.take(&digest(&code))?
     else {
         return Err(denied());
@@ -670,7 +713,7 @@ async fn exchange(
         return Err(denied());
     }
     Ok(Json(
-        json!({"token":h.issue_checked(&workspace,credential,None).await?}),
+        json!({"token":h.issue_checked(&workspace,credential,None,method.as_deref()).await?}),
     ))
 }
 
@@ -879,7 +922,9 @@ async fn email_verify(
         None if expected.is_none() => Some(json!({"verified":true})),
         None => None,
     };
-    let token = h.issue_checked(&workspace, expected, replacement).await?;
+    let token = h
+        .issue_checked(&workspace, expected, replacement, None)
+        .await?;
     let response = h.email_response(token, input.native);
     Ok(if input.native {
         response
@@ -951,6 +996,16 @@ async fn begin_link(
     };
     let mut pending = h.pending.lock().await;
     let key = digest(&ticket);
+    if matches!(pending.challenges.get(&key), Some((_, Challenge::Bind(_)))) {
+        return identities::begin(
+            &h,
+            &headers,
+            &mut pending,
+            &key,
+            workspace.as_deref(),
+            mobile,
+        );
+    }
     if !matches!(pending.challenges.get(&key),Some((_,Challenge::Start(l)))
         if l.mobile_proof.is_some() == mobile && workspace.as_ref().is_none_or(|w| w == &l.workspace))
     {
@@ -974,6 +1029,7 @@ async fn begin_link(
             verifier,
             next: "/".into(),
             link: Some(link),
+            binding: None,
             challenge: None,
         },
         600,
@@ -1010,6 +1066,7 @@ async fn authorize(
         digest(&format!("{name}:{browser}:{state}")),
         Challenge::OAuth {
             link: None,
+            binding: None,
             name,
             verifier,
             next,
@@ -1030,6 +1087,7 @@ async fn callback(
     let key = digest(&format!("{name}:{browser}:{}", params.state));
     let Ok(Challenge::OAuth {
         link,
+        binding,
         name,
         verifier,
         next,
@@ -1038,6 +1096,9 @@ async fn callback(
     else {
         return Ok(Redirect::to("/login?error=1").into_response());
     };
+    if let Some(binding) = binding {
+        return identities::callback(&h, &headers, binding, params.code, verifier).await;
+    }
     if let Some(link) = link {
         if let Some(proof) = &link.mobile_proof {
             let mut location = "ulemi://connect?error=1".to_owned();
@@ -1077,20 +1138,17 @@ async fn callback(
         let response = Redirect::to(&format!("/?connected={status}")).into_response();
         return Ok(h.set(response, "oauth", "", 0));
     }
-    let result = oauth::finish(&name, &h.origin, &params.code, &verifier).await;
+    let result = oauth::finish(&name, &h.origin, &params.code, &verifier)
+        .await
+        .and_then(|subject| identities::Target::resolve(&h, &name, &subject));
     if let Some(challenge) = challenge {
         let mut location = "ulemi://signin?error=1".to_owned();
-        if let Ok(subject) = result {
+        if let Ok(target) = result {
             let code = random();
-            let workspace = digest(&format!("{name}:{subject}"));
             if h.pending
                 .lock()
                 .await
-                .add(
-                    mobile_key(&code, &challenge),
-                    Challenge::Mobile(workspace),
-                    90,
-                )
+                .add(mobile_key(&code, &challenge), Challenge::Mobile(target), 90)
                 .is_ok()
             {
                 location = format!("ulemi://signin?code={code}");
@@ -1099,12 +1157,14 @@ async fn callback(
         return Ok(h.set(Redirect::to(&location).into_response(), "oauth", "", 0));
     }
     let response = match result {
-        Ok(subject) => {
-            h.login(
-                &digest(&format!("{name}:{subject}")),
+        Ok(target) => {
+            let token = target.issue(&h).await?;
+            h.set(
                 Redirect::to(&next).into_response(),
+                "session",
+                &token,
+                LIFETIME,
             )
-            .await?
         }
         Err(_) => Redirect::to(if next == "/login?device=1" {
             "/login?device=1&error=1"
@@ -1188,9 +1248,9 @@ async fn mobile_exchange(
         return Err(denied());
     }
     let key = mobile_key(&input.code, &digest(&input.verifier));
-    let Challenge::Mobile(workspace) = pending.take(&key)? else {
+    let Challenge::Mobile(target) = pending.take(&key)? else {
         return Err(denied());
     };
     drop(pending);
-    Ok(Json(json!({"token": h.issue(&workspace).await?})))
+    Ok(Json(json!({"token": target.issue(&h).await?})))
 }

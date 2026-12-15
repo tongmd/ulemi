@@ -476,6 +476,7 @@ function language() {
     'close-app':'close','close-drawer':'close',expand:document.body.classList.contains('expanded')?'shrink':'expand'})) {
     $('#'+id).setAttribute('aria-label',t(key));
   }
+  labelMic($('#dictate'),dictation?.mic===$('#dictate'));
   $('#examples').setAttribute('aria-label',t('more'));
   $('#desk-close').setAttribute('aria-label',t('closeDesk'));
   $('#logout').textContent = locale === 'zh' ? '退出登录' : 'Sign out';
@@ -498,7 +499,9 @@ function controls() {
   $('#mode').title = t(revision ? 'agent' : 'revise');
   goal.placeholder = t(!opened ? 'placeholder' : revision ? 'change' : 'ask');
   const busy = generating.has(current?.id);
-  $('#create').disabled = busy || !goal.value.trim();
+  if(busy && dictation?.mic===$('#dictate'))cancelDictation();
+  $('#dictate').disabled=busy;
+  $('#create').disabled = busy || !!dictation || !goal.value.trim();
   $('#create').textContent = t(busy ? 'working' : 'send');
   $('#minimize').title=t('minimize');
   $('#minimize').setAttribute('aria-label',t('minimize'));
@@ -578,6 +581,7 @@ function closeView(id) {
   for (const key of uiState.keys()) if (key.startsWith(id+'/')) uiState.delete(key);
 }
 async function route() {
+  cancelDictation();
   const seq = ++loadSequence;
   menu(false);
   $('#drawer').close();
@@ -1492,6 +1496,7 @@ function renderNode(node, app, depth) {
   return el;
 }
 function drawer(mode) {
+  cancelDictation();
   drawerMode = mode;
   $('#drawer-title').textContent = t(mode);
   $('#drawer-body').replaceChildren();
@@ -1763,10 +1768,12 @@ async function manage() {
     body.append(row);
   }
 }
+wireMic($('#dictate'),goal);
+$('#drawer').addEventListener('close',()=>{if(dictation?.mic.closest('dialog'))cancelDictation();});
 $('#composer').addEventListener('submit',safe(async event => {
   event.preventDefault();
   const prompt = goal.value.trim();
-  if (generating.has(current?.id) || !prompt) return;
+  if (dictation || generating.has(current?.id) || !prompt) return;
   const owner=current;
   const request = !current ? personalMessage(prompt) : revision ? generate({prompt},current) : ask(prompt,undefined,undefined,true);
   goal.value='';
@@ -1777,7 +1784,7 @@ $('#composer').addEventListener('submit',safe(async event => {
   }
 }));
 goal.oninput = () => {
-  $('#create').disabled = generating.has(current?.id) || !goal.value.trim();
+  $('#create').disabled = !!dictation || generating.has(current?.id) || !goal.value.trim();
   goal.style.height = 'auto';
   goal.style.height = goal.scrollHeight + 'px';
 };

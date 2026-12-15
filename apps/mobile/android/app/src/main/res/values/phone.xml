@@ -4,6 +4,7 @@
     <string name="phone_busy">手机正在处理其他操作，请稍后重试。</string>
     <string name="phone_permission">请在连接中允许访问，或在系统设置中恢复权限。</string>
     <string name="phone_unavailable">手机没有可处理此操作的应用。</string>
+    <string name="dictation_unavailable">系统听写不可用，请试试键盘上的麦克风。</string>
     <string name="phone_invalid">请检查输入的内容、日期和时间。</string>
     <string name="phone_foreground">请返回 Ulemi 后再试。</string>
     <string name="phone_no_calendar">请先在手机上启用可写入的个人日历。</string>

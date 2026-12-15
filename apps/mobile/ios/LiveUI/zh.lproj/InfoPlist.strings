@@ -1,7 +1,8 @@
 "NSFaceIDUsageDescription" = "开启后，打开或返回 Ulemi 时可用面容 ID 解锁。";
 "NSCameraUsageDescription" = "当你拍照或开始录像时，Ulemi 需要使用相机。";
 "NSPhotoLibraryUsageDescription" = "选取要添加到 Ulemi 应用的照片或视频。";
-"NSMicrophoneUsageDescription" = "当你录音或录像时，Ulemi 需要使用麦克风。";
+"NSMicrophoneUsageDescription" = "当你开始听写、录音或录像时，Ulemi 需要使用麦克风。";
+"NSSpeechRecognitionUsageDescription" = "将你的语音转成可编辑文字。若设备不支持本地识别，音频可能发送给 Apple 处理。";
 "NSBluetoothAlwaysUsageDescription" = "在设备与传感器中扫描附近的低功耗蓝牙设备。";
 "NSLocalNetworkUsageDescription" = "在你查找设备时，发现当前网络内广播 HTTP 或 MQTT 服务的设备。";
 "NSMotionUsageDescription" = "开始读取时显示运动、气压和相对高度数据。";

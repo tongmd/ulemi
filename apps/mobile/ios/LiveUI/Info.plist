@@ -28,7 +28,8 @@
 <key>NSFaceIDUsageDescription</key><string>Use Face ID to unlock Ulemi when you open the app or return to it.</string>
 <key>NSCameraUsageDescription</key><string>Use the camera when you take a photo or start camera capture in an Ulemi app.</string>
 <key>NSPhotoLibraryUsageDescription</key><string>Choose photos or videos when you attach them to an Ulemi app.</string>
-<key>NSMicrophoneUsageDescription</key><string>Use the microphone when you start audio or video recording in an Ulemi app.</string>
+<key>NSMicrophoneUsageDescription</key><string>Use the microphone when you start dictation or record audio or video in Ulemi.</string>
+<key>NSSpeechRecognitionUsageDescription</key><string>Turn your speech into editable text. If on-device recognition is unavailable, audio may be sent to Apple.</string>
 <key>NSBluetoothAlwaysUsageDescription</key><string>Find nearby Bluetooth LE devices when you start a scan in Devices &amp; sensors.</string>
 <key>NSLocalNetworkUsageDescription</key><string>Find devices advertising HTTP or MQTT services on your local network when you choose Find devices.</string>
 <key>NSBonjourServices</key><array><string>_http._tcp</string><string>_mqtt._tcp</string></array>

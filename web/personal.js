@@ -129,6 +129,11 @@ async function restoreWorkspace(){
       if(typeof id==='string' && /^[\w.-]{1,96}$/.test(id)) void askDesk('',id);
     }
   }
+  const linked=new URLSearchParams(location.search).get('login_link');
+  if(linked){
+    history.replaceState(null,'',location.pathname+location.hash);
+    return safe(loginMethods)(null,linked==='error'?tr('绑定未完成，请重试。','Linking was not completed. Please try again.'):null);
+  }
   if (new URLSearchParams(location.search).has('connected')) {
     const ok=new URLSearchParams(location.search).get('connected')!=='error';
     history.replaceState(null,'',location.pathname+location.hash);
@@ -220,6 +225,111 @@ async function phoneRequest(action,args={}){
   if(!result?.ok)throw new Error(result?.error||t('failed'));
   return result.data;
 }
+// Only the signed-in top document can initiate dictation. Never send a result.
+let dictation;
+function labelMic(mic,active=false){
+  mic.title=active?tr('停止听写','Stop dictation'):tr('语音输入','Voice input');
+  mic.setAttribute('aria-label',mic.title);
+  mic.setAttribute('aria-pressed',String(active));
+}
+function cancelDictation(){
+  const session=dictation;
+  if(!session)return;
+  session.cancel();
+  session.finish();
+}
+function wireMic(mic,input){
+  const Recognition=window.SpeechRecognition||window.webkitSpeechRecognition;
+  mic.hidden=!nativePhone&&!Recognition;
+  labelMic(mic);
+  mic.onclick=async event=>{
+    if(!event.isTrusted||input.disabled||document.hidden)return;
+    if(dictation){
+      if(dictation.mic===mic)dictation.stop();
+      return;
+    }
+    const dialog=mic.closest('dialog');
+    const valid=()=>input.isConnected && (!dialog||dialog.open);
+    const report=message=>{
+      if(!dialog) return notice(message,true);
+      const error=element('p','inline-error',message);
+      error.setAttribute('role','alert');
+      mic.closest('form').append(error);
+    };
+    if(dialog)mic.closest('form').querySelector('.inline-error')?.remove();
+    const lang=locale==='zh'?'zh-CN':'en-US';
+    const session={mic,stop(){},cancel(){},finish};
+    const submit=input.form.querySelector('[type=submit]');
+    const original=input.value, start=input.selectionStart, end=input.selectionEnd;
+    let timer;
+    function finish(){
+      if(dictation!==session)return;
+      clearTimeout(timer);
+      dictation=null;
+      labelMic(mic);
+      input.removeEventListener('input',cancelDictation);
+      if(input===goal)goal.oninput();
+      else submit.disabled=false;
+    }
+    dictation=session;
+    labelMic(mic,true);
+    submit.disabled=true;
+    input.addEventListener('input',cancelDictation);
+    try{
+      let text;
+      if(nativePhone){
+        if(iosPhone){
+          session.cancel=()=>void phoneRequest('dictate.cancel').catch(()=>{});
+          session.stop=()=>void phoneRequest('dictate.stop').catch(cancelDictation);
+        }
+        ({text}=await phoneRequest('dictate',{lang}));
+      }else{
+        const speech=new Recognition();
+        speech.lang=lang;
+        speech.interimResults=false;
+        speech.continuous=false;
+        text=await new Promise((resolve,reject)=>{
+          let transcript='';
+          speech.onresult=event=>{
+            transcript=Array.from(event.results,r=>r[0].transcript).join('');
+          };
+          speech.onerror=event=>{
+            if(event.error==='aborted')resolve('');
+            else reject(new Error(event.error==='not-allowed'||event.error==='service-not-allowed'?
+              tr('请在浏览器设置中允许使用麦克风。','Allow microphone access in your browser settings.'):
+              tr('没听清，请再试一次或使用键盘听写。','Try again or use keyboard dictation.')));
+          };
+          speech.onend=()=>resolve(transcript);
+          session.stop=()=>speech.stop();
+          session.cancel=()=>{speech.abort();resolve('');};
+          speech.start();
+          timer=setTimeout(()=>session.cancel(),65000);
+        });
+      }
+      if(dictation!==session || !valid() || !text?.trim() || input.disabled || input.value!==original)return;
+      finish();
+      if(original.length-end+start+text.length>input.maxLength)
+        return report(tr('文字太长，请分段听写。','Dictate a shorter passage.'));
+      input.setRangeText(text,start,end,'end');
+      input.dispatchEvent(new Event('input',{bubbles:true}));
+      input.focus({preventScroll:true});
+    }catch(error){
+      if(dictation===session && valid())report(error.message||t('failed'));
+    }finally{finish();}
+  };
+}
+window.addEventListener('pagehide',cancelDictation);
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden && !nativePhone)cancelDictation();
+});
+document.addEventListener('keydown',event=>{
+  if(event.key==='Escape' && dictation){
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    cancelDictation();
+  }
+},true);
+
 function boundId(){return deviceGrants.key?.slice(0,32);}
 const phoneScopes={
   'calendar.list':['calendar','查看近期日程','Read upcoming events'],
@@ -308,12 +418,100 @@ function titled(title){
   body.scrollTop=0;
   return body;
 }
+const methodsURL='/api/login-methods';
+const providerName=id=>id==='google'?'Google':'GitHub';
+const loginTitle=()=>tr('登录方式','Sign-in methods');
+async function authorizeAccount(endpoint,payload,mobile){
+  const {url}=await api(endpoint+'/authorize','POST',{...payload,mobile});
+  const target=new URL(url,location.origin);
+  if(target.origin!==location.origin||!/^\/auth\/link\/[a-f0-9]{64}$/.test(target.pathname))throw new Error(t('failed'));
+  if(mobile){
+    const {code}=await phoneRequest('linkAccount',{path:target.pathname});
+    if(!code)return false;
+    await api(endpoint+'/complete','POST',{code,ticket:target.pathname.split('/').pop()});
+    return true;
+  }
+  if(nativePhone)await phoneRequest(iosPhone?'openSafari':'openBrowser',{path:target.pathname});
+  else location.assign(target);
+  return false;
+}
+async function loginMethods(info,warning){
+  const body=titled(loginTitle());
+  const back=goConnections();
+  body.append(back);
+  info??=await api(methodsURL);
+  if(!back.isConnected)return;
+  if(!info.eligible)return connectionsDrawer();
+  if(warning)body.append(element('p','inline-error',warning));
+  const {pending,identities,providers}=info;
+  if(pending){
+    const decide=async confirmed=>{
+      try{await api(methodsURL+'/confirm','POST',{id:pending.id,confirmed});}
+      catch(e){
+        if(e.status===409)return loginMethods(null,tr('这个账号已在使用中，请换一个账号。','This account is already in use. Choose a different one.'));
+        if(e.status===410)return loginMethods(null,tr('确认已过期，请重新绑定。','Confirmation expired. Please start again.'));
+        throw e;
+      }
+      return loginMethods();
+    };
+    body.append(group(rowItem(providerName(pending.provider),pending.account)),
+      element('p','',tr('绑定后，此账号可登录你的邮箱工作区，访问其中的应用和数据。','This account will be able to sign in and access the apps and data in your email workspace.')),
+      actionsLine(actionButton(tr('确认绑定','Confirm link'),()=>decide(true),'primary'),
+        actionButton(tr('取消','Cancel'),()=>decide(false))));
+    return;
+  }
+  body.append(element('p','',tr('用以下任一账号登录，都能回到这个工作区。','Use any of these accounts to open this workspace.')));
+  const methods=group(rowItem(tr('邮箱和密码','Email and password')));
+  for(const entry of identities){
+    const label=providerName(entry.provider)+(entry.current?tr('（当前登录）',' (current)'):'');
+    methods.append(rowItem(label,entry.account,null,actionButton(tr('解绑','Unlink'),()=>verify(entry.provider,entry))));
+  }
+  body.append(methods);
+  if(providers.length)body.append(group(...providers.map(id=>rowItem(
+    tr('绑定 ','Link ')+providerName(id),'',()=>verify(id)))));
+  function verify(id,entry){
+    const title=(entry?tr('解绑 ','Unlink '):tr('绑定 ','Link '))+providerName(id);
+    const prompt=titled(title);
+    const password=element('input');
+    password.type='password';password.autocomplete='current-password';password.maxLength=256;
+    password.placeholder=tr('Ulemi 登录密码','Ulemi password');
+    password.setAttribute('aria-label',password.placeholder);
+    prompt.append(actionButton('‹ '+loginTitle(),()=>loginMethods()));
+    if(entry)prompt.append(group(rowItem(providerName(id),entry.account)));
+    if(entry?.current)prompt.append(element('p','',tr('解绑后，这台设备会退出登录。','Unlinking will sign you out on this device.')));
+    else if(!entry)prompt.append(element('p','',tr('先验证 Ulemi 密码，再选择要绑定的账号。','Verify your Ulemi password, then choose the account to link.')));
+    const next=actionButton(entry?tr('确认解绑','Unlink account'):tr('继续','Continue'),async()=>{
+      const value=password.value;
+      if(!value)return password.focus();
+      password.value='';
+      try{
+        if(entry){
+          await api(methodsURL+'/revoke','POST',{id:entry.id,password:value});
+          if(entry.current){
+            if(nativePhone)return phoneRequest('signOut');
+            return location.replace('/login');
+          }
+        }else if(!await authorizeAccount(methodsURL+'/'+id,{password:value},nativePhone))return;
+      }catch(e){
+        if(e.status===403)throw new Error(tr('Ulemi 密码不正确，请重试。','Incorrect Ulemi password. Try again.'));
+        if(e.status===429)throw new Error(tr('尝试次数过多，请稍后再试。','Too many attempts. Try again later.'));
+        throw e;
+      }
+      if(password.isConnected&&$('#drawer').open)await loginMethods();
+    },'primary');
+    password.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing){e.preventDefault();next.click();}};
+    prompt.append(password,next);
+    password.focus();
+  }
+}
+
 function goConnections(){return actionButton('‹ '+t('connections'),connectionsDrawer);}
 async function connectionsDrawer(){
   const body=titled('connections');
   const loading=element('p','',t('working'));body.append(loading);
-  const [services,servers,status,info]=await Promise.all([
-    api('/api/connections'),api('/api/mcp'),nativePhone?phoneRequest('status').catch(()=>null):null,api('/api/phone')
+  const [services,servers,status,info,methods]=await Promise.all([
+    api('/api/connections'),api('/api/mcp'),nativePhone?phoneRequest('status').catch(()=>null):null,api('/api/phone'),
+    api(methodsURL).catch(()=>null)
   ]).catch(e=>{loading.textContent=e.message;return [];});
   if(!info||!loading.isConnected)return;
   loading.remove();loadDevice(info);
@@ -335,6 +533,7 @@ async function connectionsDrawer(){
       rowItem(tr('图片工具','Image tools'),'',()=>phoneRequest('images')));
     body.append(local);
   }
+  if(methods?.eligible)body.append(group(rowItem(loginTitle(),tr('绑定或解绑账号','Link or unlink accounts'),()=>loginMethods(methods))));
   const others=info.devices.filter(d=>d.id!==boundId());
   if (others.length){
     const phones=group();
@@ -392,16 +591,8 @@ function serviceDetail(r,external,nativeLink){
       body.append(element('p','',r.oauth==='github'?tr('GitHub 会请求仓库读写权限。发布内容需要单独确认。','GitHub requests repository access. Publishing requires separate confirmation.'):
         tr('在 Google 核对当前服务需要的权限。','Review permissions for this service with Google.')));
       body.append(actionButton(tr('登录并连接','Sign in to connect'),async()=>{
-        const {url}=await api(endpoint+'/authorize','POST',{expected:'',mobile:!!nativeLink});
-        const target=new URL(url,location.origin);
-        if(target.origin!==location.origin||!/^\/auth\/link\/[a-f0-9]{64}$/.test(target.pathname))throw new Error(t('failed'));
-        if(nativeLink){
-          const {code}=await phoneRequest('linkAccount',{path:target.pathname});
-          if(!code)return;
-          await api(endpoint+'/complete','POST',{code,ticket:target.pathname.split('/').pop()});
-          if(body.isConnected && $('#drawer').open)await connectionsDrawer();
-        }else if(nativePhone)await phoneRequest(iosPhone?'openSafari':'openBrowser',{path:target.pathname});
-        else location.assign(target);
+        if(await authorizeAccount(endpoint,{expected:''},!!nativeLink) && body.isConnected && $('#drawer').open)
+          await connectionsDrawer();
       },'primary'));
     }
     if(r.available?.length)body.append(group(...r.available.map(account=>rowItem(account,tr('使用此账号','Use this account'),()=>update({account,expected:''})))));

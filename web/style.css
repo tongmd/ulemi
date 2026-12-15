@@ -2319,6 +2319,138 @@ body.in-app.expanded #expand .ic-restore {
   text-overflow: ellipsis;
 }
 
+/* Warm minimal voice dictation button (composer & cloned gallery-new action) */
+[data-dictate] {
+  position: relative;
+  isolation: isolate;
+  width: 38px;
+  height: 38px;
+  min-height: 38px;
+  padding: 0;
+  flex: none;
+  border-radius: 50%;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 0.16s var(--ease), border-color 0.16s var(--ease), color 0.16s var(--ease), transform 0.14s var(--ease), box-shadow 0.16s var(--ease);
+}
+
+[data-dictate].hidden {
+  display: none !important;
+}
+
+[data-dictate] svg {
+  display: block;
+  flex: none;
+  width: 18px;
+  height: 18px;
+}
+
+[data-dictate] .ic-stop {
+  display: none;
+}
+
+[data-dictate]:hover:not(:disabled) {
+  background: var(--bg-surface-soft);
+  color: var(--ink-primary);
+}
+
+[data-dictate]:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+[data-dictate]:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+
+[data-dictate][aria-pressed="true"] {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #FFFFFF;
+  box-shadow: 0 2px 8px rgba(182, 72, 56, 0.26);
+}
+
+[data-dictate][aria-pressed="true"] .ic-mic {
+  display: none;
+}
+
+[data-dictate][aria-pressed="true"] .ic-stop {
+  display: block;
+}
+
+[data-dictate][aria-pressed="true"]::before {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: 50%;
+  background: rgba(182, 72, 56, 0.24);
+  pointer-events: none;
+  z-index: -1;
+  animation: dictate-pulse 1.6s var(--ease) infinite;
+}
+
+[data-dictate][aria-pressed="true"]:hover:not(:disabled) {
+  background: #9E3B2D;
+  border-color: #9E3B2D;
+  color: #FFFFFF;
+}
+
+[data-dictate][aria-pressed="true"]:disabled {
+  background: var(--bg-danger-soft);
+  border-color: rgba(182, 72, 56, 0.24);
+  color: var(--danger);
+  box-shadow: none;
+  opacity: 0.72;
+}
+
+[data-dictate][aria-pressed="true"]:disabled::before {
+  animation: none;
+  opacity: 0;
+}
+
+@keyframes dictate-pulse {
+  0% {
+    opacity: 0.72;
+    transform: scale(1);
+  }
+  70%, 100% {
+    opacity: 0;
+    transform: scale(1.32);
+  }
+}
+
+.composer:has([data-dictate][aria-pressed="true"]) .composer-main {
+  border-color: rgba(182, 72, 56, 0.36);
+  box-shadow: 0 6px 22px rgba(182, 72, 56, 0.09);
+}
+
+#drawer-body .actions [data-dictate] {
+  width: 42px;
+  height: 42px;
+  min-height: 42px;
+}
+
+#drawer-body .actions [data-dictate]:not([aria-pressed="true"]) {
+  background: var(--bg-surface);
+  border-color: var(--border-subtle);
+  box-shadow: var(--shadow-xs);
+}
+
+#drawer-body .actions [data-dictate]:not([aria-pressed="true"]):hover:not(:disabled) {
+  background: var(--bg-surface-soft);
+  border-color: var(--border-medium);
+  color: var(--ink-primary);
+}
+
+#drawer #drawer-body form.gallery-new:has([data-dictate][aria-pressed="true"]) textarea {
+  border-color: rgba(182, 72, 56, 0.36);
+  box-shadow: 0 0 0 3px rgba(182, 72, 56, 0.10);
+}
+
 /* Up-arrow send button preserving accessible JS textContent */
 #create {
   position: relative;
@@ -3359,6 +3491,63 @@ dialog#drawer::backdrop {
   }
 }
 
+/* Mobile touch hit area for dictation toggle */
+@media (max-width: 760px), (pointer: coarse) {
+  [data-dictate]::after {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: max(100%, 44px);
+    height: max(100%, 44px);
+    transform: translate(-50%, -50%);
+  }
+
+  #drawer-body .actions [data-dictate] {
+    width: 44px;
+    height: 44px;
+    min-height: 44px;
+  }
+}
+
+/* Standard & compact mobile phones (<= 440px) */
+@media (max-width: 440px) {
+  .composer-main {
+    gap: 6px;
+  }
+
+  body.in-app .composer-main {
+    gap: 5px;
+  }
+
+  .composer-main [data-dictate] {
+    width: 36px;
+    height: 36px;
+    min-height: 36px;
+    margin-bottom: 1px;
+  }
+
+  body.in-app .composer-main #mode {
+    padding: 0 9px;
+  }
+
+  #drawer #drawer-body form.gallery-new .actions:has([data-dictate]:not(.hidden):not([hidden])) {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  #drawer #drawer-body form.gallery-new .actions:has([data-dictate]:not(.hidden):not([hidden])) > .primary,
+  #drawer #drawer-body form.gallery-new .actions:has([data-dictate]:not(.hidden):not([hidden])) > .quiet {
+    flex: 1 1 0;
+    min-width: 0;
+    width: auto;
+    min-height: 44px;
+    padding: 0 12px;
+  }
+}
+
 /* Narrow phones <= 360px */
 @media (max-width: 360px) {
   .top {
@@ -3371,19 +3560,42 @@ dialog#drawer::backdrop {
     padding-right: 10px;
   }
 
-  .composer {
+  .composer,
+  body.in-app .composer {
     padding-left: 10px;
     padding-right: 10px;
   }
 
-  .composer-main {
-    gap: 5px;
+  .composer-main,
+  body.in-app .composer-main {
+    gap: 4px;
     padding: 4px 5px;
   }
 
-  .composer-main #mode {
+  #goal {
+    min-height: 34px;
+    padding: 6px 4px;
+  }
+
+  .composer-plus,
+  .composer-main [data-dictate],
+  #create {
+    width: 34px;
+    height: 34px;
+    min-height: 34px;
+    margin-bottom: 0;
+  }
+
+  .composer-main [data-dictate] svg {
+    width: 17px;
+    height: 17px;
+  }
+
+  .composer-main #mode,
+  body.in-app .composer-main #mode {
     padding: 0 8px;
     font-size: 11.5px;
+    margin-bottom: 2px;
   }
 
   .hub-bar,
@@ -3500,10 +3712,12 @@ dialog#drawer::backdrop {
   }
 
   .composer-plus,
+  .composer-main [data-dictate],
   #create {
     width: 34px;
     height: 34px;
     min-height: 34px;
+    margin-bottom: 0;
   }
 
   .composer-main #mode {
@@ -3516,5 +3730,11 @@ dialog#drawer::backdrop {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+  }
+
+  [data-dictate][aria-pressed="true"]::before {
+    animation: none;
+    opacity: 1;
+    transform: scale(1.18);
   }
 }
