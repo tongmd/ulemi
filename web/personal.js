@@ -11,7 +11,7 @@ const timeZone=()=>Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 const tr=(cn,en)=>bilingual(cn,en);
 const cloudPhone=(op,values)=>api('/api/phone','POST',{op,...values});
 let deviceInfo={devices:[],drafts:[]}, deviceGrants={}, recentApps=[], taskRows=[], pendingTools=[];
-let snapshotNumber=0;
+let snapshotNumber=0,deviceSnapshot;
 const storageKey=kind=>'ulemi.'+kind+'.'+phoneSpace;
 function storedValue(kind,defaultValue) {
   try {return JSON.parse(localStorage.getItem(storageKey(kind))) ?? defaultValue;}
@@ -113,9 +113,9 @@ function loadDevice(info){
 async function taskSnapshot(){
   const seq=++snapshotNumber;
   try{
-    const [desk,schedules,info]=await Promise.all([api('/api/desk'),api('/api/schedules'),api('/api/phone')]);
-    if(seq!==snapshotNumber)return;
-    if (!loadDevice(info)) return;
+    deviceSnapshot=api('/api/phone').then(info=>seq===snapshotNumber && loadDevice(info));
+    const [desk,schedules,loaded]=await Promise.all([api('/api/desk'),api('/api/schedules'),deviceSnapshot]);
+    if(seq!==snapshotNumber||!loaded)return;
     pendingTools=desk.filter(row=>row.intent==='confirm_tool');
     taskRows=schedules;
     taskBadge();
@@ -191,7 +191,7 @@ function quickActions(){
   const body=drawer('more');
   if(!current)body.append(libraryStart());
   if(nativePhone)body.append(group(
-    rowItem(tr('查日程','Check calendar'),'',()=>{showHome();return personalMessage(tr('查看今天的日程','Show my calendar today'));}),
+    rowItem(tr('查日程','Check calendar'),'',()=>{if(!current)showHome();return calendarToday(tr('查看今天的日程','Show my calendar today'));}),
     rowItem(tr('添加日程','Add event'),'',()=>eventEditor('calendar.add')),
     rowItem(tr('写短信','Write a text'),'',()=>smsEditor()),
     rowItem(tr('查找联系人','Find a contact'),'',()=>contactEditor()),
@@ -211,6 +211,7 @@ function appResult(row){
   return card;
 }
 function localTurn(prompt){
+  if(current)return scopedCard(nativePhone?tr('手机日历','Phone calendar'):tr('发送到手机','Send to phone'));
   const turn=element('article','desk-turn');
   turn.dataset.local='true';
   const card=element('section','personal-card');
@@ -388,17 +389,35 @@ function welcomePhone(){
   box.append(actionsLine(connect,button(tr('暂时跳过','Skip for now'),'quiet',()=>{$('#drawer').close();})));
   body.append(box);
 }
+// App views may be reused after navigation. A pending phone operation belongs
+// to the initiating visit and, when present, its open top-level dialog.
+function phoneView(card){
+  const owner=current,seq=loadSequence,hash=location.hash,dialog=card?.closest('dialog');
+  return ()=>owner===current && hash===location.hash && (!owner || seq===loadSequence) &&
+    (!card || (card.isConnected && (!dialog || dialog.open)));
+}
+// A home-screen shortcut can become interactive before the account's
+// remembered grants arrive. Reuse that request without waiting for chat history.
+async function scopeStatus(){
+  if(!phoneSpace && deviceSnapshot)await deviceSnapshot.catch(()=>false);
+  return phoneRequest('status');
+}
 // A one-use approval belongs to this closure. Persistent approval is checked
 // against OS status again before each invocation and is scoped to this account.
 async function useScope(action,card,work){
   const [kind,cn,en]=phoneScopes[action];
+  const active=phoneView(card);
   const run=async remember=>{
     const status=await phoneRequest('status');
+    if(!active())return;
     if(!allowed(action,status))throw new Error(tr('还未取得系统权限。请在手机设置中允许后再试。','Allow access in Settings before trying again.'));
-    if(remember){ if(!deviceGrants.key)await bindPhone(); rememberScope(action,true); }
+    if(remember && !deviceGrants.key)await bindPhone();
+    if(!active())return;
+    if(remember)rememberScope(action,true);
     await work();
   };
-  const status=await phoneRequest('status');
+  const status=await scopeStatus();
+  if(!active())return;
   if(deviceGrants[action] && allowed(action,status))return run(false);
   card.replaceChildren(element('h3','',tr(cn,en)),element('p','',tr('仅限本机，可在连接中撤销。','On this device only. Revoke in Connections.')));
   if((action==='reminder' && iosPhone && status.reminderPermission==='denied') || status[kind]==='denied' || status[kind]==='unavailable'){
@@ -878,7 +897,7 @@ function eventEditor(action,initial='',at,minutes=30,resume,backLabel=tr('返回
       await useScope(action,card,async()=>{
         if(!card.isConnected||!$('#drawer').open)return;
         if(back)back.disabled=true;
-        try{await saveAppointment(action,payload);}
+        try{await saveAppointment(action,payload,card);}
         finally{if(back)back.disabled=false;}
         if(!card.isConnected||!$('#drawer').open)return;
         if(resume)return resume(payload);
@@ -895,18 +914,20 @@ function eventEditor(action,initial='',at,minutes=30,resume,backLabel=tr('返回
   if(back)body.append(back);
 }
 async function calendarToday(prompt,day=0,days=1){
-  const card=localTurn(prompt);
+  const card=localTurn(prompt),active=phoneView(card);
+  card.textContent=t('working');
   const start=new Date();start.setHours(0,0,0,0);start.setDate(start.getDate()+day);
   const end=new Date(start);end.setDate(end.getDate()+days);
   await useScope('calendar.list',card,async()=>{
     const events=await phoneRequest('calendar.list',{start:start.toISOString(),end:end.toISOString()});
+    if(!active())return;
     card.replaceChildren(element('h3','',start.toLocaleDateString(locale,{month:'short',day:'numeric',weekday:'short'})));
     if(!events.length)card.append(element('p','',tr('这段时间没有安排。','No events during this time.')));
     else card.append(group(...events.map(e=>rowItem(e.title,[new Date(e.start).toLocaleString(locale,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}),e.location].filter(Boolean).join('  '),
       e.location?()=>mapEditor(e.location):null))));
     card.append(actionsLine(actionButton(tr('添加日程','Add event'),()=>eventEditor('calendar.add','',new Date(start.getTime()+10*3600000))),
       actionButton(tr('写短信','Write a text'),()=>smsEditor())));
-    turns.scrollTop=turns.scrollHeight;
+    if(!current)turns.scrollTop=turns.scrollHeight;
   }).catch(e=>{card.textContent=e.message;});
 }
 function mapEditor(initial=''){
@@ -965,7 +986,7 @@ async function smsEditor(phone='',message='',name='',plan){
     plan.auto=false;
     if(auto){
       state.textContent=t('working');
-      await savePlan(plan);
+      await savePlan(plan,state);
       if(!state.isConnected||!$('#drawer').open)return;
       state.textContent=plan.summary;
     }
@@ -997,9 +1018,11 @@ async function smsEditor(phone='',message='',name='',plan){
 // The native receipt ledger survives a reload. Key retries by the normalized
 // local event, never by the prompt, the recipient's number or a random turn.
 const appointmentWrites=new Map();
-async function saveAppointment(action,event){
+async function saveAppointment(action,event,card){
+  const active=phoneView(card);
   const fields=[phoneSpace,action,event.title,event.start,event.end,event.location||''];
   const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(fields)));
+  if(!active())throw new Error(t('canceled'));
   const key=Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join('');
   if(appointmentWrites.has(key))return appointmentWrites.get(key);
   const write=phoneRequest(action,{...event,requestId:key}).then(receipt=>{
@@ -1013,15 +1036,17 @@ function markSaved(plan,event){
   plan.saved=true;
   plan.summary=tr('已加入日历 ','Event saved ')+event.title+' '+new Date(event.start).toLocaleString(locale);
 }
-async function savePlan(plan){
+async function savePlan(plan,card){
+  const active=phoneView(card);
   const event={title:plan.title,start:plan.start.toISOString(),end:new Date(+plan.start+plan.minutes*60000).toISOString()};
   try{
     const state=await phoneRequest('status');
+    if(!active())return;
     if(!deviceGrants['calendar.add']||!allowed('calendar.add',state)){
       plan.summary=tr('尚未写入日历，可手动核对。','Not added to Calendar. Review the event to continue.');
       return;
     }
-    await saveAppointment('calendar.add',event);
+    await saveAppointment('calendar.add',event,card);
     markSaved(plan,event);
   }catch(e){plan.summary=e.message;}
 }
@@ -1089,7 +1114,7 @@ function calendarCommand(prompt,instruction){
   if(/[，,。.;；!！…—]/.test(clause))return false;
   return /^(?:添加|加入|加到|加个|新增|新建|创建|安排一).{0,35}(?:日历|日程|会议)|^(?:日历|日程)(?:里|上)?(?:添加|新建|新增)|^(?:add|create|schedule)\b.*\b(?:event|meeting|calendar|appointment)\b/i.test(clause);
 }
-async function meetingPlan(text,who,add){
+async function meetingPlan(text,who,add,active){
   const date=phoneDay(text),at=parseHour(text);
   const length=text.match(/(\d{1,3}|[一二两三四五六七八九十]{1,3})[\s-]*(分钟|小时|mins?\b|minutes?\b|hours?\b)/i);
   const minutes=length?clockNumber(length[1])*(/小时|hour/i.test(length[2])?60:1):30;
@@ -1103,7 +1128,8 @@ async function meetingPlan(text,who,add){
   if(!at)end.setHours(to,0,0,0);
   const title=who?tr('和'+who+'见面','Meet with '+who):eventTitle(text,date?.match,at?.match,length?.[0]);
   const plan={title,start,minutes};
-  const status=await phoneRequest('status').catch(()=>null);
+  const status=await scopeStatus().catch(()=>null);
+  if(!active())return;
   const explicit=date&&at?.clear&&start>Date.now()&&title&&minutes>0&&minutes<=480&&
     !phoneDay(text.replace(date.match,''))&&!parseHour(text.replace(at.match,''))&&
     !/每|或|大约|左右|不要|先别|能否|吗|[?？]|至|到\s*[一二两三四五六七八九十\d]|[-~]\s*\d|[“”「」]|重复|下下|每隔|暂时|\b(?:or|every|until|around|instead|to \d)\b/i.test(text);
@@ -1160,23 +1186,28 @@ function textCommand(text){
   return {who,body,meeting:meeting&&!recipient?before:''};
 }
 async function personalMessage(prompt){
+  const owner=current,active=phoneView();
+  if(!owner && location.hash.startsWith('#app/'))throw new Error(t('working'));
+  const answer=()=>{
+    if(active())return owner?ask(prompt,undefined,undefined,true):askDesk(prompt);
+  };
   const text=prompt.replace(/^(?:(?:请|帮我|麻烦你?|给我(?=做|开发|创建|制作|设计|查|建)|please\b|can you\b|could you\b)\s*)+/i,'');
   const sms=textCommand(text);
   // A question about the connection itself must not open a calendar,
   // contact picker or permission sheet. Keep quoted SMS content local.
   if(!sms&&(/授权|权限|连接|接入|绑定|连上|能用吗|能不能用|能访问|能读取|开通|可用吗|组件|插件|\b(?:permissions?|access|authori[sz]\w*|connect\w*|linked|integrations?|plugins?|available)\b/i.test(text)||
-    /(?:google|谷歌|gmail|outlook|飞书|notion|github|linear|\bmcp\b)/i.test(text)&&/日程|日历|通讯录|联系人|提醒|\b(?:calendar|contacts?|reminders?)\b/i.test(text)))return askDesk(prompt);
+    /(?:google|谷歌|gmail|outlook|飞书|notion|github|linear|\bmcp\b)/i.test(text)&&/日程|日历|通讯录|联系人|提醒|\b(?:calendar|contacts?|reminders?)\b/i.test(text)))return answer();
   const building=/^(?:(?:我想|我要|想要|需要|帮忙|给我)\s*)?(?:做|制作|生成|开发|建|设计|创建|写|新建|搭建|编写|build\b|make\b|create\b|design\b|develop\b|write\b|i (?:want|need)\b).{0,100}(?:应用|小程序|工具|软件|网页|网站|\b(?:app|website|tool|widget)\b)/i.test(text);
   if(/^(?:怎么|如何|为什么|有哪些|问|讲讲|介绍|说明|教我|解释|不要|别|假设|如果|what (?!is on)|why |how |explain |tell me about|do you|is it)/i.test(text)||
-     (building&&(!sms||!sms.body))||(!sms&&/怎么|如何|建议|原理|教程|合适吗|适合吗|有什么技巧|有什么好处|要不要|是否应该/.test(text)))return askDesk(prompt);
+     (building&&(!sms||!sms.body))||(!sms&&/怎么|如何|建议|原理|教程|合适吗|适合吗|有什么技巧|有什么好处|要不要|是否应该/.test(text)))return answer();
   const at=parseHour(text);
   const watch=!sms&&/(论文|paper|arxiv)/i.test(text)&&/每天|每日|定期|每早|daily|every (morning|day)/i.test(text)&&
     /追踪|跟踪|搜|查|检索|推送|推荐|订阅|track|search|find|monitor|send/i.test(text)&&!/暂停|停止|取消|别再|关闭|stop|cancel|pause/i.test(text);
-  if(watch){
+  if(!owner&&watch){
     const topic=text.replace(at?.match||'','').replace(/每天|每日|定期|每早|上午|早上|下午|晚上|帮我|请|搜索|追踪|跟踪|检索|查询|查找|查|最新|新?论文|有关|相关|关于|推送|推荐|订阅|看看|有没有|[，。？,?]|(?:daily|every (morning|day)|find|papers? on|track|new papers?|about)\b/gi,'').replace(/的$/,'').trim();
     return watchEditor(topic,at?.hour,at?.minute);
   }
-  if(/^(?:打开唱片小屋|放首歌|播放音乐|听歌|play music)[。.!！]?$/i.test(text))return generate({demo:'sound-shelf'});
+  if(!owner&&/^(?:打开唱片小屋|放首歌|播放音乐|听歌|play music)[。.!！]?$/i.test(text))return generate({demo:'sound-shelf'});
   const people=text.match(/^(?:(?:查找|搜索|找|查)(?:一下)?(?:联系人|通讯录)|(?:find|search(?: for)?) (?:a )?contact(?: named)?\b)[：:\s]*/i);
   const maps=text.match(/^(?:用地图查|打开地图|导航到|open maps|navigate to)[：:\s]*/i);
   const transfer=/^(?:发送到手机|传到手机|send to phone)/i.test(text);
@@ -1195,9 +1226,10 @@ async function personalMessage(prompt){
     for(const d of devices)card.append(actionButton(d.platform+' '+d.id.slice(-4),()=>handoff(d,prompt.replace(/^(?:发送到手机|传到手机|send to phone)[：:，,\s]*/i,'')),'primary'));
     return;
   }
-  if(!nativePhone)return askDesk(prompt);
+  if(!nativePhone)return answer();
   if(sms){
-    const plan=sms.meeting?await meetingPlan(sms.meeting,sms.who,add):null;
+    const plan=sms.meeting?await meetingPlan(sms.meeting,sms.who,add,active):null;
+    if(!active())return;
     const message=sms.body||plan?.draft||'';
     if(sms.who&&!/^\+?[\d ()-]+$/.test(sms.who))return contactEditor(sms.who,message,plan);
     return smsEditor(sms.who,message,'',plan);
@@ -1205,11 +1237,14 @@ async function personalMessage(prompt){
   if(people)return contactEditor(text.slice(people[0].length).trim());
   if(maps)return mapEditor(text.slice(maps[0].length).trim());
   if(reminder||add){
-    const plan=await meetingPlan(text.replace(/(?:帮我|请)?提醒我|^remind me\b/i,''),'',add&&!reminder);
+    const plan=await meetingPlan(text.replace(/(?:帮我|请)?提醒我|^remind me\b/i,''),'',add&&!reminder,active);
+    if(!active())return;
     if(plan.auto){
       const card=localTurn(prompt);
-      await savePlan(plan);
-      card.append(element('p','',plan.summary));
+      card.textContent=t('working');
+      await savePlan(plan,card);
+      if(!active())return;
+      card.replaceChildren(element('p','',plan.summary));
       if(!plan.saved)card.append(actionButton(tr('核对日程','Review event'),()=>eventEditor('calendar.add',plan.title,plan.start,plan.minutes)));
       return;
     }
@@ -1217,7 +1252,7 @@ async function personalMessage(prompt){
   }
   if(list)return calendarToday(prompt,phoneDay(text)?.day||0,/一周|七天|week/i.test(text)?7:1);
   if(/^分享[：:]/.test(text))return phoneRequest('share',{text:text.slice(3)});
-  return askDesk(prompt);
+  return answer();
 }
 async function reviseTravelDay(app,index,dayText,instruction){
   await flush(app.id);

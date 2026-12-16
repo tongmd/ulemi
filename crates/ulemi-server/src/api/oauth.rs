@@ -148,7 +148,7 @@ pub(super) fn begin_identity(name: &str, origin: &str, state: &str, verifier: &s
     Ok(format!("{url}&prompt=select_account"))
 }
 
-async fn read(mut response: reqwest::Response) -> Api<Value> {
+async fn read(response: reqwest::Response) -> Api<Value> {
     if !response.status().is_success() {
         return Err(if response.status().is_client_error() {
             denied()
@@ -156,6 +156,14 @@ async fn read(mut response: reqwest::Response) -> Api<Value> {
             unavailable()
         });
     }
+    let value = json_body(response).await?;
+    if value.get("error").is_some() {
+        return Err(denied());
+    }
+    Ok(value)
+}
+
+async fn json_body(mut response: reqwest::Response) -> Api<Value> {
     let mut data = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
         if data.len() + chunk.len() > 65_536 {
@@ -163,11 +171,7 @@ async fn read(mut response: reqwest::Response) -> Api<Value> {
         }
         data.extend_from_slice(&chunk);
     }
-    let value: Value = serde_json::from_slice(&data).map_err(|_| unavailable())?;
-    if value.get("error").is_some() {
-        return Err(denied());
-    }
-    Ok(value)
+    serde_json::from_slice(&data).map_err(|_| unavailable())
 }
 
 static SLOTS: Semaphore = Semaphore::const_new(12);
@@ -410,7 +414,9 @@ pub(super) async fn finish_link(
     })
 }
 
-pub(super) async fn renew(service: &str, old: &Value) -> Api<Value> {
+// None is reserved for a definitive rejection of this Google refresh grant.
+// Provider outages, malformed responses and client configuration errors leave it intact.
+pub(super) async fn renew(service: &str, old: &Value) -> Api<Option<Value>> {
     let provider = provider(for_service(service).ok_or_else(denied)?)?;
     let (id, secret) = provider.credentials(ClientRole::Connection)?;
     let refresh = old["refresh"].as_str().ok_or_else(denied)?;
@@ -429,8 +435,20 @@ pub(super) async fn renew(service: &str, old: &Value) -> Api<Value> {
         .send()
         .await
         .map_err(|_| unavailable())?;
+    if provider.name == "google"
+        && matches!(
+            response.status(),
+            StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED
+        )
+    {
+        return if json_body(response).await?["error"] == "invalid_grant" {
+            Ok(None)
+        } else {
+            Err(unavailable())
+        };
+    }
     let token = read(response).await?;
-    credential(service, &token, Some(old))
+    credential(service, &token, Some(old)).map(Some)
 }
 
 #[cfg(test)]

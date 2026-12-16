@@ -490,3 +490,50 @@ test('regional language follows the device unless the user picks a language', {t
     await tab.close();
   }
 });
+
+test('app controls and composer use the current workspace without tool declarations', {timeout: 30000}, async t => {
+  const origin = await start(t, 'http://127.0.0.1:1');
+  const browser = await chromium.launch().catch(() => chromium.launch({channel: 'chrome'}));
+  t.after(() => browser.close());
+  const page = await browser.newPage({baseURL:origin, locale:'zh-CN', isMobile:true, hasTouch:true, viewport:{width:375,height:780}});
+  page.setDefaultTimeout(6000);
+  await page.goto(origin);
+  const {app_id,job_id} = await (await page.request.post('/api/apps', {
+    data:{request_id:'app-controls',demo:'sound-shelf'}
+  })).json();
+  for (let i=0; i<100; i++) {
+    const job=await (await page.request.get('/api/jobs/'+job_id)).json();
+    if (job.status==='done') break;
+    assert.notEqual(job.status,'failed');
+    await delay(50);
+  }
+  const reads=[];
+  page.on('request',r=>{
+    if (r.url()===origin+'/api/apps/'+app_id+'/tools') reads.push(r.postDataJSON());
+  });
+  await page.goto(origin+'/#app/'+app_id);
+  const frame=page.frameLocator('#canvas iframe');
+  await frame.locator('body').evaluate(body=>{
+    const button=document.createElement('button');
+    button.id='read-drive';
+    button.textContent='Drive';
+    button.onclick=async()=>{
+      try {await window.ulemi.tool('drive_presentations');}
+      catch {button.textContent='retry';}
+    };
+    body.replaceChildren(button);
+    button.click();
+  });
+  await frame.getByRole('button',{name:'retry'}).waitFor();
+  assert.deepEqual(reads,[]);
+  await frame.locator('#read-drive').tap();
+  await page.locator('#drawer .connection-card[data-target="drive"]').waitFor();
+  assert.deepEqual(reads,[{name:'drive_presentations',args:{},version:1}]);
+  await page.evaluate(()=>document.querySelector('#drawer').close());
+  const request=page.waitForRequest(r=>r.url()===origin+'/api/desk'&&r.method()==='POST');
+  await page.fill('#goal','查看连接状态');
+  await page.tap('#create');
+  assert.deepEqual((await request).postDataJSON().focus,{id:app_id,version:1});
+  await page.locator('#reply .connection-card[data-target="all"] .connection-line').first().waitFor();
+  assert.equal(await page.locator('#desk-turns .connection-card').count(),0);
+});

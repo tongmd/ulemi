@@ -40,7 +40,7 @@ Ulemi 是一个 Rust 个人智能体工作区。你可以直接问问题、交�
 
 在左上角菜单打开“连接”，按服务选择账号，确认后再提问。选择“断开”可停止后续访问。账号工具默认关闭。GitHub 可查仓库、议题、拉取请求、提交和工作流。Google 可查云端硬盘、文档、表格、幻灯片、日历、任务、邮件、联系人和 Chat。服务可用性取决于授权范围及对应 API 是否启用。
 
-第一次执行写入时核对目标账号和参数。部分操作可选“仅这次”或“始终允许”。后者限于该账号、连接、操作和目标，可在连接详情中撤销。公开发布仍逐次确认。小应用的固定动作可单独授权，换版本后重新核对。确认在 15 分钟内有效，同一提案最多执行一次。超时后先到对应服务核实。应用内只开放已连接且列入应用权限的读取操作，必须由用户在输入框直接发起。
+第一次执行写入时核对目标账号和参数。部分操作可选“仅这次”或“始终允许”。后者限于该账号、连接、操作和目标，可在连接详情中撤销。公开发布仍逐次确认。小应用的固定动作可单独授权，换版本后重新核对。确认在 15 分钟内有效，同一提案最多执行一次。超时后先到对应服务核实。应用和主聊天共用工作区连接。应用内输入框可以直接调用主聊天的工具。点击应用按钮也可以读取已授权的服务，缺少连接时会出现授权卡片。
 
 仅在自己的工作区开启个人连接。拥有原工作区密码的人都可以访问服务器上可选的账号。新注册账号无法使用主机的私人连接、记忆或自定义 MCP 服务。用服务器的运行用户执行 `gh auth login` 和 `gog auth add 账号` 后，在服务启动环境设置 `ULEMI_CONNECTIONS=1`，并确保 `PATH` 能找到所用命令。密钥留在服务器上。查询结果会发给模型，答复会保存在工作区。
 
@@ -107,7 +107,7 @@ cargo build --locked --release --bin ulemi
 
 | 请求 | 用途 |
 | --- | --- |
-| `POST /api/desk` | 传入 `request_id`、`prompt`，追问可附 `parent_id` |
+| `POST /api/desk` | 传入 `request_id`、`prompt`，追问可附 `parent_id`，应用内对话附 `focus: {id, version}` |
 | `GET /api/desk` | 最近 150 个回答。追加 `/{id}` 可查任务状态 |
 | `POST /api/desk/{id}/confirm` | 传入布尔值 `confirmed`，确认或取消写入提案 |
 | `GET /api/connections` | 查看账号和工具。向 `/{id}` 发送 PUT，传入新 `account` 和旧 `expected` |
@@ -129,6 +129,7 @@ cargo build --locked --release --bin ulemi
 | `POST /api/apps/{id}/revise` | 提交 `request_id`、`expected_version` 和修改指令 `prompt`，也可用 RFC 6902 格式的 `patch` 代替指令 |
 | `GET /api/jobs/{id}/events` | 用创建或修改任务返回的任务 ID 订阅进度 |
 | `POST /api/apps/{id}/ai` | 让智能体操作当前应用 |
+| `POST /api/apps/{id}/tools` | 前台应用通过 `window.ulemi.tool(name, args)` 读取服务，请求包含 `version`、`name` 和 `args`。需要确认的操作可用 `window.ulemi.request(prompt)` 填入对话框 |
 | `POST /api/apps/{id}/runs` | 提交后台任务，传 `prompt` 或动作名 `action`、`context`、`request_id` 和 `expected_version` |
 | `GET /api/runs/events` | 订阅工作区各应用的运行快照与进度 |
 | `GET /api/apps/{id}/runs/{run}` | 查询回执。向同一路径追加 `/stop` 发起 POST 可停止任务 |
@@ -149,7 +150,7 @@ cargo build --locked --release --bin ulemi
 - `list_notes`、`read_note` 和 `save_note` 列出、读取或保存当前应用的笔记。单次最多列出 100 条。
 - `fetch_page` 只读取你在本轮指令中提供的公开网页。它不跟随重定向，单次最多读取 256 KiB。
 
-应用的 `agent.instructions` 指定工作范围，`agent.tools` 限定可用工具。`actions` 中的每个动作包含 `id`、`label` 和最多 12 个步骤。以下片段适用于有 `items` 清单的 A2UI 应用。
+`agent.instructions` 和 `agent.tools` 描述应用本地动作的工作范围与工具。工作区的连接授权由个人助手统一管理。`actions` 中的每个动作包含 `id`、`label` 和最多 12 个步骤。以下片段适用于有 `items` 清单的 A2UI 应用。
 
 ```json
 {

@@ -132,6 +132,9 @@ pub(super) fn valid(state: &State, proposal: &Value, automatic: bool) -> bool {
 }
 
 pub(super) fn current(db: &ulemi_store::StoreSnapshot, proposal: &Value, automatic: bool) -> bool {
+    if !desk_tools::current_focus(db, proposal) {
+        return false;
+    }
     let Some(id) = proposal["permission_id"].as_str() else {
         return !automatic;
     };
@@ -155,6 +158,9 @@ pub(super) async fn record(state: &State, row: &Value, connection_key: String) -
     for _ in 0..8 {
         let (connection, old) = {
             let db = state.store.snapshot();
+            if !desk_tools::current_focus(&db, row) {
+                return false;
+            }
             let Some(c) = db
                 .get(Table::Preferences, &connection_key)
                 .filter(|c| c["revision"] == row["connection_revision"])

@@ -333,6 +333,14 @@ async function validate() {
             addEventListener('message', e => {
               const m = e.data;
               if (m?.bridge !== 'ulemi' || e.source!==document.querySelector('iframe')?.contentWindow) return;
+              if (m.action==='tools' && e.ports[0]) {
+                const port=e.ports[0];
+                port.onmessage=({data:{id,action,name}})=>{
+                  const result=name==='drive_presentations'?{files:[]}:{items:[],values:[],text:'',messages:[],threads:[],contacts:[],spaces:[],slides:[],textElements:[]};
+                  port.postMessage({id,result:action==='tool'?result:true});
+                };
+                return;
+              }
               if (m.action==='set' && typeof m.key==='string' && typeof m.value==='string' && m.key.length<=512 && m.value.length<=800000 && (memory.has(m.key) || memory.size<128)) memory.set(m.key,m.value);
               if (m.action==='remove') memory.delete(m.key);
               if (m.action === 'run' && !actions.has(m.name)) {

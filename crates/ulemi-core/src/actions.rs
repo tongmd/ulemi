@@ -11,6 +11,7 @@ pub const ACCOUNT_READS: &[&str] = &[
     "github_runs",
     "github_file",
     "drive_search",
+    "drive_presentations",
     "drive_list",
     "drive_get",
     "docs_read",

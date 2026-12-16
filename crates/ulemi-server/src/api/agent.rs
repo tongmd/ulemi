@@ -628,9 +628,8 @@ impl Session<'_> {
     async fn respond(&mut self, spec: &Value) -> Api<String> {
         let (state, id, turn, version) = (self.state, self.id, self.turn, self.version);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-        let mut reads = actions::account_reads(spec, self.row["user_chat"] == true, || {
-            connections::active(state)
-        });
+        let mut reads =
+            actions::account_reads(self.row["user_chat"] == true, || connections::active(state));
         let settings = studio::load(&state.store);
         self.row["revision"] = json!(settings.revision);
         self.row["model"] = json!(state.model.name);

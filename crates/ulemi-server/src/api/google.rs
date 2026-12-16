@@ -1,6 +1,13 @@
-//! Google Workspace via fixed gog commands. The caller confirms writes before execution.
+//! Google Workspace through OAuth and fixed gog commands. The caller confirms writes.
 use super::connections;
 use serde_json::{Value, json};
+
+pub(super) const PRESENTATIONS: &str = "drive_presentations";
+pub(super) const PRESENTATION_TYPES: [&str; 3] = [
+    "application/vnd.ms-powerpoint",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.google-apps.presentation",
+];
 
 // Required arguments precede optional ones. The same schema gates argv construction.
 type Tool = (&'static str, &'static str, &'static [&'static str], usize);
@@ -10,6 +17,12 @@ const TOOLS: &[Tool] = &[
         "Search Google Drive for text or a filename. Returns up to 15 matches.",
         &["query"],
         1,
+    ),
+    (
+        PRESENTATIONS,
+        "List up to 50 visible Google Slides, PPT and PPTX files across My Drive and shared drives, newest modified first. Optional query filters names, folder_id limits to direct children. For more, pass nextPageToken as page_token with unchanged filters. If incompleteSearch is true, results may omit shared drives.",
+        &["page_token", "folder_id", "query"],
+        0,
     ),
     (
         "drive_list",
@@ -224,6 +237,10 @@ fn valid_id(field: &str, id: &str) -> bool {
     })
 }
 
+fn page_token(token: &str) -> bool {
+    !token.is_empty() && token.len() <= 8192 && token.bytes().all(|b| b.is_ascii_graphic())
+}
+
 pub(super) fn plan(name: &str, args: &Value) -> Result<Vec<String>, String> {
     let &(_, _, fields, n) = TOOLS
         .iter()
@@ -237,6 +254,12 @@ pub(super) fn plan(name: &str, args: &Value) -> Result<Vec<String>, String> {
     }
     for (k, v) in args {
         let text = v.as_str().ok_or("Expected a text argument")?;
+        if k == "page_token" {
+            if !page_token(text) {
+                return Err("Invalid Drive page token".into());
+            }
+            continue;
+        }
         let multiline = matches!(k.as_str(), "text" | "description" | "notes");
         let id = k.ends_with("_id");
         let valid = !text.trim().is_empty()
@@ -256,6 +279,8 @@ pub(super) fn plan(name: &str, args: &Value) -> Result<Vec<String>, String> {
     let list = value("list_id").unwrap_or("@default");
     let cmd = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let mut argv = match name {
+        // OAuth only. No CLI flags can preserve both sorting and pagination.
+        PRESENTATIONS => return Ok(Vec::new()),
         "drive_search" => cmd(&["drive", "search", "--max=15", "--", arg("query")]),
         "drive_list" => cmd(&["drive", "ls", "--max=15"]),
         "drive_get" => cmd(&["drive", "get", arg("file_id")]),
@@ -356,6 +381,55 @@ fn select(row: &Value, keys: &[&str]) -> Value {
         };
     }
     out
+}
+
+// Page cursors and parent IDs must survive projection. Trimming the list
+// before following nextPageToken would permanently skip the omitted files.
+pub(super) fn presentations(data: Value) -> Result<Value, String> {
+    let rows = data["files"].as_array().ok_or("Invalid Drive page")?;
+    if rows.len() > 50 {
+        return Err("Unexpected Drive page size".into());
+    }
+    let mut files = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row["trashed"] == true
+            || !row["mimeType"]
+                .as_str()
+                .is_some_and(|mime| PRESENTATION_TYPES.contains(&mime))
+        {
+            continue;
+        }
+        let mut file = json!({});
+        for key in [
+            "id",
+            "name",
+            "mimeType",
+            "modifiedTime",
+            "size",
+            "webViewLink",
+        ] {
+            if let Some(value) = row[key].as_str() {
+                file[key] = json!(value);
+            }
+        }
+        if let Some(parents) = row["parents"].as_array() {
+            file["parents"] = json!(parents.iter().filter_map(Value::as_str).collect::<Vec<_>>());
+        }
+        files.push(file);
+    }
+    let mut page = json!({"files":files});
+    if let Some(token) = data.get("nextPageToken") {
+        page["nextPageToken"] = json!(
+            token
+                .as_str()
+                .filter(|t| page_token(t))
+                .ok_or("Invalid Drive page token")?
+        );
+    }
+    if data["incompleteSearch"] == true {
+        page["incompleteSearch"] = json!(true);
+    }
+    Ok(page)
 }
 
 pub(super) fn output(name: &str, data: Value) -> Value {

@@ -33,7 +33,26 @@
     },
   });
   Object.defineProperty(window,'localStorage',{value:storage});
-  function request(action,detail) {
+  function settle({id,result,error}) {
+    const call=pending.get(id);
+    if (!call) return;
+    pending.delete(id);
+    clearTimeout(call.timeout);
+    if (error) call.reject(new Error(error)); else call.resolve(result);
+  }
+  const channel=new MessageChannel();
+  const post=channel.port1.postMessage.bind(channel.port1);
+  channel.port1.onmessage=event=>settle(event.data);
+  parent.postMessage({bridge:'ulemi',action:'tools'},'*',[channel.port2]);
+  let gesture;
+  const phase=Function.prototype.call.bind(Object.getOwnPropertyDescriptor(Event.prototype,'eventPhase').get);
+  addEventListener('click',event=>{if(event.isTrusted) gesture=event;},true);
+  function interact(action,detail) {
+    if (!gesture || !phase(gesture)) return Promise.reject(new Error('Tap the control to continue.'));
+    gesture=null;
+    return request(action,detail,(action,data)=>post({action,...data}));
+  }
+  function request(action,detail,deliver=send) {
     return new Promise((resolve,reject)=>{
       const id=String(++sequence);
       const timeout=setTimeout(()=>{
@@ -41,7 +60,7 @@
         reject(new Error('Check activity for this task.'));
       },180000);
       pending.set(id,{resolve,reject,timeout});
-      send(action,{id,...detail});
+      deliver(action,{id,...detail});
     });
   }
   let state={};
@@ -54,6 +73,9 @@
     send('context',{context:{...state,highlight}});
   });
   const bridge = Object.freeze({
+    tool(name,args={}) { return interact('tool',{name:String(name),args}); },
+    openFile(file) { return interact('openFile',{file}); },
+    request(prompt) { return interact('request',{prompt:String(prompt)}); },
     ai(prompt,context = {}) { return request('ai',{prompt:String(prompt),context}); },
     run(name,context = {}) { return request('run',{name:String(name),context}); },
     experiment(input) {return request('experiment',{input});},
@@ -81,11 +103,6 @@
       }
       return;
     }
-    const {id,result,error} = event.data;
-    const call = pending.get(id);
-    if (!call) return;
-    pending.delete(id);
-    clearTimeout(call.timeout);
-    if (error) call.reject(new Error(error)); else call.resolve(result);
+    settle(event.data);
   });
 })();

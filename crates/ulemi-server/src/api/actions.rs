@@ -20,27 +20,67 @@ pub(super) fn allowed(spec: &Value, name: &str) -> bool {
         .is_some_and(|tools| tools.iter().any(|tool| tool == name))
 }
 
-pub(super) fn account_reads(
-    spec: &Value,
-    user_chat: bool,
-    active: impl FnOnce() -> Vec<Value>,
-) -> Vec<Value> {
-    let Some(names) = spec["agent"]["tools"].as_array() else {
-        return vec![];
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ToolRequest {
+    version: u64,
+    name: String,
+    args: Value,
+}
+
+// The trusted shell invokes a workspace read on the foreground app's behalf.
+// A frame cannot select a workspace, supply a credential, or turn a read into
+// a mutation. Check both app and connection revisions again before delivery.
+pub(super) async fn account_tool(
+    Extract(state): Extract<State>,
+    Path(id): Path<String>,
+    Json(req): Json<ToolRequest>,
+) -> Api<Json<Value>> {
+    let name = &req.name;
+    if !ulemi_core::ACCOUNT_READS.contains(&name.as_str()) || connections::write(name) {
+        return Err(Fault(StatusCode::FORBIDDEN, "Unavailable read".into()));
+    }
+    let service = connections::service(name).ok_or_else(Fault::missing)?;
+    let validate = || -> Api<()> {
+        let db = state.store.snapshot();
+        let app = desk_tools::active_version(&db, &id, req.version)?;
+        if app["spec"]["mode"] != "html" {
+            return Err(Fault(StatusCode::FORBIDDEN, "Unavailable read".into()));
+        }
+        Ok(())
     };
-    if !user_chat
-        || !names
-            .iter()
-            .filter_map(Value::as_str)
-            .any(|name| ulemi_core::ACCOUNT_READS.contains(&name))
-    {
+    validate()?;
+    if !req.args.is_object() || req.args.to_string().len() > 18000 {
+        return Err(Fault::bad("Invalid tool input"));
+    }
+    let revisions = connections::revisions(&state, &state.store.snapshot());
+    let Some(expected) = revisions.get(service) else {
+        return Ok(Json(json!({"connection":service})));
+    };
+    let _permit = state
+        .workers
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Error::Overloaded)?;
+    let result = connections::execute(&state, name, &req.args, None).await;
+    validate()?;
+    if connections::revoked(&state, service, &result) {
+        return Ok(Json(json!({"connection":service})));
+    }
+    connections::unchanged(&state, service, Some(expected))?;
+    let result = result.map_err(|err| Fault(StatusCode::BAD_GATEWAY, err))?;
+    Ok(Json(json!({"result":result})))
+}
+
+pub(super) fn account_reads(user_chat: bool, active: impl FnOnce() -> Vec<Value>) -> Vec<Value> {
+    if !user_chat {
         return vec![];
     }
     active()
         .into_iter()
         .filter(|tool| {
             let name = tool["function"]["name"].as_str().unwrap_or_default();
-            !connections::write(name) && allowed(spec, name)
+            !connections::write(name)
         })
         .collect()
 }
@@ -337,14 +377,15 @@ mod tests {
 
     #[test]
     fn account_reads_require_active_scope_and_direct_chat() {
+        assert!(account_reads(false, mail::definitions).is_empty());
+        assert!(account_reads(true, Vec::new).is_empty());
+        assert!(
+            account_reads(true, mail::definitions)
+                .iter()
+                .any(|d| d["function"]["name"] == "gmail_search")
+        );
         let mut spec = ulemi_core::demo("reading", false).unwrap();
-        assert!(account_reads(&spec, true, mail::definitions).is_empty());
-        spec["agent"] = json!({"tools":["gmail_search","github_profile"]});
-        assert!(account_reads(&spec, false, mail::definitions).is_empty());
-        assert!(account_reads(&spec, true, Vec::new).is_empty());
-        let active = account_reads(&spec, true, mail::definitions);
-        assert_eq!(active.len(), 1);
-        assert_eq!(active[0]["function"]["name"], "gmail_search");
+        spec["agent"] = json!({"tools":[]});
 
         for tool in github::definitions()
             .into_iter()
@@ -359,7 +400,7 @@ mod tests {
                 "{name}"
             );
             assert_eq!(
-                account_reads(&spec, true, || vec![tool.clone()]).is_empty(),
+                account_reads(true, || vec![tool.clone()]).is_empty(),
                 connections::write(name)
             );
         }

@@ -114,6 +114,36 @@ fn section(
     Value::Array(output)
 }
 
+pub(super) fn current_focus(db: &StoreSnapshot, row: &Value) -> bool {
+    let focus = &row["focus"];
+    focus.is_null()
+        || matches!((focus["id"].as_str(),focus["version"].as_u64()),
+        (Some(id),Some(v)) if active_version(db,id,v).is_ok())
+}
+
+pub(super) fn active_version<'a>(db: &'a StoreSnapshot, id: &str, version: u64) -> Api<&'a Value> {
+    let app = db
+        .get(Table::Apps, &account_key(id))
+        .filter(|a| active(db, id, a))
+        .ok_or_else(Fault::missing)?;
+    if app["version"] != version {
+        return Err(Error::Conflict.into());
+    }
+    Ok(app)
+}
+
+pub(super) fn focused_catalog(state: &State, id: &str, version: u64) -> Api<Value> {
+    let snapshot = state.store.snapshot();
+    let selected = active_version(&snapshot, id, version)?;
+    let mut tree = Vec::new();
+    nodes(&selected["spec"]["root"], &mut tree);
+    let mut index = catalog(state);
+    let apps = index["apps"].as_array_mut().unwrap();
+    apps.retain(|a| a["id"] != id);
+    apps.insert(0, summary(selected, Some(&tree)));
+    Ok(index)
+}
+
 pub(super) fn catalog(state: &State) -> Value {
     let snapshot = state.store.snapshot();
     let prefix = account_key("");

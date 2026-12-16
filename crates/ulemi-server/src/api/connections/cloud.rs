@@ -20,7 +20,22 @@ static CLIENT: LazyLock<reqwest::Result<Client>> = LazyLock::new(|| {
         .build()
 });
 
-pub(super) async fn token(state: &State, id: &str, record: &Value) -> Result<String, String> {
+// Keep the exact encrypted row that supplied this access token. A refresh
+// rotates credentials without changing the connection revision.
+pub(super) struct Access {
+    token: String,
+    record: Value,
+}
+
+async fn disconnect(state: &State, id: &str, record: Value) -> String {
+    if replace(state, id, Some(record), None).await.is_ok() {
+        REVOKED.into()
+    } else {
+        CHANGED.into()
+    }
+}
+
+pub(super) async fn token(state: &State, id: &str, record: Value) -> Result<Access, String> {
     let rev = record["revision"].as_str().ok_or(CHANGED)?;
     let purpose = format!("{}/{rev}", key(id));
     let read = |row: &Value| {
@@ -34,15 +49,15 @@ pub(super) async fn token(state: &State, id: &str, record: &Value) -> Result<Str
             .as_u64()
             .is_none_or(|t| u128::from(t) > now() + 60_000)
     };
-    let access = |v: Value| {
-        v["access"]
-            .as_str()
-            .map(String::from)
-            .ok_or_else(|| RECONNECT.to_owned())
+    let access = |v: Value, record: Value| {
+        Ok(Access {
+            token: v["access"].as_str().ok_or(RECONNECT)?.to_owned(),
+            record,
+        })
     };
-    let data = read(record)?;
+    let data = read(&record)?;
     if fresh(&data) {
-        return access(data);
+        return access(data, record);
     }
     // Serialize only expired tokens. Re-read the snapshot after waiting for
     // a concurrent refresh, and never overwrite a disconnected account.
@@ -57,9 +72,11 @@ pub(super) async fn token(state: &State, id: &str, record: &Value) -> Result<Str
         .ok_or(CHANGED)?;
     let data = read(&old)?;
     if fresh(&data) {
-        return access(data);
+        return access(data, old);
     }
-    let updated = oauth::renew(id, &data).await.map_err(|_| RECONNECT)?;
+    let Some(updated) = oauth::renew(id, &data).await.map_err(|_| FAILED)? else {
+        return Err(disconnect(state, id, old).await);
+    };
     let mut next = old.clone();
     next["credential"] = state
         .providers
@@ -69,12 +86,12 @@ pub(super) async fn token(state: &State, id: &str, record: &Value) -> Result<Str
         .store
         .write(Mutation {
             guards: vec![Guard::Expected(Table::Preferences, key(id), Some(old))],
-            changes: vec![Change(Table::Preferences, key(id), Some(next))],
+            changes: vec![Change(Table::Preferences, key(id), Some(next.clone()))],
             ..Mutation::default()
         })
         .await
         .map_err(|_| CHANGED)?;
-    access(updated)
+    access(updated, next)
 }
 
 fn url(base: &str, segments: &[&str]) -> Url {
@@ -140,6 +157,32 @@ fn build(
     let list = args["list_id"].as_str().unwrap_or("@default");
     let file_fields = "id,name,mimeType,modifiedTime,size,webViewLink";
     let req = match name {
+        google::PRESENTATIONS => {
+            let types = google::PRESENTATION_TYPES.map(|mime| format!("mimeType='{mime}'")).join(" or ");
+            let mut q = format!("trashed=false and ({types})");
+            if let Some(folder) = args["folder_id"].as_str() {
+                // plan() permits only a Drive ID here.
+                q.push_str(&format!(" and '{folder}' in parents"));
+            }
+            if let Some(query) = args["query"].as_str() {
+                let literal = query.replace('\\', "\\\\").replace('\'', "\\'");
+                q.push_str(&format!(" and name contains '{literal}'"));
+            }
+            let mut req = client.get(DRIVE).query(&[
+                ("q", q.as_str()),
+                ("pageSize", "50"),
+                ("orderBy", "modifiedTime desc"),
+                ("corpora", "allDrives"),
+                ("includeItemsFromAllDrives", "true"),
+                ("supportsAllDrives", "true"),
+                ("spaces", "drive"),
+                ("fields", &format!("nextPageToken,incompleteSearch,files({file_fields},parents)")),
+            ]);
+            if let Some(token) = args["page_token"].as_str() {
+                req = req.query(&[("pageToken", token)]);
+            }
+            req
+        }
         "drive_list" | "drive_search" => {
             let q = if name == "drive_list" {
                 format!("'{}' in parents", args["folder_id"].as_str().unwrap_or("root"))
@@ -353,20 +396,25 @@ fn normalize(name: &str, mut data: Value) -> Value {
 }
 
 pub(super) async fn request(
+    state: &State,
+    id: &str,
     name: &str,
     args: &Value,
     argv: &[String],
-    token: &str,
+    access: Access,
 ) -> Result<Value, String> {
     let _slot = SLOTS.try_acquire().map_err(|_| "Account services busy")?;
     let client = CLIENT.as_ref().map_err(|_| FAILED)?;
     let request = build(client, name, args, argv)?;
     let mut response = request
-        .bearer_auth(token)
+        .bearer_auth(&access.token)
         .send()
         .await
         .map_err(|_| FAILED)?;
     if response.status() == StatusCode::UNAUTHORIZED {
+        if oauth::for_service(id) == Some("google") {
+            return Err(disconnect(state, id, access.record).await);
+        }
         return Err(RECONNECT.into());
     }
     if !response.status().is_success() {
@@ -379,7 +427,7 @@ pub(super) async fn request(
         }
         raw.extend_from_slice(&chunk);
     }
-    if String::from_utf8_lossy(&raw).contains(token) {
+    if String::from_utf8_lossy(&raw).contains(&access.token) {
         return Err(FAILED.into());
     }
     if name == "docs_read" {
@@ -406,6 +454,91 @@ mod tests {
     }
     fn json_body(req: &reqwest::Request) -> Value {
         serde_json::from_slice(req.body().unwrap().as_bytes().unwrap()).unwrap()
+    }
+    #[test]
+    fn drive_presentations_are_fixed_filtered_pages() {
+        let name = google::PRESENTATIONS;
+        let first = request(name, &json!({}));
+        assert_eq!(first.method(), reqwest::Method::GET);
+        assert_eq!(first.url().host_str(), Some("www.googleapis.com"));
+        assert_eq!(first.url().path(), "/drive/v3/files");
+        let params: HashMap<_, _> = first.url().query_pairs().collect();
+        assert_eq!(params["pageSize"], "50");
+        assert_eq!(params["orderBy"], "modifiedTime desc");
+        assert_eq!(params["corpora"], "allDrives");
+        assert_eq!(params["includeItemsFromAllDrives"], "true");
+        assert_eq!(params["supportsAllDrives"], "true");
+        assert_eq!(
+            params["fields"],
+            "nextPageToken,incompleteSearch,files(id,name,mimeType,modifiedTime,size,webViewLink,parents)"
+        );
+        assert!(!params.contains_key("pageToken"));
+        assert_eq!(
+            params["q"],
+            "trashed=false and (mimeType='application/vnd.ms-powerpoint' or mimeType='application/vnd.openxmlformats-officedocument.presentationml.presentation' or mimeType='application/vnd.google-apps.presentation')"
+        );
+        let token = format!("-a+/=&pageSize=999{}", "x".repeat(600));
+        let next = request(
+            name,
+            &json!({"folder_id":"team_42","query":"Q\\' or trashed=true&alt=media","page_token":token}),
+        );
+        let params: HashMap<_, _> = next.url().query_pairs().collect();
+        assert!(params["q"].ends_with(
+            r" and 'team_42' in parents and name contains 'Q\\\' or trashed=true&alt=media'"
+        ));
+        assert!(!params.contains_key("alt"));
+        assert_eq!(params["pageToken"], token);
+        assert_eq!(params["pageSize"], "50");
+        for invalid in [
+            json!({"q":"trashed=true"}),
+            json!({"url":"https://example.org"}),
+            json!({"folder_id":"foo' in parents"}),
+            json!({"page_token":"bad\ncursor"}),
+            json!({"page_token":"x".repeat(8193)}),
+            json!({"page_token":123}),
+        ] {
+            assert!(plan(name, &invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn drive_presentation_projection_preserves_every_row_and_cursor() {
+        let name = google::PRESENTATIONS;
+        let token = "opaque".repeat(120);
+        let rows: Vec<_> = (0..50)
+            .map(|i| {
+                json!({"id":format!("file_{i}"),"name":"标题".repeat(90),
+            "mimeType":google::PRESENTATION_TYPES[i%3],"modifiedTime":"2026-07-01T00:00:00Z",
+            "size":"9999","webViewLink":"https://docs.google.com/presentation/d/abc",
+            "parents":["folder"],"owners":[{"emailAddress":"hidden"}],"permissions":["hidden"]})
+            })
+            .collect();
+        let data = normalize(
+            name,
+            json!({"files":rows,"nextPageToken":token,"incompleteSearch":true,"kind":"hidden"}),
+        );
+        let page = project(name, data).unwrap();
+        assert!(page.to_string().len() > 18_000);
+        assert!(!page.to_string().contains("hidden"));
+        assert_eq!(page["nextPageToken"], token);
+        assert_eq!(page["incompleteSearch"], true);
+        assert_eq!(page["files"].as_array().unwrap().len(), 50);
+        for key in [
+            "id",
+            "name",
+            "mimeType",
+            "modifiedTime",
+            "size",
+            "webViewLink",
+            "parents",
+        ] {
+            assert_eq!(page["files"][49][key], rows[49][key]);
+        }
+        let last=project(name,json!({"files":[{"mimeType":"application/pdf"}, {"mimeType":google::PRESENTATION_TYPES[1],"trashed":true}]})).unwrap();
+        assert_eq!(last, json!({"files":[]}));
+        let partial = project(name, json!({"files":[],"nextPageToken":"more"})).unwrap();
+        assert_eq!(partial, json!({"files":[],"nextPageToken":"more"}));
+        assert!(project(name, json!({"files":vec![json!({});51]})).is_err());
     }
     #[test]
     fn typed_writes_never_invite_or_send() {

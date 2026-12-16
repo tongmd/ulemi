@@ -54,6 +54,37 @@ pub(super) fn service(name: &str) -> Option<&'static str> {
     SERVICES.iter().copied().find(|s| *s == prefix)
 }
 
+// Build the generator reference from the same function schemas used by chat.
+// Include disconnected services so an app can offer the normal connection card.
+pub(super) fn read_reference() -> String {
+    definitions()
+        .into_iter()
+        .filter_map(|tool| {
+            let f = &tool["function"];
+            let name = f["name"].as_str()?;
+            if write(name) {
+                return None;
+            }
+            let schema = &f["parameters"];
+            let required = schema["required"].as_array()?;
+            let fields = schema["properties"]
+                .as_object()?
+                .keys()
+                .map(|key| {
+                    if required.iter().any(|r| r == key) {
+                        key.clone()
+                    } else {
+                        format!("{key}?")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            Some(format!("{name}({fields})"))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn definitions() -> Vec<Value> {
     let mut list = github::definitions();
     list.extend(google::definitions());
@@ -115,12 +146,16 @@ pub(super) fn unchanged(state: &State, id: &str, planned: Option<&String>) -> Ap
     Ok(())
 }
 
+fn supported(name: &str, oauth: bool) -> bool {
+    name != google::PRESENTATIONS || oauth
+}
+
 pub(super) fn active(state: &State) -> Vec<Value> {
     let db = state.store.snapshot();
-    let services: Vec<_> = SERVICES
+    let services: HashMap<_, _> = SERVICES
         .iter()
         .copied()
-        .filter(|id| connected(state, &db, id).is_some())
+        .filter_map(|id| connected(state, &db, id).map(|row| (id, row["source"] == "oauth")))
         .collect();
     if services.is_empty() {
         return vec![];
@@ -128,8 +163,10 @@ pub(super) fn active(state: &State) -> Vec<Value> {
     definitions()
         .into_iter()
         .filter(|def| {
-            service(def["function"]["name"].as_str().unwrap())
-                .is_some_and(|id| services.contains(&id))
+            let name = def["function"]["name"].as_str().unwrap();
+            service(name)
+                .and_then(|id| services.get(id))
+                .is_some_and(|oauth| supported(name, *oauth))
         })
         .collect()
 }
@@ -271,6 +308,7 @@ pub(super) async fn list(Extract(state): Extract<State>) -> Json<Value> {
             continue;
         }
         let current = connected(&state, &db, id);
+        let cloud = current.map_or(oauth.is_some(), |row| row["source"] == "oauth");
         let rev = current
             .and_then(|c| c["revision"].as_str())
             .unwrap_or_default();
@@ -278,7 +316,8 @@ pub(super) async fn list(Extract(state): Extract<State>) -> Json<Value> {
             .iter()
             .filter_map(|def| {
                 let n = def["function"]["name"].as_str()?;
-                (service(n) == Some(id)).then(|| json!({"name":n,"write":write(n)}))
+                (service(n) == Some(id) && supported(n, cloud))
+                    .then(|| json!({"name":n,"write":write(n)}))
             })
             .collect();
         let available = if id == "github" {
@@ -446,6 +485,16 @@ pub(super) fn proposal(
 }
 
 const CHANGED: &str = "Account or confirmation changed";
+const REVOKED: &str = "Account authorization revoked. Reconnect your account.";
+
+pub(super) fn revoked(state: &State, id: &str, result: &Result<Value, String>) -> bool {
+    result.as_ref().is_err_and(|e| e == REVOKED)
+        && state
+            .store
+            .snapshot()
+            .get(Table::Preferences, &key(id))
+            .is_none()
+}
 
 fn verify(state: &State, id: &str, rev: &str, approval: Option<&Value>) -> Result<(), String> {
     let db = state.store.snapshot();
@@ -473,21 +522,24 @@ pub(super) async fn execute(
         .cloned()
         .ok_or("Connect this service first")?;
     let user = record["account"].as_str().ok_or(CHANGED)?;
-    let rev = record["revision"].as_str().ok_or(CHANGED)?;
+    let rev = record["revision"].as_str().ok_or(CHANGED)?.to_owned();
+    if !supported(name, record["source"] == "oauth") {
+        return Err("This tool requires a Google Drive OAuth connection".into());
+    }
     if write(name) != approval.is_some() {
         return Err(CHANGED.into());
     }
-    verify(state, id, rev, approval)?;
+    verify(state, id, &rev, approval)?;
     let mut argv = plan(name, args)?;
     let result = if record["source"] == "oauth" {
-        let token = cloud::token(state, id, &record).await?;
-        verify(state, id, rev, approval)?;
-        cloud::request(name, args, &argv, &token).await?
+        let access = cloud::token(state, id, record).await?;
+        verify(state, id, &rev, approval)?;
+        cloud::request(state, id, name, args, &argv, access).await?
     } else if id == "github" {
         if github_user().await.as_deref() != Some(user) {
             return Err("GitHub account changed".into());
         }
-        verify(state, id, rev, approval)?;
+        verify(state, id, &rev, approval)?;
         command("gh", &argv).await?
     } else {
         argv.insert(0, format!("--account={user}"));
@@ -496,7 +548,14 @@ pub(super) async fn execute(
     // Discard private reads completed after a disconnect or account switch.
     // For an accepted write we must still return its actual receipt.
     if approval.is_none() {
-        verify(state, id, rev, None)?;
+        verify(state, id, &rev, None)?;
+    }
+    project(name, result)
+}
+
+fn project(name: &str, result: Value) -> Result<Value, String> {
+    if name == google::PRESENTATIONS {
+        return google::presentations(result);
     }
     let data = match name.split_once('_').map(|a| a.0) {
         Some("github") => github::output(name, result),
@@ -508,4 +567,87 @@ pub(super) async fn execute(
         return Ok(json!({"truncated":true,"preview":&raw[..raw.floor_char_boundary(15000)]}));
     }
     Ok(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn drive_presentations_are_oauth_only() {
+        let dir = tempfile::tempdir().unwrap();
+        if std::env::var_os("ULEMI_DRIVE_FIXTURE").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "api::connections::tests::drive_presentations_are_oauth_only",
+                ])
+                .env_clear()
+                .env("HOME", dir.path())
+                .env("PATH", dir.path())
+                .env("ULEMI_DRIVE_FIXTURE", "1")
+                .env("ULEMI_CONNECTIONS", "1")
+                .env("ULEMI_PUBLIC_ORIGIN", "https://ulemi.example")
+                .env("ULEMI_GOOGLE_AGENT_CLIENT_ID", "fixture-id")
+                .env("ULEMI_GOOGLE_AGENT_CLIENT_SECRET", "fixture-secret")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let _ = rustls_rustcrypto::provider().install_default();
+        let state = State::new(
+            Store::open(dir.path().join("isolated.redb"), 16).unwrap(),
+            None,
+        );
+        let name = google::PRESENTATIONS;
+        assert!(active(&state).is_empty());
+        for source in ["host", "oauth"] {
+            replace(
+                &state,
+                "drive",
+                state
+                    .store
+                    .snapshot()
+                    .get(Table::Preferences, &key("drive"))
+                    .cloned(),
+                Some(json!({"account":"mock","source":source,"revision":new_id()})),
+            )
+            .await
+            .unwrap();
+            let tools = active(&state);
+            assert!(
+                tools
+                    .iter()
+                    .any(|t| t["function"]["name"] == "drive_search")
+            );
+            assert_eq!(
+                tools.iter().any(|t| t["function"]["name"] == name),
+                source == "oauth"
+            );
+            let Json(list) = list(Extract(state.clone())).await;
+            let drive = list
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["id"] == "drive")
+                .unwrap();
+            assert_eq!(
+                drive["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t["name"] == name && t["write"] == false),
+                source == "oauth"
+            );
+            if source == "host" {
+                assert!(
+                    execute(&state, name, &json!({}), None)
+                        .await
+                        .unwrap_err()
+                        .contains("OAuth")
+                );
+            }
+        }
+    }
 }

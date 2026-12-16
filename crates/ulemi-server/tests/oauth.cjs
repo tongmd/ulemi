@@ -57,10 +57,16 @@ test('same-account OAuth, PKCE, refresh and isolated grants survive restart', as
   const mailer = path.join(dir, 'mail');
   fs.writeFileSync(mailer, '#!' + process.execPath + '\nrequire("node:fs").writeFileSync(__dirname+"/otp",require("node:fs").readFileSync(0));\n', { mode: 0o700 });
   const actors = new Map();
+  const drivePages = [], cursor = 'next+/=&' + 'x'.repeat(600);
+  const slide = index => ({
+    id: 'file-' + index, name: 'slides'.repeat(60) + index, parents: ['folder'],
+    mimeType: 'application/vnd.google-apps.presentation', modifiedTime: '2026-07-01T00:00:00Z',
+    webViewLink: 'https://docs.google.com/presentation/d/file-' + index, size: '1234',
+  });
   const pending = new Map(),
     errors = [],
     metrics = { cal: 0, mcp: 0, refresh: 0, googleAuth: 0, githubAuth: 0, githubRead: 0 };
-  let audit = '', activeScope = '',
+  let audit = '', activeScope = '', failRefresh, failDrive,
     owner,
     guest,
     child,
@@ -81,6 +87,16 @@ test('same-account OAuth, PKCE, refresh and isolated grants survive restart', as
         assert.ok(!secrets.some(s => raw.includes(s)));
         const { input, tools } = JSON.parse(raw),
           turn = input.at(-1);
+        if (turn.content === 'List my Drive presentations') {
+          assert.ok(tools.some(t => t.name === 'drive_presentations'));
+          return send({ output: [{ type: 'function_call', name: 'drive_presentations', call_id: 'slides', arguments: '{}' }] });
+        }
+        if (turn.type === 'function_call_output' && turn.call_id === 'slides') {
+          const page = JSON.parse(turn.output);
+          assert.deepEqual(page.files[49], slide(49));
+          assert.equal(page.nextPageToken, cursor);
+          return send({ output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'slides ok' }] }] });
+        }
         if (turn.type === 'function_call_output') {
           assert.equal(JSON.parse(turn.output).login, 'hello-github');
           return send({
@@ -127,6 +143,7 @@ test('same-account OAuth, PKCE, refresh and isolated grants survive restart', as
           assert.equal(form.get('client_secret'), agentSecret);
           assert.equal(form.get('refresh_token'), secrets[1]);
           metrics.refresh++;
+          if (failRefresh) return failRefresh(res);
           return send({ scope: activeScope, access_token: secrets[2], expires_in: 3600 });
         }
         const code = form.get('code'),
@@ -164,6 +181,24 @@ test('same-account OAuth, PKCE, refresh and isolated grants survive restart', as
         assert.equal(req.headers.authorization, 'Bearer ' + secrets[3]);
         metrics.githubRead++;
         return send({ id: 2345, login: 'hello-github' });
+      }
+      if (p === '/www.googleapis.com/drive/v3/files') {
+        assert.equal(req.method, 'GET');
+        assert.equal(req.headers.authorization, 'Bearer ' + secrets[2]);
+        if (failDrive) return failDrive(res);
+        assert.equal(sp.get('pageSize'), '50');
+        assert.equal(sp.get('orderBy'), 'modifiedTime desc');
+        assert.equal(sp.get('corpora'), 'allDrives');
+        assert.equal(sp.get('includeItemsFromAllDrives'), 'true');
+        assert.equal(sp.get('supportsAllDrives'), 'true');
+        assert.ok(sp.get('q').includes('application/vnd.google-apps.presentation'));
+        drivePages.push(sp.get('pageToken'));
+        if (sp.has('pageToken')) {
+          assert.equal(sp.get('pageToken'), cursor);
+          return send({ files: [slide(50)] });
+        }
+        const files = Array.from({ length: 50 }, (_, i) => ({ ...slide(i), permissions: ['private'] }));
+        return send({ files, nextPageToken: cursor });
       }
       if (p === '/www.googleapis.com/calendar/v3/calendars/primary/events') {
         assert.equal(req.headers.authorization, 'Bearer ' + secrets[2]);
@@ -257,11 +292,11 @@ test('same-account OAuth, PKCE, refresh and isolated grants survive restart', as
       assert.deepEqual(errors, []);
       return t && JSON.parse(t);
     };
-    const ask = async id => {
-      let job = await api(guest, 'desk', 'POST', { request_id: id, prompt: id }, 202);
+    const ask = async (id, ctx = guest, prompt = id, focus) => {
+      let job = await api(ctx, 'desk', 'POST', { request_id: id, prompt, focus }, 202);
       for (let n = 0; n < 120 && job.status === 'running'; n++) {
         await sleep(35);
-        job = await api(guest, 'desk/' + id);
+        job = await api(ctx, 'desk/' + id);
       }
       assert.equal(job.status, 'done', job.error);
       return job;
@@ -354,6 +389,22 @@ test('same-account OAuth, PKCE, refresh and isolated grants survive restart', as
       assert.equal((await session.json()).space === guestSpace, name === 'github');
       assert.equal((await get('/api/apps')).status(), 401);
     }
+    // A connected workspace enables Drive reads independently of generated
+    // tool declarations. The app must still be active and up to date.
+    const buildApp = async (path, input) => {
+      const { app_id, job_id } = await api(owner, path, 'POST', { request_id: randomUUID(), ...input }, 202);
+      for (let i = 0; i < 120; i++) {
+        const job = await api(owner, 'jobs/' + job_id);
+        if (job.status === 'done') return { id: app_id, version: job.version };
+        assert.ok(!['failed', 'interrupted'].includes(job.status), job.error);
+        await sleep(35);
+      }
+      assert.fail('App setup did not finish');
+    };
+    const initial = await buildApp('apps', { demo: 'sound-shelf' });
+    const app = 'apps/' + initial.id, name = 'drive_presentations';
+    const read = (ctx, version, args = {}, status = 200) => api(ctx, app + '/tools', 'POST', { version, name, args }, status);
+    let version;
     // Native linking does not depend on browser cookies. A callback on its
     // own, or a different device signed into the same account, cannot use it.
     for (const id of ['drive', 'github']) {
@@ -378,7 +429,33 @@ test('same-account OAuth, PKCE, refresh and isolated grants survive restart', as
       assert.deepEqual(attempts.map(r => r.status()).sort(), [204, 401, 401, 401, 401, 401]);
       const account = (await api(owner, 'connections')).find(s => s.id === id).account;
       assert.ok(account);
+      if (id === 'drive') {
+        const installed = await api(owner, app);
+        assert.ok(!installed.spec.agent?.tools?.includes(name));
+        const first = await read(owner, initial.version);
+        assert.equal(first.result.files.length, 50);
+        assert.deepEqual(first.result.files[49], slide(49));
+        assert.equal((await ask('focused-slides', owner, 'List my Drive presentations', initial)).answer, 'slides ok');
+        ({ version } = await buildApp(app + '/revise', {
+          expected_version: initial.version, patch: [{ op: 'replace', path: '/title', value: 'Presentation browser' }],
+        }));
+        await read(owner, initial.version, {}, 409);
+        await read(mobile, version, {}, 401);
+        await read(guest, version, {}, 404);
+        await api(owner, app + '/tools', 'POST', { version, name: 'docs_create', args: { title: 'Blocked' } }, 403);
+        assert.deepEqual(drivePages, [null, null]);
+        const { result } = await read(owner, version);
+        assert.equal(result.files.length, 50);
+        assert.deepEqual(result.files[49], slide(49));
+        assert.equal(result.nextPageToken, cursor);
+        assert.deepEqual(await read(owner, version, { page_token: result.nextPageToken }), { result: { files: [slide(50)] } });
+        assert.equal((await ask('slides', owner, 'List my Drive presentations')).answer, 'slides ok');
+      }
       await api(owner, 'connections/' + id, 'PUT', { account: '', expected: account }, 204);
+      if (id === 'drive') {
+        assert.deepEqual(await read(owner, version), { connection: 'drive' });
+        assert.deepEqual(drivePages, [null, null, null, cursor, null]);
+      }
       assert.ok(!(await api(owner, 'connections')).find(s => s.id === id).account);
     }
     // WKWebView may have to challenge and resend the original JSON body.
@@ -426,8 +503,48 @@ test('same-account OAuth, PKCE, refresh and isolated grants survive restart', as
     const first = await driveAttempt(), stale = await driveAttempt();
     assert.equal((await first()).status(), 204);
     assert.equal((await stale()).status(), 409);
-    const linked = (await api(owner, 'connections')).find(s => s.id === 'drive');
+    const driveState = async () => (await api(owner, 'connections')).find(s => s.id === 'drive');
+    const linked = await driveState();
     assert.equal(linked.account, 'guest@example.test');
+    const reject = (status, error) => res => res.writeHead(status, { 'Content-Type': 'application/json' })
+      .end(JSON.stringify({ error, error_description: secrets[4] }));
+    // Only a definitive rejection of this refresh grant should remove it.
+    for (const [status, reason] of [[400, 'invalid_client'], [401, 'invalid_client'], [429, 'slow_down'], [503, 'invalid_grant']]) {
+      failRefresh = reject(status, reason);
+      await read(owner, version, {}, 502);
+      assert.equal((await driveState()).revision, linked.revision);
+    }
+    failRefresh = reject(400, 'invalid_grant');
+    assert.deepEqual(await read(owner, version), { connection: 'drive' });
+    assert.equal((await driveState()).account, '');
+    failRefresh = undefined;
+    const reconnect = async () => {
+      const finish = await driveAttempt();
+      assert.equal((await finish()).status(), 204);
+      return (await driveState()).revision;
+    };
+    const reconnected = await reconnect();
+    for (const status of [403, 429, 503]) {
+      failDrive = reject(status, 'service_error');
+      await read(owner, version, {}, 502);
+      assert.equal((await driveState()).revision, reconnected);
+    }
+    failDrive = reject(401, 'unauthorized');
+    const focus = { id: initial.id, version };
+    assert.equal((await ask('revoked-slides', owner, 'List my Drive presentations', focus)).connection, 'drive');
+    assert.equal((await driveState()).account, '');
+    // A late 401 must not delete a newer grant, even for the same email.
+    await reconnect();
+    const parked = new Promise(resolve => { failDrive = resolve; });
+    const late = read(owner, version, {}, 409);
+    const response = await Promise.race([parked, late]);
+    failDrive = undefined;
+    await api(owner, 'connections/drive', 'PUT', { account: '', expected: linked.account }, 204);
+    const current = await reconnect();
+    reject(401, 'unauthorized')(response);
+    await late;
+    assert.equal((await driveState()).revision, current);
+    assert.equal((await read(owner, version)).result.files.length, 50);
     await api(owner, 'connections/drive', 'PUT', { account: '', expected: linked.account }, 204);
     const stages = ['authorize.mobile','authorize.web','begin.redirect','callback.code','callback.denied',
       'complete.challenge','complete.received','exchange.scope_required','exchange.failed','save.failed','save.ok'];
