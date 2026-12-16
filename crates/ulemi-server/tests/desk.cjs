@@ -511,6 +511,13 @@ test('app controls and composer use the current workspace without tool declarati
   page.on('request',r=>{
     if (r.url()===origin+'/api/apps/'+app_id+'/tools') reads.push(r.postDataJSON());
   });
+  await page.goto(origin+'/#apps');
+  for (const suffix of ['', '/records']) {
+    await page.route(origin+'/api/apps/'+app_id+suffix, route=>route.abort(), {times:1});
+    await page.goto(origin+'/#app/'+app_id);
+    await page.waitForFunction(()=> location.hash==='#apps' && !document.querySelector('#gallery-create').disabled);
+    assert.match(await page.locator('#notice').textContent(), /连接中断/);
+  }
   await page.goto(origin+'/#app/'+app_id);
   const frame=page.frameLocator('#canvas iframe');
   await frame.locator('body').evaluate(body=>{
@@ -530,10 +537,84 @@ test('app controls and composer use the current workspace without tool declarati
   await page.locator('#drawer .connection-card[data-target="drive"]').waitFor();
   assert.deepEqual(reads,[{name:'drive_presentations',args:{},version:1}]);
   await page.evaluate(()=>document.querySelector('#drawer').close());
+  // Opening a file must wait for a decodable first page, never a synthetic
+  // click on an external link. Unauthorized reads stop before conversion.
+  const preview='/api/apps/'+app_id+'/preview';
+  const open=(file,version=1)=>page.request.post(preview,{data:{file,version}});
+  assert.equal((await open('../private')).status(),422);
+  assert.equal((await open('slides',2)).status(),409);
+  assert.deepEqual(await (await open('slides')).json(),{connection:'drive'});
+  await frame.locator('#read-drive').evaluate(button=>{
+    button.onclick=async()=>{
+      try {await window.ulemi.openFile('slides');button.textContent='loaded';}
+      catch {button.textContent='unavailable';}
+    };
+  });
+  const pages=[];
+  await page.route('**'+preview+'**',route=>{
+    const req=route.request();
+    const path=new URL(req.url()).pathname;
+    if (req.method()==='POST') {
+      assert.deepEqual(req.postDataJSON(),{version:1,file:'slides'});
+      return route.fulfill({json:{key:'preview-1',pages:2}});
+    }
+    if (req.method()==='DELETE') return route.fulfill({status:204});
+    pages.push(path);
+    return route.fulfill({contentType:'image/svg+xml',body:'<svg xmlns="http://www.w3.org/2000/svg" width="300" height="180"/>'});
+  });
+  await frame.locator('#read-drive').tap();
+  await frame.getByRole('button',{name:'loaded'}).waitFor({state:'attached'});
+  await page.tap('#drive-next');
+  await page.locator('#drawer-body img[src$="/2"]').waitFor();
+  assert.deepEqual(pages,[preview+'/preview-1/1',preview+'/preview-1/2']);
+  const closed=page.waitForRequest(r=>r.method()==='DELETE'&&r.url()===origin+preview+'/preview-1');
+  await page.tap('#close-drawer');
+  await closed;
   const request=page.waitForRequest(r=>r.url()===origin+'/api/desk'&&r.method()==='POST');
   await page.fill('#goal','查看连接状态');
   await page.tap('#create');
   assert.deepEqual((await request).postDataJSON().focus,{id:app_id,version:1});
   await page.locator('#reply .connection-card[data-target="all"] .connection-line').first().waitFor();
   assert.equal(await page.locator('#desk-turns .connection-card').count(),0);
+});
+
+for (const drops of [1, 3]) test('assistant rename survives ' + (drops === 1 ? 'a lost reply' : 'three lost replies and manual retry'), {timeout: 30000}, async t => {
+  const origin = await start(t, 'http://127.0.0.1:1');
+  const browser = await chromium.launch().catch(() => chromium.launch({channel: 'chrome'}));
+  t.after(() => browser.close());
+  const context = await browser.newContext({baseURL: origin, locale: 'zh-CN', timezoneId: 'Asia/Shanghai'});
+  context.setDefaultTimeout(7000);
+  const ids = [], accepted = [], prompt = '记住你的名字是小米';
+  await context.route('**/*', async route => {
+    const req = route.request();
+    if (new URL(req.url()).origin !== origin) return route.abort();
+    if (req.method() !== 'POST' || req.url() !== origin + '/api/desk') return route.continue();
+    ids.push(req.postDataJSON().request_id);
+    if (ids.length > drops) return route.continue();
+    // Lose only the reply. The server really accepted the submission.
+    accepted.push((await route.fetch()).status());
+    await route.abort();
+  });
+  const named = page => page.waitForFunction(() => document.title === '小米' &&
+    document.querySelector('.brand-label').textContent === '小米' &&
+    document.querySelector('#goal').placeholder === '给 小米 发消息');
+  const page = await context.newPage();
+  await page.goto('/');
+  assert.equal(await page.locator('.brand-label').first().textContent(), 'Ulemi');
+  await page.fill('#goal', prompt);
+  await page.click('#create');
+  if (drops === 3) await page.locator('#desk-turns .desk-error').getByRole('button', {name: '重试'}).click();
+  await page.locator('#desk-turns [data-answered]').waitFor();
+  await named(page);
+  await page.close();
+  const reopened = await context.newPage();
+  await reopened.goto('/');
+  await named(reopened);
+  assert.deepEqual(accepted, Array(drops).fill(202));
+  assert.deepEqual(ids, Array(drops + 1).fill(ids[0]));
+  const history = await (await context.request.get('/api/desk')).json();
+  assert.deepEqual(history.map(r => [r.id, r.prompt, r.assistant_name]), [[ids[0], prompt, '小米']]);
+  const memory = await (await context.request.get('/api/memory')).json();
+  assert.equal(memory.assistant_name, '小米');
+  assert.deepEqual(memory.rules, []);
 });

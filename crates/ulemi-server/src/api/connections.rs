@@ -487,7 +487,7 @@ pub(super) fn proposal(
 const CHANGED: &str = "Account or confirmation changed";
 const REVOKED: &str = "Account authorization revoked. Reconnect your account.";
 
-pub(super) fn revoked(state: &State, id: &str, result: &Result<Value, String>) -> bool {
+pub(super) fn revoked<T>(state: &State, id: &str, result: &Result<T, String>) -> bool {
     result.as_ref().is_err_and(|e| e == REVOKED)
         && state
             .store
@@ -509,6 +509,22 @@ fn verify(state: &State, id: &str, rev: &str, approval: Option<&Value>) -> Resul
         return Err(CHANGED.into());
     }
     Ok(())
+}
+
+// The destination belongs to the caller's private tempdir. Never expose a
+// partial download, overwrite an existing file or publish after an unlink.
+pub(super) async fn drive_download(
+    state: &State,
+    file: &str,
+    path: &std::path::Path,
+) -> Result<&'static str, String> {
+    google::plan("drive_get", &json!({"file_id":file}))?;
+    let record = connected(state, &state.store.snapshot(), "drive")
+        .filter(|r| r["source"] == "oauth")
+        .cloned()
+        .ok_or("Connect Google Drive first")?;
+    let access = cloud::token(state, "drive", record).await?;
+    cloud::download(state, file, path, access).await
 }
 
 pub(super) async fn execute(

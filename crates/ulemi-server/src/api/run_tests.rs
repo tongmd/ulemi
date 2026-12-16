@@ -625,6 +625,14 @@ async fn memory_markdown_is_private_atomic_and_authoritative_after_restart() {
         StatusCode::CONFLICT
     );
     assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+    assert_eq!(memory::name(&state), "Luna");
+    memory::rename(&state, "Luna Two").await.unwrap();
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .contains("Prefer walking")
+    );
+    memory::rename(&state, "Luna").await.unwrap();
     drop(state);
     let state = open(reopen(&db).await).unwrap();
     assert_eq!(memory::name(&state), "Luna");

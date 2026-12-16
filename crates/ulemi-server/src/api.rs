@@ -33,6 +33,7 @@ mod memory;
 mod oauth;
 mod overview;
 mod phone;
+mod preview;
 mod provider;
 mod public_tools;
 #[cfg(test)]
@@ -70,6 +71,7 @@ pub struct State {
     providers: Arc<provider::Providers>,
     runs: agent::Runs,
     pub(super) guest: bool,
+    previews: preview::Previews,
     memory_writer: Arc<Mutex<()>>,
     memory_file: Option<Arc<memory::MemoryFile>>,
     streams: Arc<Mutex<HashMap<String, broadcast::Sender<Value>>>>,
@@ -97,6 +99,7 @@ impl State {
             providers,
             runs: agent::Runs::default(),
             guest,
+            previews: Arc::default(),
             memory_writer: Arc::default(),
             memory_file: None,
             streams: Arc::default(),
@@ -354,6 +357,12 @@ pub fn router(state: State) -> Router {
         )
         .route("/api/apps/{id}/ai", post(app_ai))
         .route("/api/apps/{id}/tools", post(actions::account_tool))
+        .route("/api/apps/{id}/preview", post(preview::open))
+        .route("/api/apps/{id}/preview/{key}/{page}", get(preview::page))
+        .route(
+            "/api/apps/{id}/preview/{key}",
+            axum::routing::delete(preview::close),
+        )
         .route("/api/apps/{id}/runs", post(agent::launch))
         .route("/api/apps/{id}/runs/{run}", get(agent::read))
         .route("/api/apps/{id}/runs/{run}/stop", post(agent::stop))

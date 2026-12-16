@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 
 const RECONNECT: &str = "Reconnect your account";
 const FAILED: &str = "Service request failed. Check account access and service availability.";
+const DRIVE: &str = "https://www.googleapis.com/drive/v3/files";
 static SLOTS: Semaphore = Semaphore::const_new(16);
 static CLIENT: LazyLock<reqwest::Result<Client>> = LazyLock::new(|| {
     Client::builder()
@@ -147,7 +148,6 @@ fn build(
             client.get(endpoint).query(&fields)
         });
     }
-    const DRIVE: &str = "https://www.googleapis.com/drive/v3/files";
     const TASKS: &str = "https://tasks.googleapis.com/tasks/v1";
     const CAL: &str = "https://www.googleapis.com/calendar/v3";
     const MAIL: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
@@ -395,6 +395,40 @@ fn normalize(name: &str, mut data: Value) -> Value {
     }
 }
 
+async fn send(
+    state: &State,
+    id: &str,
+    access: &Access,
+    request: RequestBuilder,
+) -> Result<reqwest::Response, String> {
+    let response = request
+        .bearer_auth(&access.token)
+        .send()
+        .await
+        .map_err(|_| FAILED)?;
+    if response.status() == StatusCode::UNAUTHORIZED {
+        if oauth::for_service(id) == Some("google") {
+            return Err(disconnect(state, id, access.record.clone()).await);
+        }
+        return Err(RECONNECT.into());
+    }
+    if !response.status().is_success() {
+        return Err(FAILED.into());
+    }
+    Ok(response)
+}
+
+async fn bounded(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
+    let mut raw = vec![];
+    while let Some(chunk) = response.chunk().await.map_err(|_| FAILED)? {
+        if raw.len() + chunk.len() > limit {
+            return Err("Result too large. Narrow your query.".into());
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    Ok(raw)
+}
+
 pub(super) async fn request(
     state: &State,
     id: &str,
@@ -406,27 +440,8 @@ pub(super) async fn request(
     let _slot = SLOTS.try_acquire().map_err(|_| "Account services busy")?;
     let client = CLIENT.as_ref().map_err(|_| FAILED)?;
     let request = build(client, name, args, argv)?;
-    let mut response = request
-        .bearer_auth(&access.token)
-        .send()
-        .await
-        .map_err(|_| FAILED)?;
-    if response.status() == StatusCode::UNAUTHORIZED {
-        if oauth::for_service(id) == Some("google") {
-            return Err(disconnect(state, id, access.record).await);
-        }
-        return Err(RECONNECT.into());
-    }
-    if !response.status().is_success() {
-        return Err(FAILED.into());
-    }
-    let mut raw = vec![];
-    while let Some(chunk) = response.chunk().await.map_err(|_| FAILED)? {
-        if raw.len() + chunk.len() > 2_097_152 {
-            return Err("Result too large. Narrow your query.".into());
-        }
-        raw.extend_from_slice(&chunk);
-    }
+    let response = send(state, id, &access, request).await?;
+    let raw = bounded(response, 2_097_152).await?;
     if String::from_utf8_lossy(&raw).contains(&access.token) {
         return Err(FAILED.into());
     }
@@ -435,6 +450,147 @@ pub(super) async fn request(
     }
     let data = serde_json::from_slice(&raw).map_err(|_| FAILED)?;
     Ok(normalize(name, data))
+}
+
+const MAX_FILE: u64 = 64 * 1024 * 1024;
+const TOO_LARGE: &str = "Drive files must not exceed 64 MiB";
+const INVALID: &str = "Unsupported or incomplete Drive file";
+const PDF: &str = "application/pdf";
+const PPT: &str = google::PRESENTATION_TYPES[0];
+const PPTX: &str = google::PRESENTATION_TYPES[1];
+const SLIDES: &str = google::PRESENTATION_TYPES[2];
+
+struct Media {
+    mime: &'static str,
+    format: &'static str,
+    magic: &'static [u8],
+    size: Option<u64>,
+}
+
+fn media(file: &str, data: &Value) -> Result<Media, String> {
+    if data["id"] != file || data["trashed"] != false || data["capabilities"]["canDownload"] != true
+    {
+        return Err("Drive download not permitted".into());
+    }
+    let (mime, format, magic): (_, _, &[u8]) = match data["mimeType"].as_str() {
+        Some(PDF | SLIDES) => (PDF, "pdf", b"%PDF-"),
+        Some(PPT) => (PPT, "ppt", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"),
+        Some(PPTX) => (PPTX, "pptx", b"PK\x03\x04"),
+        _ => return Err(INVALID.into()),
+    };
+    // Google-native file size does not describe the exported PDF.
+    let size = if data["mimeType"] == SLIDES || data["size"].is_null() {
+        None
+    } else {
+        let bytes = data["size"]
+            .as_str()
+            .ok_or(INVALID)?
+            .parse::<u64>()
+            .map_err(|_| INVALID)?;
+        if bytes > MAX_FILE {
+            return Err(TOO_LARGE.into());
+        }
+        Some(bytes)
+    };
+    Ok(Media {
+        mime,
+        format,
+        magic,
+        size,
+    })
+}
+
+async fn save_file(
+    mut response: reqwest::Response,
+    media: &Media,
+    path: &std::path::Path,
+) -> Result<tempfile::TempPath, String> {
+    use tokio::io::AsyncWriteExt;
+    let mime = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .ok_or(INVALID)?
+        .trim();
+    if response.status() != StatusCode::OK
+        || !(mime.eq_ignore_ascii_case(media.mime)
+            || mime.eq_ignore_ascii_case("application/octet-stream"))
+    {
+        return Err(INVALID.into());
+    }
+    if response.content_length().is_some_and(|n| n > MAX_FILE) {
+        return Err(TOO_LARGE.into());
+    }
+    // NamedTempFile creates exclusively with mode 0600 on Unix. TempPath
+    // removes the partial file on any error, including future cancellation.
+    let (file, temp) = tempfile::NamedTempFile::new_in(path.parent().ok_or(FAILED)?)
+        .map_err(|_| FAILED)?
+        .into_parts();
+    let mut output =
+        tokio::io::BufWriter::with_capacity(128 * 1024, tokio::fs::File::from_std(file));
+    let mut written = 0u64;
+    let mut magic = media.magic;
+    while let Some(chunk) = response.chunk().await.map_err(|_| FAILED)? {
+        written += chunk.len() as u64;
+        if written > MAX_FILE {
+            return Err(TOO_LARGE.into());
+        }
+        let n = magic.len().min(chunk.len());
+        magic = magic.strip_prefix(&chunk[..n]).ok_or(INVALID)?;
+        output.write_all(&chunk).await.map_err(|_| FAILED)?;
+    }
+    if !magic.is_empty() || media.size.is_some_and(|n| n != written) {
+        return Err(INVALID.into());
+    }
+    output.flush().await.map_err(|_| FAILED)?;
+    Ok(temp)
+}
+
+pub(super) async fn download(
+    state: &State,
+    file: &str,
+    path: &std::path::Path,
+    access: Access,
+) -> Result<&'static str, String> {
+    let _slot = SLOTS.try_acquire().map_err(|_| "Account services busy")?;
+    let client = CLIENT.as_ref().map_err(|_| FAILED)?;
+    let rev = access.record["revision"].as_str().ok_or(CHANGED)?;
+    let check = || verify(state, "drive", rev, None);
+    check()?;
+    let endpoint = url(DRIVE, &[file]);
+    let metadata = client.get(endpoint.clone()).query(&[
+        ("supportsAllDrives", "true"),
+        (
+            "fields",
+            "id,mimeType,size,trashed,capabilities(canDownload)",
+        ),
+    ]);
+    let response = send(state, "drive", &access, metadata).await?;
+    let raw = bounded(response, 16 * 1024).await?;
+    let data = serde_json::from_slice(&raw).map_err(|_| FAILED)?;
+    let media = media(file, &data)?;
+    let req = if data["mimeType"] == SLIDES {
+        client
+            .get(url(DRIVE, &[file, "export"]))
+            .query(&[("mimeType", PDF)])
+    } else {
+        client
+            .get(endpoint)
+            .query(&[("supportsAllDrives", "true"), ("alt", "media")])
+    };
+    check()?;
+    let response = send(
+        state,
+        "drive",
+        &access,
+        req.timeout(Duration::from_secs(90)),
+    )
+    .await?;
+    let temp = save_file(response, &media, path).await?;
+    check()?;
+    temp.persist_noclobber(path).map_err(|_| FAILED)?;
+    Ok(media.format)
 }
 
 #[cfg(test)]
@@ -454,6 +610,77 @@ mod tests {
     }
     fn json_body(req: &reqwest::Request) -> Value {
         serde_json::from_slice(req.body().unwrap().as_bytes().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn drive_download_validates_permission_format_and_private_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        let response = |mime: &str, bytes: &[u8]| {
+            axum::http::Response::builder()
+                .header(header::CONTENT_TYPE, mime)
+                .body(bytes.to_vec())
+                .unwrap()
+                .into()
+        };
+        let mut data = json!({"id":"f","mimeType":PDF,"size":"10","trashed":false,
+            "capabilities":{"canDownload":true}});
+        for (mime, format, bytes) in [
+            (PDF, "pdf", b"%PDF-1.7\n\n"),
+            (SLIDES, "pdf", b"%PDF-1.5\n\n"),
+            (PPT, "ppt", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1\0\0"),
+            (PPTX, "pptx", b"PK\x03\x04slides"),
+        ] {
+            data["mimeType"] = json!(mime);
+            let file = media("f", &data).unwrap();
+            assert_eq!(file.format, format);
+            assert_eq!(file.size.is_none(), mime == SLIDES);
+            let temp = save_file(response(file.mime, bytes), &file, &path)
+                .await
+                .unwrap();
+            assert!(!path.exists());
+            temp.persist_noclobber(&path).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+            }
+            let again = save_file(response("application/octet-stream", bytes), &file, &path)
+                .await
+                .unwrap();
+            assert!(again.persist_noclobber(&path).is_err());
+            std::fs::remove_file(&path).unwrap();
+            assert!(
+                save_file(response("text/html", bytes), &file, &path)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                save_file(response(file.mime, b"<html>oops"), &file, &path)
+                    .await
+                    .is_err()
+            );
+            if mime != SLIDES {
+                assert!(
+                    save_file(response(file.mime, &bytes[..9]), &file, &path)
+                        .await
+                        .is_err()
+                );
+            }
+            assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        }
+        assert!(media("other", &data).is_err());
+        for (key, value) in [
+            ("mimeType", json!("text/html")),
+            ("size", json!((MAX_FILE + 1).to_string())),
+            ("capabilities", json!({"canDownload":false})),
+            ("trashed", json!(true)),
+        ] {
+            let mut denied = data.clone();
+            denied[key] = value;
+            assert!(media("f", &denied).is_err());
+        }
     }
     #[test]
     fn drive_presentations_are_fixed_filtered_pages() {

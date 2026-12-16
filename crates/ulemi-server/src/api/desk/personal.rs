@@ -77,30 +77,139 @@ fn standalone(s: &str) -> bool {
     )
 }
 
-fn requested_name(s: &str) -> Option<&str> {
-    let s = after(
+// Only consume complete clauses at the beginning of the user's message.
+// A bare "改名为" inside an app could refer to the selected file or app.
+fn name_target(mut s: &str, in_app: bool) -> Option<(&str, bool)> {
+    while let Some(rest) = after(
         s,
         concat!(
-            "change your name to |i want to call you |rename yourself to |your name is now |",
-            "your new name is |i will call you |i'll call you |call yourself |your name is |请把你的名字改成|",
-            "把你的名字改成|把你的名字改为|从现在开始你叫|以后你的名字是|你的新名字是|你的名字改成|我给你取名叫|把你改名为|以后你就叫|以后我叫你|把名字改成|以后你叫做|给你改名叫|",
-            "请改名叫|改名字叫|你改名叫|你改名为|以后你叫|以后叫你|改名叫|改名为|你就叫|改名成|你以后就叫|你以后叫"
+            "请你把|麻烦你把|请|麻烦|帮我|从现在开始|从现在起|从今天开始|从今天起|以后|今后|记住|",
+            "please |please,|from now on,|from now on |remember that |remember |remember,|remember:"
         ),
-    )?;
-    let name = s
-        .trim_end_matches(['吧', '啦', '哦'])
-        .trim()
-        .trim_matches(['“', '”', '"', '「', '」', '‘', '’', '\''])
-        .trim();
-    (standalone(name)
-        && !name.is_empty()
-        && name.split_whitespace().count() <= 4
-        && name.chars().count() <= 32
-        && !any(
-            name,
-            concat!("什么|啥|怎么|是不是|还是|比较|好不好|给我|？|、|做什么|帮忙|的名字|哪|不是|对不对|行不行|叫什么|帮我|怎么样|对吧|好么|为啥|真的|并且|或者| if | or |"," please| instead| and | is |?|!"))
-        && safe_fact(name))
-    .then_some(name)
+    ) {
+        s = rest;
+    }
+    if let Some(name) = after(
+        s,
+        concat!(
+            "change your name to |change your nickname to |set your name to |set your nickname to |",
+            "rename yourself to |rename yourself |your name is now |your new name is |your nickname is |",
+            "your name is |i want to call you |i will call you |i’ll call you |i'll call you |call yourself "
+        ),
+    ) {
+        return Some((name, false));
+    }
+    if let Some(name) = after(s, "我以后叫你|我今后叫你|我想叫你|我会叫你|我叫你|叫你")
+    {
+        return Some((name, true));
+    }
+    let s = after(s, "把|将").unwrap_or(s);
+    let target = after(s, "我给你|给你|帮你|你|我的助手|助手");
+    if target.is_none() && in_app {
+        return None;
+    }
+    let s = target.unwrap_or(s);
+    let s = after(s, "以后|今后|现在").unwrap_or(s);
+    let name = if let Some(noun) = after(s, "的新名字|的新昵称|的名字|的昵称|名字|昵称")
+    {
+        after(noun, "改成|改为|改叫|换成|换为|设为")
+            .or_else(|| target.and_then(|_| after(noun, "就叫|叫做|叫|现在是|是")))
+    } else if let Some(verb) = after(s, "改个名字|改名字|改名") {
+        if let Some(name) = after(verb, "叫做|叫|为|成") {
+            return Some((name, false));
+        }
+        if !in_app
+            && target.is_none()
+            && !any(
+                verb,
+                "失败|成功|问题|之后|提示|无效|没|又|好|后|错误|结果|不了|怎么|方法|入口|历史|操作|记录|了吗|功能|流程|设置|为|成|叫",
+            )
+        {
+            return Some((verb, true));
+        }
+        None
+    } else if target.is_some() {
+        if let Some(name) = after(s, "就叫|叫做|叫") {
+            return Some((name, true));
+        }
+        after(s, "起个名字叫|取个名字叫|取名叫|取名为|起名叫|起名为")
+    } else {
+        None
+    }?;
+    Some((name, false))
+}
+
+fn requested_name(s: &str, in_app: bool) -> Option<String> {
+    if s.len() > 512 || s.chars().any(char::is_control) {
+        return None;
+    }
+    // Dictation may separate Chinese characters or repeat English spaces.
+    let mut words = String::new();
+    for word in clean(s).split_whitespace() {
+        if !words.is_empty()
+            && (words.ends_with(|c: char| c.is_ascii()) || word.starts_with(|c: char| c.is_ascii()))
+        {
+            words.push(' ');
+        }
+        words.push_str(word);
+    }
+    let (raw, short) = name_target(&words, in_app)?;
+    if raw.ends_with("对吧") || raw.ends_with("是吧") {
+        return None;
+    }
+    let mut name = raw.trim_end_matches(['吧', '啦', '哦']).trim();
+    for (start, end) in [
+        ('“', '”'),
+        ('「', '」'),
+        ('『', '』'),
+        ('‘', '’'),
+        ('"', '"'),
+        ('\'', '\''),
+    ] {
+        if let Some(rest) = name.strip_prefix(start) {
+            name = rest.strip_suffix(end)?.trim();
+            break;
+        }
+    }
+    const NON_NAMES: &str = concat!(
+        "if or not never no what why how who right correct please instead is file app to don't don’t ",
+        "now maybe when later tomorrow tonight back soon today a an on"
+    );
+    let lower = name.to_lowercase();
+    if !name.starts_with(char::is_alphanumeric)
+        || !name.ends_with(char::is_alphanumeric)
+        || !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '·' | '\'' | '’'))
+        || name.chars().count() > 32
+        || name.split_whitespace().count() > 4
+        || !standalone(&lower)
+        || !safe_fact(name)
+        || any(
+            &lower,
+            concat!(
+                "什么|啥|如何|还是|比较|给我|帮忙|的名字|哪|不|别|好么|为啥|真的|并且|或者|",
+                "文件|应用|改名|改成|改为|翻译|改写|举例|其实|的话|好嘛|可否|而是"
+            ),
+        )
+        || lower
+            .split_whitespace()
+            .any(|w| NON_NAMES.split_ascii_whitespace().any(|p| w == p))
+    {
+        return None;
+    }
+    // "你叫" can also ask the assistant to summon someone or perform a task.
+    if short
+        && ((!name.is_ascii() && name.chars().count() > 4)
+            || name.contains(' ')
+            || any(
+                name,
+                "我|他|她|你|帮|让|把|去|来|醒|车|外卖|起床|开|电话|发|做|说|看|问|吃|订|错|了|谁|啊|呀|嘛|给|个|一下",
+            ))
+    {
+        return None;
+    }
+    Some(name.to_owned())
 }
 
 fn answer(s: impl Into<String>) -> Value {
@@ -130,9 +239,9 @@ pub(super) async fn local(state: &State, q: &Question) -> Api<Option<Value>> {
             "记得以后|请记住|请记得|记一下|记住"
         ),
     );
-    let name = requested_name(save.unwrap_or(s));
+    let name = requested_name(save.unwrap_or(s), q.focus.is_some());
     if reset || name.is_some() {
-        memory::rename(state, name.unwrap_or_default()).await?;
+        memory::rename(state, name.as_deref().unwrap_or_default()).await?;
         let name = memory::name(state);
         let mut reply = memory_reply(if en {
             format!("I’ll go by {name} from now on.")
@@ -197,7 +306,10 @@ pub(super) async fn local(state: &State, q: &Question) -> Api<Option<Value>> {
     );
     let forget = after(s, "请忘掉|忘掉|请忘记|忘记|删除记忆|forget that |forget ");
     let fact = save.unwrap_or(s);
-    let explicit = save.is_some() && !any(s, "?|？|吗|如何|怎么|什么|不要记|别记");
+    // A rejected assistant-name command must not become a user preference.
+    let explicit = save.is_some_and(|fact| {
+        after(fact, "你的名字|你的昵称|你叫|your name |your nickname ").is_none()
+    }) && !any(s, "?|？|吗|如何|怎么|什么|不要记|别记");
     let auto = standalone(&lower)
         && fact_statement(s)
         && !any(
@@ -464,4 +576,122 @@ pub(super) async fn dispatch(
         return remember(state, clean(&q.prompt), en).await;
     }
     Err(bad_reply())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn names_update_the_assistant_without_adding_preference_rules() {
+        let _ = rustls_rustcrypto::provider().install_default();
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::new(Store::open(dir.path().join("test.redb"), 16).unwrap(), None);
+        let mut q: Question =
+            serde_json::from_value(json!({"request_id":"name","prompt":""})).unwrap();
+        for (prompt, expected) in [
+            ("记住你的名字是小米", "小米"),
+            ("你叫小豆", "小豆"),
+            ("把助手名字改成小鹿", "小鹿"),
+            ("改名小雪", "小雪"),
+            ("请你以后叫小太阳", "小太阳"),
+            ("帮你改个名字叫小奶糖", "小奶糖"),
+            ("给你起个名字叫小舟", "小舟"),
+            ("你的名字叫阿福", "阿福"),
+            ("把你的昵称改成小雨", "小雨"),
+            ("给你改名为阿茶", "阿茶"),
+            ("我以后叫你石头", "石头"),
+            ("从现在开始，你叫小蓝。", "小蓝"),
+            ("帮我把你的名字改成冰冰", "冰冰"),
+            ("把名字改为「小松」吧！", "小松"),
+            ("改名为 小白", "小白"),
+            ("叫你 阿布", "阿布"),
+            ("你以后就叫“豆豆”啦。", "豆豆"),
+            ("请记住， 你 的 名字 是：『小 雨』。", "小雨"),
+            ("我给你取名叫雪球", "雪球"),
+            ("改名叫other-identity", "other-identity"),
+            ("Please remember that your name is ‘Blue Sky’.", "Blue Sky"),
+            ("From now on, I'll call you Kit.", "Kit"),
+            ("Please change your nickname to 团团.", "团团"),
+            ("Your   new name is \"Ocean Blue\"!", "Ocean Blue"),
+        ] {
+            q.prompt = prompt.into();
+            let result = local(&state, &q).await.unwrap();
+            assert_eq!(
+                result.unwrap_or_default()["assistant_name"],
+                expected,
+                "{prompt}"
+            );
+            assert_eq!(memory::name(&state), expected);
+        }
+        for prompt in [
+            "你叫什么？",
+            "记住你的名字不是小白",
+            "Remember your name is not Sam",
+        ] {
+            q.prompt = prompt.into();
+            local(&state, &q).await.unwrap();
+        }
+        assert!(memory::rules(&state).is_empty());
+        q.prompt = "我叫小米".into();
+        local(&state, &q).await.unwrap();
+        assert_eq!(memory::rules(&state)[0]["text"], "我叫小米");
+        assert_eq!(memory::name(&state), "Ocean Blue");
+    }
+
+    #[test]
+    fn ambiguous_or_non_assistant_targets_never_rename() {
+        for prompt in [
+            "你叫什么名字？",
+            "你叫啥",
+            "你叫小豆吗",
+            "你叫小豆对吧",
+            "你叫小豆还是小米",
+            "把你的名字改成小雨好不好",
+            "不要把你的名字改成小米",
+            "你的名字不是小李",
+            "我的名字是小豆",
+            "叫我小米",
+            "你叫我小豆",
+            "以后你就叫我阿福",
+            "你叫醒我",
+            "你叫个车",
+            "你叫小明来",
+            "你叫他吃饭",
+            "叫你帮个忙",
+            "把这个应用改名为天气",
+            "帮我把文件改名为小米",
+            "改名为报告.pptx",
+            "改名失败了",
+            "改名没成功",
+            "改名操作",
+            "改名为",
+            "改名文件",
+            "请你帮我找人",
+            "如果你叫阿福",
+            "翻译：你叫小豆",
+            "“你叫团团”",
+            "你叫小豆，再发邮件",
+            "你叫“无尾引号",
+            "你叫小蓝\n不要保存",
+            "你的名字是密码123456",
+            "What is your name?",
+            "Your name is Sam, right?",
+            "Your name is NOT Sam",
+            "Don't rename yourself to Bob",
+            "I will call you later",
+            "Call yourself a cab",
+            "Rename my file to Kitty",
+            "Call me Kitty",
+            "My name is Kitty",
+        ] {
+            assert_eq!(requested_name(prompt, false), None, "{prompt}");
+        }
+        assert_eq!(requested_name("改名为小米", true), None);
+        assert_eq!(requested_name("把名字改为周报", true), None);
+        assert_eq!(
+            requested_name("请把你的昵称改成小雨", true).as_deref(),
+            Some("小雨")
+        );
+    }
 }

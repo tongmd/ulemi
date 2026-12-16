@@ -240,7 +240,12 @@ impl MemoryFile {
     }
 
     fn commit(&self, current: &Document, tx: Mutation) -> Api<()> {
-        if read_file(&self.path).map_err(|_| Error::Storage)? != current.raw {
+        let disk = read_file(&self.path).map_err(|_| Error::Storage)?;
+        if disk != current.raw {
+            // Keep the external edit and let the next request see it. The
+            // conflicting write itself must never overwrite the new document.
+            let latest = Document::parse(disk).ok_or(Error::Storage)?;
+            self.live.store(Arc::new(latest));
             return Err(Error::Conflict.into());
         }
         let mut next = current.clone();

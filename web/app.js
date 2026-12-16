@@ -156,7 +156,13 @@ async function api(url, method = 'GET', data) {
     options.headers = {'Content-Type':'application/json'};
     options.body = JSON.stringify(data);
   }
-  const response = await (mobileRequest && method !== 'GET' ? mobileRequest(url,options) : fetch(url,options));
+  let response;
+  try {
+    response = await (mobileRequest && method !== 'GET' ? mobileRequest(url,options) : fetch(url,options));
+  } catch (cause) {
+    if (!(cause instanceof TypeError)) throw cause;
+    throw new Error(bilingual('连接中断，请检查网络后重试。','Connection interrupted. Check your network and retry.'),{cause});
+  }
   if (response.ok) return response.status === 204 ? undefined : response.json();
   const body = await response.json().catch(() => ({}));
   const error = new Error(body.error || `${t('requestFailed')} (${response.status})`);
@@ -663,16 +669,24 @@ async function route() {
     return refreshGallery();
   }
   const path = '/api/apps/' + id;
-  const app = await api(path).catch(error=>{
-    if (error.status!==404 || seq!==loadSequence) throw error;
-    history.replaceState(null,'','/');
-    controls();
-    notice(bilingual('此应用已移除。请从工作区重新选择。','This app was removed. Choose another in your workspace.'));
-  });
-  if (!app || seq!==loadSequence) return;
   const previous = views.get(id);
-  const reuse=previous?.version===app.version;
-  const stored = reuse ? await syncRecords(previous) : await api(path+'/records');
+  let app,stored,reuse;
+  try {
+    app = await api(path);
+    if (seq!==loadSequence) return;
+    reuse=previous?.version===app.version;
+    stored = reuse ? await syncRecords(previous) : await api(path+'/records');
+  } catch (error) {
+    if (seq!==loadSequence) return;
+    history.replaceState(null,'',deskView==='apps' ? '/#apps' : '/');
+    goal.value=homeDraft;
+    controls();
+    goal.oninput();
+    notice(error.status===404
+      ? bilingual('此应用已移除。请从工作区重新选择。','This app was removed. Choose another in your workspace.')
+      : error.message);
+    return;
+  }
   if (seq !== loadSequence) return;
   if (reuse) {
     current = previous;
@@ -960,9 +974,22 @@ function confirmTool(node,row) {
     actions.append(approve,decline);
   });
 }
-async function askDesk(prompt,restore,owner) {
+// Retry a dropped transport only for a read or a submission with a stable
+// request id. A new user turn must not inherit the previous turn's body.
+const interrupted = e => !e.status || [502,503,504].includes(e.status);
+async function deskFetch(send,active) {
+  for (let attempt=0;;attempt++) {
+    try {return await send();}
+    catch(error) {
+      if (attempt>=2 || !interrupted(error)) throw error;
+      await new Promise(resolve=>setTimeout(resolve,attempt ? 1200 : 350));
+      if (!active()) throw error;
+    }
+  }
+}
+async function askDesk(prompt,restore,owner,retry) {
   if (owner && owner!==current) return;
-  const ticket = restore ? 0 : ++renameRequest;
+  const ticket = restore && !retry ? 0 : ++renameRequest;
   const parent = turns.querySelectorAll('[data-answered]');
   const id = restore || requestId();
   const turn = addTurn(id,prompt,owner);
@@ -976,15 +1003,18 @@ async function askDesk(prompt,restore,owner) {
     }
   };
   const visible = () => turn.isConnected && (!owner || (current===owner && owner.chat===turn));
-  const poll = () => api('/api/desk/' + encodeURIComponent(id));
+  const poll = () => deskFetch(()=>api('/api/desk/' + encodeURIComponent(id)),visible);
+  let body=retry;
   try {
     const device_status=restore ? undefined : await deskDeviceStatus();
     if (owner && !visible()) return drop();
-    let row = restore ? await poll() : await api('/api/desk','POST',{
+    if (!restore) body={
       ...(owner ? {focus:{id:owner.id,version:owner.version},selection:contextFor(owner),parent_id:owner.chatParent}
         : {...consumeDeskModes(),parent_id:parent[parent.length-1]?.dataset.id}),
       prompt,request_id:id,locale,local_time:new Date().toString(),device_status
-    });
+    };
+    let row = body ? await deskFetch(()=>api('/api/desk','POST',body),visible) : await poll();
+    body=null;
     turn.firstChild.textContent = row.prompt;
     async function settled(receipt) {
       while (receipt.status === 'running' && turn.isConnected) {
@@ -1011,9 +1041,11 @@ async function askDesk(prompt,restore,owner) {
     if (!turn.isConnected) return;
     if (row.status !== 'done') {
       if (row.trace_id) turn.append(runDetail(row));
-      throw new Error(row.error || t('failed'));
+      pending.className='desk-error';
+      pending.textContent=row.error || t('failed');
+      return;
     }
-    if (!restore && ticket >= appliedRename) {
+    if (ticket && ticket >= appliedRename) {
       if (typeof row.assistant_name === 'string') acceptRename(ticket,row.assistant_name);
       else {
         appliedRename = ticket;
@@ -1060,10 +1092,11 @@ async function askDesk(prompt,restore,owner) {
     pending.className = 'desk-error';
     pending.textContent = error.message;
     if (!error.status || error.status >= 500) {
-      pending.append(button(locale === 'zh' ? '查看进度' : 'Check progress','quiet',() => {
+      if (interrupted(error)) pending.textContent=tr('连接中断，消息还在这里。','Connection interrupted. Your message is still here.');
+      pending.append(button(body ? tr('重试','Retry') : tr('查看进度','Check progress'),'quiet',() => {
         const text = turn.firstChild.textContent;
         drop();
-        void askDesk(text,id,owner);
+        void askDesk(text,id,owner,body);
       }));
     }
   }
@@ -1166,12 +1199,13 @@ function followRuns() {
       if (row.status!=='running' || active.has(path)) await onRun(row);
     }
   }
-  if (!android) {
+  if (!android && !iosPhone) {
     const stream = new EventSource('/api/runs/events');
     stream.onmessage = safe(e => apply(JSON.parse(e.data)));
     return;
   }
-  // Some Android WebViews bypass request interception for EventSource.
+  // Native web views can lose a long-lived stream during network changes.
+  // Poll while visible, and fetch one fresh snapshot when resuming.
   let timer, refreshing = false;
   async function refresh() {
     if (refreshing || document.hidden) return;
@@ -1718,7 +1752,7 @@ async function memoryDrawer() {
   feedback.hidden = true;
   const list = element('div','memory-list');
   panel.replaceChildren(form,learning,file,add,feedback,list);
-  name.oninput = text.oninput = sync;
+  name.onchange = name.oninput = text.oninput = sync;
   sync();
   showRules();
 
@@ -1786,7 +1820,15 @@ async function memoryDrawer() {
     tell('');
     result.hidden = true;
     try {
-      const next = await api('/api/memory','PUT',payload);
+      let next;
+      try {next=await api('/api/memory','PUT',payload);}
+      catch(error) {
+        if (!rename || !interrupted(error)) throw error;
+        // A lost response can follow a successful write. Check before asking
+        // the user to save again, without overwriting another device's edit.
+        next=await deskFetch(()=>api('/api/memory'),active);
+        if (next.assistant_name!==(payload.assistant_name || 'Ulemi')) throw error;
+      }
       if (rename) acceptRename(rename,next.assistant_name);
       if (!active()) return;
       state = next;
@@ -1796,8 +1838,11 @@ async function memoryDrawer() {
       if ('text' in payload || payload.forget) showRules(payload.id);
       if (file.open) void readFile();
       tell(t('saved'),false,target);
-    } catch {
-      if (active()) tell(t('unsaved'),true,target);
+    } catch (error) {
+      if (rename && error.status===409) await refreshAssistant();
+      if (active()) tell(error.status===409
+        ? tr('记忆已更新，请核对后再保存。','Memory changed. Review and save again.')
+        : rename && interrupted(error) ? tr('尚未确认保存，请检查网络后重试。','Save not confirmed. Check your connection and retry.') : t('unsaved'),true,target);
     } finally {
       panel.ariaBusy = 'false';
       controls.forEach(el=>el.disabled=false);
@@ -1806,6 +1851,80 @@ async function memoryDrawer() {
     }
   }
 }
+// Preview pixels stay in the authenticated shell. The sandbox receives only
+// success or failure after the first page has actually loaded.
+async function openDriveFile(app,file) {
+  if (app!==current || !/^[\w-]{1,256}$/.test(file)) throw new Error(t('canceled'));
+  const path='/api/apps/'+app.id+'/preview';
+  const pane=titled(tr('文件预览','File preview'));
+  const status=element('p','link-hint',tr('正在打开云盘文件…','Opening file from Drive…'));
+  status.role='status';
+  const link=sourceLink('https://drive.google.com/open?id='+file,tr('在 Google 云盘中打开','Open in Google Drive'));
+  const controls=element('div','actions');
+  const dialog=$('#drawer');
+  const active=()=>current===app && dialog.open && pane.contains(status);
+  pane.append(status,link);
+  let base,picture;
+  const release=()=>{
+    picture?.remove();
+    if (base) void api(base,'DELETE').catch(()=>{});
+    base=null;
+  };
+  dialog.addEventListener('close',release,{once:true});
+  try {
+    const doc=await api(path,'POST',{version:app.version,file});
+    if (doc.key) base=path+'/'+doc.key;
+    if (!active()) throw new Error(t('canceled'));
+    if (doc.connection) {
+      renderConnectionCard(pane,doc);
+      throw new Error(t('connectionOff'));
+    }
+    if (!doc.key || !Number.isInteger(doc.pages) || doc.pages<1) throw new Error(t('requestFailed'));
+    const label=element('span');
+    const previous=button(tr('上一页','Previous'),'quiet',()=>void move(-1));
+    const next=button(tr('下一页','Next'),'quiet',()=>void move(1));
+    next.id='drive-next';
+    previous.id='drive-prev';
+    controls.append(previous,label,next);
+    let index=0;
+    async function show(n){
+      previous.disabled=next.disabled=true;
+      const img=element('img','a2-image');
+      img.alt=tr('第 '+n+' 页','Page '+n);
+      img.src=base+'/'+n;
+      await img.decode();
+      if (!active() || !img.naturalWidth) throw new Error(t('requestFailed'));
+      index=n;
+      picture?.replaceWith(img);
+      picture=img;
+      label.textContent=n+' / '+doc.pages;
+      status.hidden=true;
+      previous.disabled=n===1;
+      next.disabled=n===doc.pages;
+    }
+    async function move(delta){
+      try {await show(index+delta);}
+      catch {
+        if (!active()) return;
+        status.hidden=false;
+        status.textContent=tr('这一页加载失败，请重试或重新打开文件。','Page unavailable. Try again or reopen the file.');
+        previous.disabled=index<=1;
+        next.disabled=index>=doc.pages;
+      }
+    }
+    await show(1);
+    link.before(picture,controls);
+  } catch(error) {
+    release();
+    if (active()) {
+      status.textContent=error.status===409?t('changed'):tr('暂时无法预览，请重试或在云盘中打开。','Preview unavailable. Try again or open in Drive.');
+      link.before(button(tr('重新打开','Retry'),'quiet',safe(()=>openDriveFile(app,file))));
+    }
+    throw error;
+  }
+}
+
+
 // The sandbox runtime transfers a private port before any app script runs.
 // Only the visible revision can receive a result. App HTML never sees credentials.
 function connectTools(app,port) {
@@ -1826,7 +1945,7 @@ function connectTools(app,port) {
         goal.focus();
       } else if (action==='openFile') {
         if (typeof file!=='string' || !/^[\w-]{1,256}$/.test(file)) return fail(t('requestFailed'));
-        sourceLink('https://drive.google.com/open?id='+file).click();
+        await openDriveFile(app,file);
       } else if (action==='tool') {
         const row=await api('/api/apps/'+app.id+'/tools','POST',{version:app.version,name,args});
         if (!foreground()) return fail(t('canceled'));
