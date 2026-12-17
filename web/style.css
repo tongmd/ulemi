@@ -3855,11 +3855,16 @@ dialog#drawer::backdrop {
 
 @supports (-webkit-touch-callout: none) {
   @media (max-width: 760px) {
-    dialog#drawer #drawer-body label.field:has(> input[type="datetime-local"]) {
+    dialog#drawer #drawer-body input:not([type="checkbox"]):not([type="radio"]),
+    dialog#drawer #drawer-body textarea {
+      font-size: 16px;
+    }
+
+    dialog#drawer #drawer-body label.field:has(> input:is([type="date"], [type="time"], [type="datetime-local"])) {
       grid-template-columns: minmax(0, 1fr);
     }
 
-    dialog#drawer #drawer-body label.field > input[type="datetime-local"] {
+    dialog#drawer #drawer-body label.field > input:is([type="date"], [type="time"], [type="datetime-local"]) {
       -webkit-appearance: none;
       appearance: none;
       box-sizing: border-box;
@@ -3876,7 +3881,7 @@ dialog#drawer::backdrop {
       text-align: center;
     }
 
-    dialog#drawer #drawer-body label.field > input[type="datetime-local"]::-webkit-date-and-time-value {
+    dialog#drawer #drawer-body label.field > input:is([type="date"], [type="time"], [type="datetime-local"])::-webkit-date-and-time-value {
       text-align: center;
     }
   }
