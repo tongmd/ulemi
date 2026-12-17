@@ -1,5 +1,8 @@
 (() => {
   'use strict';
+  // Set the language before the bundled app's opening html tag is parsed.
+  const lang = new URLSearchParams(location.search).get('lang');
+  if (lang === 'zh' || lang === 'en') document.documentElement.lang = lang;
   const data = new Map(Object.entries(window.__ulemiRecords));
   delete window.__ulemiRecords;
   const pending = new Map();

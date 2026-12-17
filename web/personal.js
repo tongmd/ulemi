@@ -924,6 +924,8 @@ async function taskDetails(s){
       const title=element('strong'),caption=element('span'),item=element('div','personal-row');
       title.append(sourceLink(source.url,source.title));
       caption.append(title);
+      const reason=plannerApi.paperReason(s.topic,source.title);
+      if(reason)caption.append(element('small','',reason));
       const info=lines[lines.indexOf(source.url)-2];
       if(/^\d{4}-\d{2}-\d{2}/.test(info))caption.append(element('small','',info.trim()));
       item.append(caption);details.append(item);
@@ -949,18 +951,20 @@ async function watchEditor(initial,hour=8,minute=0){
   topic.maxLength=120;
   const next=new Date();next.setHours(hour,minute,0,0);
   if(+next<Date.now())next.setDate(next.getDate()+1);
-  const clock=formInput(body,tr('每天','Every day'),localStamp(next).slice(-5),'time');
+  const zone=timeZone();
+  const clock=formInput(body,tr('每天','Every day')+' · '+zone,localStamp(next).slice(-5),'time');
   body.append(element('p','',tr('将主题发送到 Crossref。每条追踪独立保存，只标记有新论文的结果。','Sends the topic to Crossref. Each search is independent. Only new papers are flagged.')));
   const id=requestId();
   body.append(actionButton(tr('确认追踪','Start tracking'),async()=>{
     if(!topic.value.trim())return topic.focus();
     if(!clock.value)return clock.focus();
     const date=new Date(),[h,m]=clock.value.split(':').map(Number);
+    if(timeZone()!==zone)return watchEditor(topic.value,h,m);
     date.setHours(h,m,0,0);if(+date<=Date.now())date.setDate(date.getDate()+1);
     const ticket=await api('/api/library/paper-watch/open','POST',{locale,request_id:id});
     await listen(ticket.job_id);
     const app=await api('/api/apps/'+ticket.app_id);
-    await api('/api/apps/'+ticket.app_id+'/schedules','POST',{request_id:id,expected_version:app.version,action:'watch',topic:topic.value.trim(),time_zone:timeZone(),confirmed:true,first_at:+date,interval_ms:86400000});
+    await api('/api/apps/'+ticket.app_id+'/schedules','POST',{request_id:id,expected_version:app.version,action:'watch',topic:topic.value.trim(),time_zone:zone,confirmed:true,first_at:+date,interval_ms:86400000});
     await refreshGallery();await tasksDrawer();
   },'primary'));
 }
@@ -1343,6 +1347,19 @@ function textCommand(text){
   if(/^[。.!！]$/.test(body))body='';
   return {who,body,meeting:meeting&&!recipient?before:''};
 }
+function watchTopic(text,at){
+  if(at){
+    const index=text.indexOf(at.match);
+    if(index>=0)text=text.slice(0,index).replace(/\bat\s*$/i,'')+' '+text.slice(index+at.match.length);
+  }
+  return text.replace(/\b(?:daily|every (?:morning|day))\b/gi,' ')
+    .replace(/^[\s，,]+|[\s，。？,?!.]+$/g,'')
+    .replace(/^(?:(?:每天|每日|定期|每早|上午|早上|下午|晚上|帮我|请|看看?有没有|看看|有没有|搜索?|追踪|跟踪|检索|查询|查找|查|有关|关于|推送|推荐|订阅)[\s，,]*)+/,'')
+    .replace(/(?:相关)?的?(?:最新|新)?论文$/,'')
+    .replace(/^(?:track|search(?: for)?|find|monitor|send(?: me)?|check(?: for)?)\b\s*/i,'')
+    .replace(/^(?:(?:new|latest)\s+)?papers?\b(?:\s+(?:on|about)\b)?\s*|\s+(?:(?:new|latest)\s+)?papers?$/i,'')
+    .replace(/\s+/g,' ').trim();
+}
 async function personalMessage(prompt){
   const owner=current,active=phoneView();
   if(!owner && location.hash.startsWith('#app/'))throw new Error(t('working'));
@@ -1360,10 +1377,9 @@ async function personalMessage(prompt){
      (building&&(!sms||!sms.body))||(!sms&&/怎么|如何|建议|原理|教程|合适吗|适合吗|有什么技巧|有什么好处|要不要|是否应该/.test(text)))return answer();
   const at=parseHour(text);
   const watch=!sms&&/(论文|paper|arxiv)/i.test(text)&&/每天|每日|定期|每早|daily|every (morning|day)/i.test(text)&&
-    /追踪|跟踪|搜|查|检索|推送|推荐|订阅|track|search|find|monitor|send/i.test(text)&&!/暂停|停止|取消|别再|关闭|stop|cancel|pause/i.test(text);
+    /追踪|跟踪|搜|查|检索|推送|推荐|订阅|看看?有没有|\b(?:track|search|find|monitor|send|check)\b/i.test(text)&&!/暂停|停止|取消|别再|关闭|stop|cancel|pause/i.test(text);
   if(!owner&&watch){
-    const topic=text.replace(at?.match||'','').replace(/每天|每日|定期|每早|上午|早上|下午|晚上|帮我|请|搜索|追踪|跟踪|检索|查询|查找|查|最新|新?论文|有关|相关|关于|推送|推荐|订阅|看看|有没有|[，。？,?]|(?:daily|every (morning|day)|find|papers? on|track|new papers?|about)\b/gi,'').replace(/的$/,'').trim();
-    return watchEditor(topic,at?.hour,at?.minute);
+    return watchEditor(watchTopic(text,at),at?.hour,at?.minute);
   }
   if(!owner&&/^(?:打开唱片小屋|放首歌|播放音乐|听歌|play music)[。.!！]?$/i.test(text))return generate({demo:'sound-shelf'});
   const people=text.match(/^(?:(?:查找|搜索|找|查)(?:一下)?(?:联系人|通讯录)|(?:find|search(?: for)?) (?:a )?contact(?: named)?\b)[：:\s]*/i);

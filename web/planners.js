@@ -839,6 +839,16 @@ const plannerApi = (() => {
     return { papers, unparsed: leftovers.join('\n') };
   }
 
+  function paperReason(topic, title) {
+    const lower = title.toLowerCase();
+    const matches = new Map();
+    for (const word of topic.split(/\s+/)) {
+      const key = word.toLowerCase();
+      if (key && lower.includes(key) && !matches.has(key)) matches.set(key, word);
+    }
+    return matches.size ? tr('标题包含“', 'Title contains “') + [...matches.values()].join(tr('”、“', '”, “')) + '”' : '';
+  }
+
   function collectPapers(app) {
     const store = storeOf(app);
     const byDoi = new Map();
@@ -1095,9 +1105,8 @@ const plannerApi = (() => {
         };
         addRow(tr('来源期刊', 'Venue'), paper.venue, false);
         addRow(tr('发布日期', 'Date'), paper.date, false);
-        const words = paper.topic.split(/\s+/).filter(w=>w && paper.title.toLowerCase().includes(w.toLowerCase()));
         addRow(tr('检索主题', 'Topic'), paper.topic, false);
-        if (words.length) addRow(tr('入选原因','Why this paper'),tr('标题包含“','Title contains “')+words.join(tr('”、“','”, “'))+'”',false);
+        addRow(tr('入选原因', 'Why this paper'), paperReason(paper.topic, paper.title), false);
         addRow('DOI', paper.doi, true);
 
         const safeUrl = safeHttpsUrl(paper.url);
@@ -1213,7 +1222,7 @@ const plannerApi = (() => {
     else if (state.kind === 'papers') refreshPapers(app, state);
   }
 
-  return { decoratePlanner, refreshPlanner, tripCover, chatDay, adjustDay };
+  return { decoratePlanner, refreshPlanner, tripCover, chatDay, adjustDay, paperReason };
 })();
 
 function decoratePlanner(app) { return plannerApi.decoratePlanner(app); }

@@ -526,7 +526,8 @@ function language() {
   renderAssistant();
   for (const node of document.querySelectorAll('[data-text]')) node.textContent = t(node.dataset.text);
   $('#language').textContent = t('language');
-  for (const [id,key] of Object.entries({language:'language',menu:'menu',search:'search',cards:'apps',
+  for (const node of document.querySelectorAll('#menu-panel,.nav-group')) node.setAttribute('aria-label',tr('主导航','Main navigation'));
+  for (const [id,key] of Object.entries({language:'language',menu:'menu',search:'search',cards:'apps',activity:'activity',manage:'manage',
     'close-app':'close','close-drawer':'close',expand:document.body.classList.contains('expanded')?'shrink':'expand'})) {
     $('#'+id).setAttribute('aria-label',t(key));
   }
@@ -729,6 +730,7 @@ function frameFor(app,preview=false) {
   });
   frame.setAttribute('sandbox','allow-scripts');
   frame.src = '/runtime/' + app.id + (preview ? '?preview=' : '?v=') + app.version;
+  if (/^<html [^>\n]*\bdata-tool=/.test(app.spec.html)) frame.src += '&lang=' + locale;
   return frame;
 }
 function renderStage() {

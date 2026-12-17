@@ -476,6 +476,9 @@ test('regional language follows the device unless the user picks a language', {t
   assert.deepEqual(await state(), ['zh-CN', null]);
   await select('en');
   assert.deepEqual(await state(), ['en', 'en']);
+  for (const [selector,label] of [['.nav-group','Main navigation'],['#activity','Activity'],['#manage','Manage']]) {
+    assert.equal(await page.getAttribute(selector,'aria-label'),label);
+  }
   await page.reload();
   assert.deepEqual(await state(), ['en', 'en']);
   await select('auto');
@@ -488,6 +491,47 @@ test('regional language follows the device unless the user picks a language', {t
     await tab.goto(origin);
     assert.equal(await tab.locator('html').getAttribute('lang'), expected);
     await tab.close();
+  }
+});
+
+test('paper watches keep topic, local time and title matches separate', {timeout:30000}, async t=>{
+  const origin=await start(t,'http://127.0.0.1:1');
+  const browser=await chromium.launch().catch(()=>chromium.launch({channel:'chrome'}));
+  t.after(()=>browser.close());
+  for(const [locale,zone,cases] of [
+    ['zh-CN','Asia/Shanghai',[
+      ['每天早上八点看有没有新论文。','','08:00'],
+      ['每天早上八点看看有没有关于信息检索的新论文','信息检索','08:00'],
+      ['每天晚上八点半追踪 multimodal reasoning 新论文','multimodal reasoning','20:30']]],
+    ['en-US','America/New_York',[
+      ['Track papers on multimodal reasoning every morning at 8 am','multimodal reasoning','08:00'],
+      ['Search for new papers on large language models daily at 8:15 am','large language models','08:15'],
+      ['Find papers about object tracking every day at 4 pm','object tracking','16:00']]]
+  ]){
+    const page=await browser.newPage({locale,timezoneId:zone,isMobile:true,hasTouch:true,viewport:{width:360,height:760}});
+    page.setDefaultTimeout(4000);
+    const posts=[];
+    page.on('request',r=>{if(r.method()==='POST')posts.push(new URL(r.url()).pathname);});
+    await page.goto(origin);
+    const editor=page.locator('#drawer-body');
+    for(const [text,topic,clock] of cases){
+      await page.fill('#goal',text);
+      await page.tap('#create');
+      const input=editor.getByRole('textbox',{name:locale==='zh-CN'?'追踪主题':'Topic'});
+      assert.equal(await input.inputValue(),topic,text);
+      assert.equal(await editor.getByLabel(zone,{exact:false}).inputValue(),clock);
+      if(!topic){
+        await editor.getByRole('button',{name:'确认追踪'}).tap();
+        assert.ok(await input.evaluate(el=>el===document.activeElement));
+      }
+      await page.tap('#close-drawer');
+    }
+    assert.deepEqual(posts.filter(p=>/\/desk$|\/paper-watch\/open$|\/schedules$/.test(p)),[]);
+    assert.deepEqual(await page.evaluate(()=>[
+      plannerApi.paperReason('Model model graph','A MODEL of computation'),
+      plannerApi.paperReason('vision','A MODEL of computation')
+    ]),[locale==='zh-CN'?'标题包含“Model”':'Title contains “Model”','']);
+    await page.close();
   }
 });
 
@@ -520,6 +564,14 @@ test('app controls and composer use the current workspace without tool declarati
   }
   await page.goto(origin+'/#app/'+app_id);
   const frame=page.frameLocator('#canvas iframe');
+  await frame.getByRole('button',{name:'下一首',exact:true}).waitFor();
+  const english=await browser.newPage({locale:'en-US',timezoneId:'America/New_York',isMobile:true,viewport:{width:375,height:780}});
+  english.setDefaultTimeout(5000);
+  await english.goto(page.url());
+  const player=english.frameLocator('#canvas iframe');
+  await player.getByRole('button',{name:'Next',exact:true}).waitFor();
+  await player.getByRole('slider',{name:'Playback progress'}).waitFor();
+  await english.close();
   await frame.locator('body').evaluate(body=>{
     const button=document.createElement('button');
     button.id='read-drive';
