@@ -82,6 +82,7 @@ function initPersonal(){
   document.addEventListener('visibilitychange',()=>{
     if(document.hidden)return;
     if(drawerMode==='connections'&&!driveLinking)void safe(connectionsDrawer)();
+    if(drawerMode===tr('这台手机','This phone'))void safe(phoneDetails)();
     if(phoneSpace)void taskSnapshot();
   });
   setInterval(()=>{if(!document.hidden&&phoneSpace)void taskSnapshot();},60000);
@@ -360,6 +361,11 @@ function allowed(action,status){
   const value=status[phoneScopes[action][0]];
   return value==='granted'||(value==='limited'&&(action==='contacts.find'||(iosPhone&&action==='calendar.add')));
 }
+function phoneAccess(action,status){
+  if(action==='reminder')return iosPhone?status.reminderPermission:status.calendar;
+  return status[phoneScopes[action][0]];
+}
+const needsSettings=access=>access==='denied'||(!iosPhone&&access==='limited');
 function rememberScope(action,yes){
   deviceGrants[action]=yes;storeValue('scopes',deviceGrants);
 }
@@ -447,7 +453,12 @@ async function useScope(action,card,work){
   if(!active())return;
   if(deviceGrants[action] && allowed(action,status))return run(false,true);
   card.replaceChildren(element('h3','',tr(cn,en)),element('p','',tr('仅限本机，可在连接中撤销。','On this device only. Revoke in Connections.')));
-  if((action==='reminder' && iosPhone && status.reminderPermission==='denied') || status[kind]==='denied' || status[kind]==='unavailable'){
+  const access=phoneAccess(action,status);
+  if(access==='unavailable'){
+    card.replaceChildren(element('p','',tr('这台手机暂不支持该功能。','Unavailable on this phone.')));
+    return;
+  }
+  if(needsSettings(access)){
     card.append(actionButton(tr('打开手机设置','Phone settings'),()=>phoneRequest('settings')),
       actionButton(tr('重新检查','Check again'),()=>useScope(action,card,work)));
     return;
@@ -782,13 +793,21 @@ function serviceDetail(r,external,nativeLink){
   }
 }
 async function phoneDetails(status){
-  const body=titled(tr('这台手机','This phone'));body.append(goConnections());
+  const body=titled(tr('这台手机','This phone')),back=goConnections();
+  body.append(back);
   if(!status)status=await phoneRequest('status');
+  if(!back.isConnected||!$('#drawer').open)return;
   const scopes=group(),usage=storedValue('phoneUsage',{});
   for(const [action,[kind,cn,en]] of Object.entries(phoneScopes)){
     const active=allowed(action,status)&&deviceGrants[action];
+    const access=phoneAccess(action,status);
+    if(access==='unavailable'){
+      scopes.append(rowItem(tr(cn,en),tr('暂不可用','Unavailable')));
+      continue;
+    }
     const label=active?t('always'):allowed(action,status)?tr('每次询问','Ask each time'):tr('未授权','Not granted');
-    const change=actionButton(active?tr('撤销','Revoke'):t('always'),async()=>{
+    const change=needsSettings(access)?actionButton(tr('去设置','Settings'),()=>phoneRequest('settings')):
+      actionButton(active?tr('撤销','Revoke'):t('always'),async()=>{
       if(active)rememberScope(action,false);
       else{
         if(!allowed(action,status)) status=await phoneRequest('connect',{scopes:[action==='reminder'&&!iosPhone?'calendar':kind]});
@@ -1516,7 +1535,7 @@ function paintConnection(card,accounts,servers,status,info){
     const reminder=kind==='reminders',scope=reminder&&!iosPhone?'calendar':kind;
     const access=reminder&&iosPhone?status.reminderPermission:status[scope];
     if(access==='unavailable')return line(title,'unsupported');
-    if(access==='denied')return line(title,'permission',tr('去设置','Settings'),()=>phoneRequest('settings'));
+    if(needsSettings(access))return line(title,'permission',tr('去设置','Settings'),()=>phoneRequest('settings'));
     const actions=Object.keys(phoneScopes).filter(a=>phoneScopes[a][0]===kind);
     const granted=actions.filter(a=>allowed(a,status)&&deviceGrants.key&&deviceGrants[a]);
     if(granted.length)return line(title,'connected',manage,()=>phoneDetails(status),

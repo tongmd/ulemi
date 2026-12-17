@@ -681,6 +681,8 @@ test('interrupted phone setup resumes undecided permissions and reuses a lost bi
   page.setDefaultTimeout(5500);
   const native={calendar:'unknown',contacts:'unknown',reminders:false,reminderPermission:'unknown'};
   const prompts=[],keys=[];
+  let settings=0;
+  await page.exposeFunction('visitSettings',()=>{settings++;});
   await page.exposeFunction('nativeStatus',async scopes=>{
     if(scopes){
       prompts.push(scopes);
@@ -695,6 +697,7 @@ test('interrupted phone setup resumes undecided permissions and reuses a lost bi
   });
   await page.addInitScript(()=>{
     const postMessage=async({id,action,args})=>{
+      if(action==='settings')await window.visitSettings();
       const data=await window.nativeStatus(action==='connect'?args.scopes:null);
       return {phone:id,ok:true,data};
     };
@@ -726,6 +729,15 @@ test('interrupted phone setup resumes undecided permissions and reuses a lost bi
   await page.waitForFunction(()=>!!deviceGrants.key);
   assert.equal(await page.locator('#drawer[open]').count(),0);
   assert.deepEqual(await page.evaluate(()=>[deviceGrants['calendar.list'],deviceGrants['contacts.find'],deviceGrants.reminder,storedValue('phoneSetup',null)]),[true,false,true,null]);
+  await page.evaluate(()=>phoneDetails());
+  await press('去设置');
+  await page.waitForFunction(()=>!document.querySelector('#drawer-body button:disabled'));
+  assert.equal(settings,1);
+  native.contacts='granted';
+  await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+  await press('始终允许');
+  assert.equal(await page.evaluate(()=>deviceGrants['contacts.find']),true);
+  assert.equal(prompts.length,2);
 });
 
 test('generated phone controls open trusted sheets without exposing device results', {timeout:40000}, async t=>{
