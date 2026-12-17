@@ -459,6 +459,7 @@ async function validate() {
         return route.fulfill({contentType:'text/html', body:`
           <script>
             window.memory = new Map();
+            window.reads = [];
             window.bridgeCalls = {external:0,writes:0};
             function track(action) {
               if (action==='set' || action==='remove') bridgeCalls.writes++;
@@ -470,7 +471,7 @@ async function validate() {
               if (m?.bridge !== 'ulemi' || e.source!==document.querySelector('iframe')?.contentWindow) return;
               if (m.action==='tools' && e.ports[0]) {
                 const port=e.ports[0];
-                port.onmessage=({data:{id,action,name}})=>{
+                port.onmessage=({data:{id,action,name,args}})=>{
                   track(action);
                   if (action==='focused' || action==='unresolved') return;
                   if (action==='phone') {
@@ -486,7 +487,16 @@ async function validate() {
                     port.postMessage({id,error:'Unavailable in offline checks'});
                     return;
                   }
-                  const result=name==='drive_presentations'?{files:[]}:{items:[],values:[],text:'',messages:[],threads:[],contacts:[],spaces:[],slides:[],textElements:[]};
+                  if (action==='tool') {
+                    // Keep the offline check bounded. Rust validates the same call
+                    // shape as production, then discards all argument values.
+                    if (reads.length>=16) throw Error('Too many tool calls');
+                    if (typeof name!=='string' || name.length>80 || !args || typeof args!=='object' ||
+                        Array.isArray(args) || Object.values(args).some(v=>typeof v!=='string') ||
+                        JSON.stringify(args).length>18000) throw Error('Invalid tool arguments');
+                    reads.push([name,args]);
+                  }
+                  const result=['drive_presentations','drive_pdfs'].includes(name)?{files:[]}:{items:[],values:[],text:'',messages:[],threads:[],contacts:[],spaces:[],slides:[],textElements:[]};
                   port.postMessage({id,result:action==='tool'?result:true});
                 };
                 return;
@@ -520,6 +530,7 @@ async function validate() {
     if (error) throw Error(error);
     if (input.check != null) {
       const result=await exercise(page,frame,input.check);
+      result.reads=await page.evaluate(()=>window.reads);
       if(error)throw Error(error);
       return result;
     }

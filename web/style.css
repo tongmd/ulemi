@@ -3856,7 +3856,8 @@ dialog#drawer::backdrop {
 @supports (-webkit-touch-callout: none) {
   @media (max-width: 760px) {
     dialog#drawer #drawer-body input:not([type="checkbox"]):not([type="radio"]),
-    dialog#drawer #drawer-body textarea {
+    dialog#drawer #drawer-body textarea,
+    dialog#drawer #drawer-body form.gallery-new textarea {
       font-size: 16px;
     }
 

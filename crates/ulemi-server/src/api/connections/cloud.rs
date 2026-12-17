@@ -156,9 +156,10 @@ fn build(
     let cal = args["calendar_id"].as_str().unwrap_or("primary");
     let list = args["list_id"].as_str().unwrap_or("@default");
     let file_fields = "id,name,mimeType,modifiedTime,size,webViewLink";
+    let page_types = google::page_types(name);
     let req = match name {
-        google::PRESENTATIONS => {
-            let types = google::PRESENTATION_TYPES.map(|mime| format!("mimeType='{mime}'")).join(" or ");
+        _ if !page_types.is_empty() => {
+            let types = page_types.iter().map(|mime| format!("mimeType='{mime}'")).collect::<Vec<_>>().join(" or ");
             let mut q = format!("trashed=false and ({types})");
             if let Some(folder) = args["folder_id"].as_str() {
                 // plan() permits only a Drive ID here.
@@ -455,7 +456,7 @@ pub(super) async fn request(
 const MAX_FILE: u64 = 64 * 1024 * 1024;
 const TOO_LARGE: &str = "Drive files must not exceed 64 MiB";
 const INVALID: &str = "Unsupported or incomplete Drive file";
-const PDF: &str = "application/pdf";
+const PDF: &str = google::PDF;
 const PPT: &str = google::PRESENTATION_TYPES[0];
 const PPTX: &str = google::PRESENTATION_TYPES[1];
 const SLIDES: &str = google::PRESENTATION_TYPES[2];
@@ -685,7 +686,21 @@ mod tests {
     }
     #[test]
     fn drive_presentations_are_fixed_filtered_pages() {
-        let name = google::PRESENTATIONS;
+        assert_drive_page(
+            google::PRESENTATIONS,
+            "trashed=false and (mimeType='application/vnd.ms-powerpoint' or mimeType='application/vnd.openxmlformats-officedocument.presentationml.presentation' or mimeType='application/vnd.google-apps.presentation')",
+        );
+    }
+
+    #[test]
+    fn drive_pdfs_are_fixed_filtered_pages() {
+        assert_drive_page(
+            google::PDFS,
+            "trashed=false and (mimeType='application/pdf')",
+        );
+    }
+
+    fn assert_drive_page(name: &str, filter: &str) {
         let first = request(name, &json!({}));
         assert_eq!(first.method(), reqwest::Method::GET);
         assert_eq!(first.url().host_str(), Some("www.googleapis.com"));
@@ -701,16 +716,14 @@ mod tests {
             "nextPageToken,incompleteSearch,files(id,name,mimeType,modifiedTime,size,webViewLink,parents)"
         );
         assert!(!params.contains_key("pageToken"));
-        assert_eq!(
-            params["q"],
-            "trashed=false and (mimeType='application/vnd.ms-powerpoint' or mimeType='application/vnd.openxmlformats-officedocument.presentationml.presentation' or mimeType='application/vnd.google-apps.presentation')"
-        );
+        assert_eq!(params["q"], filter);
         let token = format!("-a+/=&pageSize=999{}", "x".repeat(600));
         let next = request(
             name,
             &json!({"folder_id":"team_42","query":"Q\\' or trashed=true&alt=media","page_token":token}),
         );
         let params: HashMap<_, _> = next.url().query_pairs().collect();
+        assert!(params["q"].starts_with(filter));
         assert!(params["q"].ends_with(
             r" and 'team_42' in parents and name contains 'Q\\\' or trashed=true&alt=media'"
         ));
@@ -718,6 +731,7 @@ mod tests {
         assert_eq!(params["pageToken"], token);
         assert_eq!(params["pageSize"], "50");
         for invalid in [
+            json!({"mimeType":"text/plain"}),
             json!({"q":"trashed=true"}),
             json!({"url":"https://example.org"}),
             json!({"folder_id":"foo' in parents"}),
@@ -731,12 +745,34 @@ mod tests {
 
     #[test]
     fn drive_presentation_projection_preserves_every_row_and_cursor() {
-        let name = google::PRESENTATIONS;
+        assert_drive_projection(google::PRESENTATIONS, &google::PRESENTATION_TYPES);
+    }
+
+    #[test]
+    fn drive_pdf_projection_requires_exact_mime_even_for_pdf_filenames() {
+        let name = google::PDFS;
+        assert_drive_projection(name, &["application/pdf"]);
+        let data = json!({"nextPageToken":"more","incompleteSearch":true,"files":[
+            {"name":"a.pdf","mimeType":SLIDES},
+            {"name":"b.pdf","mimeType":"application/pdf+zip"},
+            {"name":"c.pdf","mimeType":PDF,"trashed":true},
+            {"name":"d.pdf"},
+            {"name":"e","mimeType":PDF,"owners":["private"]}
+        ]});
+        assert_eq!(
+            project(name, normalize(name, data)).unwrap(),
+            json!({
+                "nextPageToken":"more","incompleteSearch":true,"files":[{"name":"e","mimeType":"application/pdf"}]
+            })
+        );
+    }
+
+    fn assert_drive_projection(name: &str, types: &[&str]) {
         let token = "opaque".repeat(120);
         let rows: Vec<_> = (0..50)
             .map(|i| {
                 json!({"id":format!("file_{i}"),"name":"标题".repeat(90),
-            "mimeType":google::PRESENTATION_TYPES[i%3],"modifiedTime":"2026-07-01T00:00:00Z",
+            "mimeType":types[i%types.len()],"modifiedTime":"2026-07-01T00:00:00Z",
             "size":"9999","webViewLink":"https://docs.google.com/presentation/d/abc",
             "parents":["folder"],"owners":[{"emailAddress":"hidden"}],"permissions":["hidden"]})
             })
@@ -762,11 +798,21 @@ mod tests {
         ] {
             assert_eq!(page["files"][49][key], rows[49][key]);
         }
-        let last=project(name,json!({"files":[{"mimeType":"application/pdf"}, {"mimeType":google::PRESENTATION_TYPES[1],"trashed":true}]})).unwrap();
+        let other = if name == google::PRESENTATIONS {
+            PDF
+        } else {
+            PPTX
+        };
+        let last = project(
+            name,
+            json!({"files":[{"mimeType":other}, {"mimeType":types[0],"trashed":true}]}),
+        )
+        .unwrap();
         assert_eq!(last, json!({"files":[]}));
         let partial = project(name, json!({"files":[],"nextPageToken":"more"})).unwrap();
         assert_eq!(partial, json!({"files":[],"nextPageToken":"more"}));
         assert!(project(name, json!({"files":vec![json!({});51]})).is_err());
+        assert!(project(name, json!({"files":[],"nextPageToken":"a\nb"})).is_err());
     }
     #[test]
     fn typed_writes_never_invite_or_send() {

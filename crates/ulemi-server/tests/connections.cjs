@@ -395,10 +395,77 @@ test('account tools require opt-in, isolate private reads, and execute approved 
       assert.deepEqual(errors,[]);
       await page.close();
     }
+    await checkToolQueue(browser,origin,errors);
     assert.equal((await writes()).length,9);
   }
   assert.deepEqual(errors,[]);
 });
+
+async function checkToolQueue(browser,origin,errors){
+  const page=await browser.newPage({viewport:{width:390,height:844},isMobile:true,hasTouch:true,locale:'en-US'});
+  page.setDefaultTimeout(6000);
+  page.on('pageerror',e=>errors.push(e.message));
+  const job=await (await page.request.post(origin+'/api/library/paper-watch/open',{data:{request_id:'queue',locale:'en'}})).json();
+  for(;;){
+    const row=await (await page.request.get(origin+'/api/jobs/'+job.job_id)).json();
+    if(row.status==='done')break;
+    assert.ok(['running','queued'].includes(row.status),JSON.stringify(row));
+    await delay(50);
+  }
+  const start=Date.now(),sent=[],confirmations=[];
+  await page.clock.install({time:new Date(start)});
+  await page.route('**/*',route=>{
+    const req=route.request(),url=new URL(req.url());
+    if(url.origin!==origin)return route.abort();
+    if(url.pathname.endsWith('/confirm')){
+      confirmations.push(req.postDataJSON());
+      return route.fulfill({status:503,json:{error:'Connection interrupted'}});
+    }
+    if(url.pathname.startsWith('/api/desk/') && req.method()==='GET'){
+      return route.fulfill({json:{prompt:'Uncertain',status:'done',intent:'answered',answer:'Already confirmed'}});
+    }
+    if(url.pathname!=='/api/desk'||req.method()!=='POST')return route.continue();
+    const {prompt}=req.postDataJSON();
+    sent.push(prompt);
+    if(prompt==='Rejected')return route.fulfill({status:409,json:{error:'App changed'}});
+    if(prompt==='Failed')return route.fulfill({json:{prompt,status:'failed',error:'Action failed'}});
+    if(prompt==='Next')return route.fulfill({json:{prompt,status:'done',intent:'answered',answer:'Ready'}});
+    const minutes={Expired:-1,Waiting:1,Resumed:4,Uncertain:10};
+    return route.fulfill({json:{prompt,status:'done',intent:'confirm_tool',account:email,name:'gmail_draft',
+      args:draft,expires_at:start+minutes[prompt]*60000}});
+  });
+  await page.goto(origin+'/#app/'+job.app_id);
+  await page.locator('.planner-papers').waitFor();
+  const send=async prompt=>{
+    await page.fill('#goal',prompt);
+    await page.tap('#create');
+  };
+  const reply=page.locator('#reply'),approve=reply.getByRole('button',{name:/^(Confirm|确认执行)$/});
+  for(const prompt of ['Expired','Rejected','Failed']){
+    await send(prompt);
+    await reply.locator('.desk-turn').filter({hasText:prompt}).locator('.desk-error.finished').waitFor();
+  }
+  await send('Waiting');
+  await approve.waitFor();
+  await send('Next');
+  assert.equal(sent.at(-1),'Waiting');
+  await page.clock.fastForward(120000);
+  await reply.getByText('Ready',{exact:true}).waitFor();
+  await send('Resumed');
+  await approve.waitFor();
+  // Simulate the app resuming after the deadline before its timer can fire.
+  await page.clock.setSystemTime(new Date(start+300000));
+  await approve.tap();
+  await reply.locator('.desk-error.finished').waitFor();
+  assert.deepEqual(confirmations,[]);
+  await send('Uncertain');
+  await approve.tap();
+  await reply.getByRole('button',{name:/Check progress|查看进度/}).tap();
+  await reply.getByText('Already confirmed',{exact:true}).waitFor();
+  assert.deepEqual(confirmations,[{confirmed:true}]);
+  assert.deepEqual(sent,['Expired','Rejected','Failed','Waiting','Next','Resumed','Uncertain']);
+  await page.close();
+}
 
 async function checkPhone(page,origin,send,drawer){
   await page.addInitScript(()=>{

@@ -172,7 +172,7 @@ pub(super) fn unchanged(state: &State, id: &str, planned: Option<&String>) -> Ap
 }
 
 fn supported(name: &str, oauth: bool) -> bool {
-    name != google::PRESENTATIONS || oauth
+    oauth || google::page_types(name).is_empty()
 }
 
 pub(super) fn active(state: &State) -> Vec<Value> {
@@ -473,7 +473,7 @@ pub(super) async fn linked(
     replace(state, id, old, Some(next)).await
 }
 
-fn plan(name: &str, args: &Value) -> Result<Vec<String>, String> {
+pub(super) fn plan(name: &str, args: &Value) -> Result<Vec<String>, String> {
     if !args.is_object() || args.to_string().len() > 18000 {
         return Err("Invalid arguments".into());
     }
@@ -601,8 +601,9 @@ pub(super) async fn execute(
 }
 
 fn project(name: &str, result: Value) -> Result<Value, String> {
-    if name == google::PRESENTATIONS {
-        return google::presentations(result);
+    let types = google::page_types(name);
+    if !types.is_empty() {
+        return google::drive_page(result, types);
     }
     let data = match name.split_once('_').map(|a| a.0) {
         Some("github") => github::output(name, result),
@@ -647,7 +648,6 @@ mod tests {
             Store::open(dir.path().join("isolated.redb"), 16).unwrap(),
             None,
         );
-        let name = google::PRESENTATIONS;
         assert!(active(&state).is_empty());
         for source in ["host", "oauth"] {
             replace(
@@ -668,10 +668,6 @@ mod tests {
                     .iter()
                     .any(|t| t["function"]["name"] == "drive_search")
             );
-            assert_eq!(
-                tools.iter().any(|t| t["function"]["name"] == name),
-                source == "oauth"
-            );
             let Json(list) = list(Extract(state.clone())).await;
             let drive = list
                 .as_array()
@@ -679,21 +675,27 @@ mod tests {
                 .iter()
                 .find(|s| s["id"] == "drive")
                 .unwrap();
-            assert_eq!(
-                drive["tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|t| t["name"] == name && t["write"] == false),
-                source == "oauth"
-            );
-            if source == "host" {
-                assert!(
-                    execute(&state, name, &json!({}), None)
-                        .await
-                        .unwrap_err()
-                        .contains("OAuth")
+            for name in [google::PRESENTATIONS, google::PDFS] {
+                assert_eq!(
+                    tools.iter().any(|t| t["function"]["name"] == name),
+                    source == "oauth"
                 );
+                assert_eq!(
+                    drive["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|t| t["name"] == name && t["write"] == false),
+                    source == "oauth"
+                );
+                if source == "host" {
+                    assert!(
+                        execute(&state, name, &json!({}), None)
+                            .await
+                            .unwrap_err()
+                            .contains("OAuth")
+                    );
+                }
             }
         }
     }

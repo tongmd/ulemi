@@ -41,6 +41,8 @@ struct Schedule {
     enabled: bool,
     next_at: u64,
     last_at: Option<u64>,
+    #[serde(default)]
+    manual_retry: bool,
     retry_unless_present: Option<String>,
 }
 
@@ -150,15 +152,21 @@ pub(super) fn publish(state: &State, app: &str, row: &Value, changes: &mut Vec<C
     ) else {
         return;
     };
-    if row["status"] != "done" || !identifier(id) || row["id"] != format!("sched-{id}-{slot}") {
+    if row["status"] != "done" || !identifier(id) {
         return;
     }
     let db = state.store.snapshot();
-    let Some(schedule) = db.get(Table::Preferences, &format!("{}{id}", prefix(app))) else {
+    let Some(schedule) = db
+        .get(Table::Preferences, &format!("{}{id}", prefix(app)))
+        .and_then(|raw| read(raw).ok())
+    else {
         return;
     };
     let items = row["sources"].as_array().map_or(0, Vec::len);
-    if schedule["last_at"] != slot || (schedule["topic"].is_string() && items == 0) {
+    if schedule.last_at != Some(slot)
+        || row["id"] != schedule.request_id(slot)
+        || (schedule.topic.is_some() && items == 0)
+    {
         return;
     }
     let path = results(app, id);
@@ -173,14 +181,14 @@ pub(super) fn publish(state: &State, app: &str, row: &Value, changes: &mut Vec<C
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ReadBatch {
+pub(super) struct Slot {
     slot: u64,
 }
 
 pub(super) async fn mark_read(
     Extract(state): Extract<State>,
     Path((app, id)): Path<(String, String)>,
-    Json(input): Json<ReadBatch>,
+    Json(input): Json<Slot>,
 ) -> Api<Json<Value>> {
     let (key, _) = lookup(&state.store, &app, &id)?;
     let target = unread(&results(&app, &id), input.slot);
@@ -256,12 +264,48 @@ impl Schedule {
     }
 
     fn request_id(&self, slot: u64) -> String {
-        format!("sched-{}-{slot}", self.id)
+        let suffix = if self.manual_retry { "-retry" } else { "" };
+        format!("sched-{}-{slot}{suffix}", self.id)
+    }
+
+    fn job_key(&self, slot: u64) -> String {
+        format!("turn/{}/{}", self.app_id, self.request_id(slot))
     }
 
     fn last_job<'a>(&self, db: &'a StoreSnapshot) -> Option<&'a Value> {
-        let rid = self.request_id(self.last_at?);
-        db.get(Table::Jobs, &format!("turn/{}/{rid}", self.app_id))
+        db.get(Table::Jobs, &self.job_key(self.last_at?))
+    }
+
+    fn retryable(&self, job: &Value) -> bool {
+        let Some(slot) = self.last_at else {
+            return false;
+        };
+        if self.manual_retry
+            || self.next_at <= now() as u64
+            || self.topic.is_none()
+            || self.publication.is_some()
+            || !matches!(job["status"].as_str(), Some("failed" | "interrupted"))
+            || job["id"] != self.request_id(slot)
+            || job["app_id"] != self.app_id
+            || job["version"] != self.expected_version
+            || job["action"] != self.action
+            || job["context"]["schedule"] != self.id
+            || job["context"]["slot"] != slot
+        {
+            return false;
+        }
+        // Pinned searches skip set_field. Only a final save_note commits
+        // the local digest atomically with the per-subscription DOI claims.
+        let Some((source, rest)) = self.approved["steps"]
+            .as_array()
+            .and_then(|steps| steps.split_first())
+        else {
+            return false;
+        };
+        source["op"] == "search_papers"
+            && rest.iter().enumerate().all(|(i, step)| {
+                step["op"] == "set_field" || (step["op"] == "save_note" && i + 1 == rest.len())
+            })
     }
 
     fn view(&self, state: &State, db: &StoreSnapshot, app: &Value) -> Value {
@@ -296,7 +340,7 @@ impl Schedule {
             "interval_ms":self.interval_ms, "enabled":active, "stale":stale,
             "next_at":active.then_some(self.next_at), "last_at":self.last_at,
             "last_request_id":last, "last_job_id":job.and_then(|v| v.get("id")),
-            "last_status":status
+            "last_status":status, "can_retry":active && job.is_some_and(|j| self.retryable(j))
         })
     }
 
@@ -520,13 +564,13 @@ pub(super) async fn create(
         enabled: true,
         next_at: first,
         last_at: None,
+        manual_retry: false,
         retry_unless_present: None,
     };
     if post {
         // Start the requested first delivery in the same transaction as approval.
         schedule.last_at = Some(input.first_at);
-        schedule.retry_unless_present =
-            Some(format!("turn/{id}/{}", schedule.request_id(input.first_at)));
+        schedule.retry_unless_present = Some(schedule.job_key(input.first_at));
     }
     let key = format!("{path}{}", schedule.id);
     let prune = previous
@@ -632,6 +676,52 @@ fn change(key: String, old: Value, new: Option<&Schedule>) -> Mutation {
     }
 }
 
+// Reserve one new attempt for the same clock slot. Dispatch uses the usual
+// durable queue, so a disconnected client or a second device cannot replay it.
+pub(super) async fn retry(
+    Extract(state): Extract<State>,
+    Path((app, id)): Path<(String, String)>,
+    Json(input): Json<Slot>,
+) -> Api<Json<Value>> {
+    let (key, old) = lookup(&state.store, &app, &id)?;
+    let mut s = read(&old)?;
+    let db = state.store.snapshot();
+    if s.last_at != Some(input.slot) || !s.enabled || !s.current(&state, app_row(&db, &app)?) {
+        return Err(Error::Conflict.into());
+    }
+    if !s.manual_retry {
+        let job = s
+            .last_job(&db)
+            .filter(|job| s.retryable(job))
+            .ok_or(Error::Conflict)?;
+        let original = s.job_key(input.slot);
+        s.manual_retry = true;
+        let pending = s.job_key(input.slot);
+        s.retry_unless_present = Some(pending.clone());
+        let mut claim = change(key.clone(), old, Some(&s));
+        claim
+            .guards
+            .push(Guard::Expected(Table::Jobs, original, Some(job.clone())));
+        claim.guards.push(Guard::Missing(Table::Jobs, pending));
+        match state.store.write(claim).await {
+            Ok(_) | Err(Error::Conflict) => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    // A concurrent winner is a replay only for this exact slot.
+    let db = state.store.snapshot();
+    let saved = read(db.get(Table::Preferences, &key).ok_or(Error::Missing)?)?;
+    let app = app_row(&db, &app)?;
+    if !saved.manual_retry
+        || saved.last_at != Some(input.slot)
+        || !saved.enabled
+        || !saved.current(&state, app)
+    {
+        return Err(Error::Conflict.into());
+    }
+    Ok(Json(saved.view(&state, &db, app)))
+}
+
 pub(super) async fn update(
     Extract(state): Extract<State>,
     Path((app, id)): Path<(String, String)>,
@@ -699,14 +789,16 @@ async fn dispatch(state: State, key: String, at: u64) -> Api<()> {
         if job.is_some_and(|j| j["status"] == "running" || j["status"] == "queued") {
             return Ok(());
         }
-        if s.retry_unless_present.is_some() && job.is_none() {
+        if s.retry_unless_present.is_some() && job.is_none() && (!s.manual_retry || s.next_at > at)
+        {
             s.last_at.ok_or(Error::Storage)?
         } else if s.next_at <= at {
             // Coalesce downtime into a single latest due slot, never a burst.
             let (slot, next) = s.window(at);
             s.next_at = next;
             s.last_at = Some(slot);
-            s.retry_unless_present = Some(format!("turn/{}/{}", s.app_id, s.request_id(slot)));
+            s.manual_retry = false;
+            s.retry_unless_present = Some(s.job_key(slot));
             slot
         } else {
             return Ok(());
@@ -1052,6 +1144,15 @@ mod tests {
             .unwrap();
         assert_eq!(rows, json!([approved]));
         let target = || Path(("pack".into(), approved["id"].as_str().unwrap().to_owned()));
+        let slot = approved["last_at"].as_u64().unwrap();
+        record_job(&state, approved["id"].as_str().unwrap(), "interrupted").await;
+        assert_eq!(
+            retry(Extract(state.clone()), target(), Json(Slot { slot }))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::CONFLICT
+        );
         let paused = update(
             Extract(state.clone()),
             target(),
@@ -1103,6 +1204,7 @@ mod tests {
             enabled: true,
             next_at: first,
             last_at: None,
+            manual_retry: false,
             retry_unless_present: None,
         };
         assert_eq!(s.window(first).1 - first, 23 * 3_600_000);
@@ -1235,6 +1337,195 @@ mod tests {
         }
     }
 
+    // Reserve through the real dispatcher with a busy pool. Record the job
+    // locally so these tests never contact a search or publishing service.
+    async fn claimed_watch(state: &State) -> (String, u64) {
+        put_watch(&state.store, 1).await;
+        let slot = now() as u64;
+        let row = submit(
+            state,
+            Create {
+                first_at: slot,
+                ..watch("watch")
+            },
+        )
+        .await
+        .unwrap();
+        let id = row["id"].as_str().unwrap().to_owned();
+        let _pool = state
+            .workers
+            .clone()
+            .try_acquire_many_owned(state.workers.available_permits() as u32)
+            .unwrap();
+        let (key, _) = lookup(&state.store, "pack", &id).unwrap();
+        assert_eq!(
+            dispatch(state.clone(), key, slot).await.unwrap_err().0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        (id, slot)
+    }
+
+    async fn record_job(state: &State, id: &str, status: &str) -> Value {
+        let (_, raw) = lookup(&state.store, "pack", id).unwrap();
+        let s = read(&raw).unwrap();
+        let slot = s.last_at.unwrap();
+        let mut row = json!({"id":s.request_id(slot), "version":s.expected_version, "app_id":"pack",
+            "action":s.action, "status":status, "context":{"schedule":id,"slot":slot}, "finished":slot+1});
+        if status == "done" {
+            row["sources"] = json!([{"title":"Paper"}]);
+        }
+        let mut changes = vec![Change(Table::Jobs, s.job_key(slot), Some(row.clone()))];
+        publish(state, "pack", &row, &mut changes);
+        state
+            .store
+            .write(Mutation {
+                changes,
+                ..Mutation::default()
+            })
+            .await
+            .unwrap();
+        row
+    }
+
+    #[tokio::test]
+    async fn concurrent_retries_share_one_attempt_and_preserve_the_delivery_slot() {
+        use axum::body::{Body, to_bytes};
+        use tower::ServiceExt;
+        let (_dir, state) = setup().await;
+        let (id, slot) = claimed_watch(&state).await;
+        let original = record_job(&state, &id, "failed").await;
+        let before = all(Extract(state.clone())).await.unwrap().0;
+        assert_eq!(before[0]["can_retry"], true);
+        let api = router(state.clone());
+        let attempt = || {
+            let req = Request::post(format!("/api/apps/pack/schedules/{id}/retry"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"slot":slot}).to_string()))
+                .unwrap();
+            let request = api.clone().oneshot(req);
+            async move {
+                let res = request.await.unwrap();
+                assert_eq!(res.status(), StatusCode::OK);
+                serde_json::from_slice::<Value>(&to_bytes(res.into_body(), 128_000).await.unwrap())
+                    .unwrap()
+            }
+        };
+        let mut calls = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            calls.spawn(attempt());
+        }
+        let expected = format!("sched-{id}-{slot}-retry");
+        while let Some(result) = calls.join_next().await {
+            let row = result.unwrap();
+            assert_eq!(row["last_status"], "queued");
+            assert_eq!(row["last_request_id"], expected);
+            assert_eq!(row["can_retry"], false);
+            for k in [
+                "first_at",
+                "last_at",
+                "next_at",
+                "topic",
+                "interval_ms",
+                "time_zone",
+            ] {
+                assert_eq!(row[k], before[0][k]);
+            }
+        }
+        let mut late = original.clone();
+        late["status"] = json!("done");
+        late["sources"] = json!([{}]);
+        let mut changes = vec![];
+        publish(&state, "pack", &late, &mut changes);
+        assert!(changes.is_empty());
+        record_job(&state, &id, "done").await;
+        let row = attempt().await;
+        assert_eq!(row["last_status"], "done");
+        assert_eq!(row["batch"]["slot"], slot);
+        assert_eq!(row["batch"]["job_id"], expected);
+        let db = state.store.snapshot();
+        assert_eq!(db.prefix(Table::Jobs, "turn/pack/").count(), 2);
+        assert_eq!(
+            db.get(Table::Jobs, &format!("turn/pack/sched-{id}-{slot}")),
+            Some(&original)
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_retry_is_bounded_and_never_delays_a_new_slot() {
+        let (_dir, state) = setup().await;
+        let (id, slot) = claimed_watch(&state).await;
+        record_job(&state, &id, "interrupted").await;
+        let attempt = |slot| {
+            retry(
+                Extract(state.clone()),
+                Path(("pack".into(), id.clone())),
+                Json(Slot { slot }),
+            )
+        };
+        let row = attempt(slot).await.unwrap().0;
+        let next = row["next_at"].as_u64().unwrap();
+        record_job(&state, &id, "failed").await;
+        let exhausted = attempt(slot).await.unwrap().0;
+        assert_eq!(exhausted["last_request_id"], row["last_request_id"]);
+        assert_eq!(exhausted["last_status"], "failed");
+        assert_eq!(exhausted["can_retry"], false);
+        let _pool = state
+            .workers
+            .clone()
+            .try_acquire_many_owned(state.workers.available_permits() as u32)
+            .unwrap();
+        let (key, _) = lookup(&state.store, "pack", &id).unwrap();
+        let wake = |at| dispatch(state.clone(), key.clone(), at);
+        assert_eq!(
+            wake(next).await.unwrap_err().0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(attempt(slot).await.unwrap_err().0, StatusCode::CONFLICT);
+        record_job(&state, &id, "failed").await;
+        let again = attempt(next).await.unwrap().0;
+        assert_eq!(again["last_request_id"], format!("sched-{id}-{next}-retry"));
+        let later = again["next_at"].as_u64().unwrap();
+        assert_eq!(
+            wake(later).await.unwrap_err().0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let view = all(Extract(state)).await.unwrap().0;
+        assert_eq!(view[0]["last_request_id"], format!("sched-{id}-{later}"));
+    }
+
+    #[tokio::test]
+    async fn retry_needs_an_unchanged_enabled_watch_and_a_matching_failed_run() {
+        let (_dir, state) = setup().await;
+        let (id, slot) = claimed_watch(&state).await;
+        let target = || Path(("pack".into(), id.clone()));
+        let attempt = || retry(Extract(state.clone()), target(), Json(Slot { slot }));
+        assert!(serde_json::from_value::<Slot>(json!({"slot":slot,"topic":"other"})).is_err());
+        assert_eq!(attempt().await.unwrap_err().0, StatusCode::CONFLICT);
+        for status in ["queued", "running", "done", "canceled"] {
+            record_job(&state, &id, status).await;
+            assert_eq!(attempt().await.unwrap_err().0, StatusCode::CONFLICT);
+        }
+        let job = record_job(&state, &id, "failed").await;
+        let (_, raw) = lookup(&state.store, "pack", &id).unwrap();
+        let mut s = read(&raw).unwrap();
+        assert!(s.retryable(&job));
+        s.approved["steps"][1] = json!({"op":"analyze","prompt":"do extra work"});
+        assert!(!s.retryable(&job));
+        for enabled in [false, true] {
+            let row = update(Extract(state.clone()), target(), Json(Update { enabled }))
+                .await
+                .unwrap()
+                .0;
+            assert_eq!(row["can_retry"], enabled);
+            if !enabled {
+                assert_eq!(attempt().await.unwrap_err().0, StatusCode::CONFLICT);
+            }
+        }
+        put_watch(&state.store, 2).await;
+        assert_eq!(attempt().await.unwrap_err().0, StatusCode::CONFLICT);
+        assert_eq!(all(Extract(state)).await.unwrap().0[0]["can_retry"], false);
+    }
+
     #[tokio::test]
     async fn simultaneous_watch_confirmations_share_one_run_until_removal() {
         let (_dir, state) = setup().await;
@@ -1357,8 +1648,7 @@ mod tests {
         let id = schedule["id"].as_str().unwrap();
         let target = || Path(("pack".to_string(), id.to_string()));
         let snapshot = || all(Extract(state.clone()));
-        let acknowledge =
-            |slot| mark_read(Extract(state.clone()), target(), Json(ReadBatch { slot }));
+        let acknowledge = |slot| mark_read(Extract(state.clone()), target(), Json(Slot { slot }));
         // Publish two deliveries and an empty check without external HTTP.
         for (slot, count) in [(10_000, 2), (70_000, 1), (130_000, 0)] {
             let (key, raw) = lookup(&state.store, "pack", id).unwrap();
@@ -1398,7 +1688,7 @@ mod tests {
         assert_eq!(paused["unread"], true);
         assert!(paused["next_at"].is_null());
         assert!(
-            mark_read(Extract(other), target(), Json(ReadBatch { slot: 70_000 }))
+            mark_read(Extract(other), target(), Json(Slot { slot: 70_000 }))
                 .await
                 .is_err()
         );

@@ -390,6 +390,10 @@ pub fn router(state: State) -> Router {
             "/api/apps/{id}/schedules/{schedule_id}/read",
             axum::routing::put(schedules::mark_read),
         )
+        .route(
+            "/api/apps/{id}/schedules/{schedule_id}/retry",
+            post(schedules::retry),
+        )
         .route("/api/apps/{id}/versions", get(versions::history))
         .route("/api/apps/{id}/versions/{version}", get(versions::read))
         .route("/api/apps/{id}/rollback", post(versions::rollback))
@@ -1101,11 +1105,23 @@ fn terminal(value: &Value) -> bool {
     )
 }
 
-async fn records(Extract(state): Extract<State>, Path(id): Path<String>) -> Api<Json<Value>> {
+#[derive(Deserialize)]
+struct RecordsQuery {
+    version: Option<u64>,
+}
+
+async fn records(
+    Extract(state): Extract<State>,
+    Path(id): Path<String>,
+    Query(query): Query<RecordsQuery>,
+) -> Api<Json<Value>> {
     let snapshot = state.store.snapshot();
-    snapshot
+    let app = snapshot
         .get(Table::Apps, &account_key(&id))
         .ok_or_else(Fault::missing)?;
+    if query.version.is_some_and(|v| app["version"] != v) {
+        return Err(Error::Conflict.into());
+    }
     let prefix = app_prefix(&id);
     let records: serde_json::Map<_, _> = snapshot
         .prefix(Table::Records, &prefix)
@@ -1320,13 +1336,27 @@ async fn runtime(
     let app = snapshot
         .get(Table::Apps, &account_key(&id))
         .ok_or_else(Fault::missing)?;
-    let app = match query.preview.or(query.v.filter(|v| app["version"] != *v)) {
+    let app = match query.preview {
         Some(version) => snapshot
             .get(
                 Table::AppVersions,
                 &format!("{}{version:016}", app_prefix(&id)),
             )
             .ok_or_else(Fault::missing)?,
+        // The host rechecks the version on frame load. Never run old code with new data.
+        None if query.v.is_some_and(|v| app["version"] != v) => {
+            return Ok((
+                [
+                    (header::CACHE_CONTROL, "no-store"),
+                    (
+                        header::CONTENT_SECURITY_POLICY,
+                        "sandbox; default-src 'none'",
+                    ),
+                ],
+                Html("<!doctype html><title>Ulemi</title>"),
+            )
+                .into_response());
+        }
         None => app,
     };
     let html = app["spec"]["html"].as_str().ok_or_else(Fault::missing)?;

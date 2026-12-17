@@ -407,7 +407,7 @@ async fn run_browser(
     if !output.status.success() {
         return Err(unavailable());
     }
-    let report: Value = serde_json::from_slice(&output.stdout).map_err(|_| unavailable())?;
+    let mut report: Value = serde_json::from_slice(&output.stdout).map_err(|_| unavailable())?;
     if let Some(error) = report["error"].as_str() {
         return Err(Fault::bad(format!("Browser validation failed: {error}")));
     }
@@ -416,6 +416,23 @@ async fn run_browser(
     }
     if interaction.is_some_and(|i| report["control"] != i.control) {
         return Err(Fault::bad("Missing browser proof for this control"));
+    }
+    if let Some(calls) = report.as_object_mut().and_then(|obj| obj.remove("reads")) {
+        let mut tools = Vec::new();
+        for call in calls.as_array().ok_or_else(unavailable)? {
+            let name = call[0].as_str().ok_or_else(unavailable)?;
+            if !ulemi_core::ACCOUNT_READS.contains(&name) || connections::write(name) {
+                return Err(Fault::bad(format!("Unsupported workspace read {name}")));
+            }
+            connections::plan(name, &call[1])
+                .map_err(|err| Fault::bad(format!("Invalid {name} call: {err}")))?;
+            if !tools.contains(&name) {
+                tools.push(name);
+            }
+        }
+        if !tools.is_empty() {
+            report["tools"] = json!(tools);
+        }
     }
     Ok(report)
 }
@@ -454,6 +471,26 @@ pub(super) fn revise(spec: &AppSpec, body: &Value) -> Result<AppSpec, String> {
         }
     }
     spec.revised(json!([{"op":"replace","path":"/html","value":source}]))
+}
+
+// A picker that appears in a revision must work from empty storage. Existing
+// pickers need not be clicked again during an unrelated change.
+fn verify_pickers(spec: &AppSpec, previous: &str, report: Value) -> Api<Value> {
+    if let AppSpec::Html { html, .. } = spec {
+        for name in [google::PRESENTATIONS, google::PDFS] {
+            if html.contains(name)
+                && !previous.contains(name)
+                && !report["tools"]
+                    .as_array()
+                    .is_some_and(|list| list.iter().any(|t| t == name))
+            {
+                return Err(Fault::bad(format!(
+                    "Exercise the new {name} button in check. Verify its visible empty result. Each picker needs its own tap."
+                )));
+            }
+        }
+    }
+    Ok(report)
 }
 
 pub(super) async fn candidate(
@@ -497,7 +534,19 @@ pub(super) async fn candidate(
                     "Implement every control now. Remove data-ulemi-feature, wire real handlers and verify their effects.",
                 ))
             }
-            Ok(target) => validate_interactions(&spec, &check, target).await,
+            Ok(target) => validate_interactions(&spec, &check, target)
+                .await
+                .and_then(|report| {
+                    if task.input.patch.is_some() || task.input.demo.is_some() {
+                        return Ok(report);
+                    }
+                    let previous = task
+                        .old
+                        .as_ref()
+                        .and_then(|a| a["spec"]["html"].as_str())
+                        .unwrap_or_default();
+                    verify_pickers(&spec, previous, report)
+                }),
         };
         match validation {
             Ok(mut report) => {
@@ -587,6 +636,29 @@ mod tests {
         }
         let other = AppSpec::parse(ulemi_core::demo("packing", false).unwrap()).unwrap();
         assert!(interaction("add", &original, &other).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires Node, Playwright, and local sandboxed Chromium or Chrome"]
+    async fn browser_checks_the_actual_workspace_read_without_storing_arguments() {
+        let source = r#"<button id="pdf" onclick="ulemi.tool('drive_pdfs',{query:'sample'}).then(result=>document.getElementById('out').textContent=result.files.length+' files')">PDF</button><output id="out"></output>"#;
+        let spec = html(source);
+        let check = json!([["click", "pdf"], ["see", "out", "0 files"]]);
+        let report = browser_check(&spec, true, &check, None).await.unwrap();
+        assert_eq!(report["tools"], json!(["drive_pdfs"]));
+        assert!(!report.to_string().contains("sample"));
+        assert!(verify_pickers(&spec, "", report.clone()).is_ok());
+        let wrong = json!({"tools":["drive_presentations"]});
+        assert!(verify_pickers(&spec, "", wrong).is_err());
+        assert!(verify_pickers(&spec, source, json!({})).is_ok());
+        let bad_args = html(&source.replace("query:", "q:"));
+        assert!(browser_check(&bad_args, true, &check, None).await.is_err());
+        let write = html(
+            &source
+                .replace("drive_pdfs", "docs_create")
+                .replace("result.files.length", "0"),
+        );
+        assert!(browser_check(&write, true, &check, None).await.is_err());
     }
 
     #[tokio::test]

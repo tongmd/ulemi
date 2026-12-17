@@ -122,9 +122,39 @@ test('only a trusted feature tap builds a checked, reusable revision', {timeout:
   assert.equal(existing.status,'done',existing.error);
   assert.equal(existing.unchanged,true);
   assert.equal((await saved()).current_version,1);
+  const minimized=await browser.newPage({baseURL:origin,locale:'zh-CN'});
+  minimized.setDefaultTimeout(8000);
+  await minimized.goto(page.url());
+  const parkedFrame=minimized.frameLocator('#canvas iframe');
+  await parkedFrame.locator('#add').click();
+  await minimized.click('#minimize');
+  await minimized.locator('#stage').waitFor({state:'hidden'});
+  // Race a second client's iframe load against this revision, after its host fetched v1.
+  const other=await browser.newPage({baseURL:origin,locale:'zh-CN'});
+  other.setDefaultTimeout(8000);
+  const runtime='/runtime/'+created.app_id;
+  const staleURL=origin+runtime+'?v=1';
+  let deliver;
+  const held=new Promise(resolve=>{deliver=resolve;});
+  await other.route(staleURL,async route=>{await held;await route.continue();});
+  await Promise.all([
+    other.waitForRequest(staleURL),
+    other.goto(page.url(),{waitUntil:'domcontentloaded'}),
+  ]);
   // Hand-edited sources can still request a first-use implementation.
   const manual=await submit(path+'/revise',{request_id:'manual',expected_version:1,patch:[{op:'replace',path:'/html',value:app.html}]});
   assert.equal(manual.status,'done',manual.error);
+  const staleFrame=other.waitForResponse(staleURL);
+  deliver();
+  assert.doesNotMatch(await (await staleFrame).text(),/<script|__ulemiRecords|id="add"/);
+  assert.match(await (await other.request.get(runtime+'?preview=1')).text(),/id="total"/);
+  await other.getByRole('button',{name:'载入新版'}).click();
+  await other.frameLocator('#canvas iframe').locator('#summary').waitFor();
+  await other.close();
+  await minimized.goto(page.url());
+  await minimized.getByRole('button',{name:'载入新版'}).waitFor();
+  assert.equal(await parkedFrame.locator('#count').innerText(),'1');
+  await minimized.close();
   // A real check on an unrelated control must not authorize promotion.
   answer={edits,check:addCheck};
   const bad=await submit(path+'/revise',{request_id:'wrong-target',expected_version:2,interaction:'summary',prompt:'汇总'});
@@ -136,7 +166,12 @@ test('only a trusted feature tap builds a checked, reusable revision', {timeout:
   page.on('request',req=>{
     if (req.method()==='POST' && req.url()===origin+path+'/revise') requests.push(req.postDataJSON());
   });
-  await page.reload();
+  // Reconnecting must preserve unsaved in-frame state until the user chooses to update.
+  await page.evaluate(()=>window.dispatchEvent(new Event('online')));
+  const update=page.getByRole('button',{name:'载入新版'});
+  await update.waitFor();
+  assert.equal(await frame.locator('#totalText').innerText(),'总计 5');
+  await update.tap();
   await frame.locator('#summary').evaluate(b=>b.click());
   await frame.locator('#add').tap();
   assert.equal(await frame.locator('#count').innerText(),'1');

@@ -535,6 +535,51 @@ test('paper watches keep topic, local time and title matches separate', {timeout
   }
 });
 
+test('a failed paper watch can retry its own slot without replaying other actions', {timeout:20000}, async t=>{
+  const origin=await start(t,'http://127.0.0.1:1');
+  const browser=await chromium.launch().catch(()=>chromium.launch({channel:'chrome'}));
+  t.after(()=>browser.close());
+  const page=await browser.newPage({locale:'zh-CN',isMobile:true,hasTouch:true,viewport:{width:360,height:760}});
+  page.setDefaultTimeout(5000);
+  const slot=Date.now()-3600000;
+  const watch={id:'watch',app_id:'papers',topic:'multimodal reasoning',enabled:true,last_at:slot,
+    last_status:'failed',can_retry:true,interval_ms:86400000,next_at:slot+86400000};
+  const journal={...watch,id:'diary',topic:null,title:'Kiti 日记',last_status:'interrupted',can_retry:false};
+  const posts=[];
+  let polls=0;
+  await page.route('**/api/schedules',r=>r.fulfill({json:[journal,watch]}));
+  await page.route('**/api/apps/papers/schedules/watch/retry',async r=>{
+    posts.push([r.request().method(),r.request().postDataJSON()]);
+    await r.fulfill({json:{...watch,last_status:'queued',can_retry:false}});
+  });
+  await page.route('**/api/apps/papers/schedules',r=>{
+    polls++;
+    return r.fulfill({json:[journal,{...watch,can_retry:false,last_status:'done',new_items:0}]});
+  });
+  await page.goto(origin);
+  await page.tap('#menu');
+  await page.tap('#nav-tasks');
+  const body=page.locator('#drawer-body'), retry=body.getByRole('button',{name:'重新检索'});
+  await body.getByText(journal.title).tap();
+  assert.equal(await retry.count(),0);
+  await body.locator('button').first().tap();
+  await body.getByText(watch.topic).tap();
+  await retry.evaluate(el=>{el.click();el.click();});
+  await body.getByText(/没有新增论文/).waitFor();
+  assert.equal(await retry.count(),0);
+  assert.deepEqual(posts,[['POST',{slot}]]);
+  assert.equal(polls,1);
+  // Closing the drawer mid-search must never reopen or read the new batch.
+  await body.locator('button').first().tap();
+  await body.getByText(watch.topic).tap();
+  await retry.tap();
+  await page.tap('#close-drawer');
+  await delay(1050);
+  assert.equal(await page.isVisible('#drawer'),false);
+  assert.equal(posts.length,2);
+  assert.equal(polls,1);
+});
+
 test('app controls and composer use the current workspace without tool declarations', {timeout: 30000}, async t => {
   const origin = await start(t, 'http://127.0.0.1:1');
   const browser = await chromium.launch().catch(() => chromium.launch({channel: 'chrome'}));
@@ -557,7 +602,7 @@ test('app controls and composer use the current workspace without tool declarati
   });
   await page.goto(origin+'/#apps');
   for (const suffix of ['', '/records']) {
-    await page.route(origin+'/api/apps/'+app_id+suffix, route=>route.abort(), {times:1});
+    await page.route(url=>url.origin===origin && url.pathname==='/api/apps/'+app_id+suffix, route=>route.abort(), {times:1});
     await page.goto(origin+'/#app/'+app_id);
     await page.waitForFunction(()=> location.hash==='#apps' && !document.querySelector('#gallery-create').disabled);
     assert.match(await page.locator('#notice').textContent(), /连接中断/);

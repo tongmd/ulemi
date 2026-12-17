@@ -84,7 +84,7 @@ const connectionLabels = {
   github_pull_request:['查看拉取请求','Read pull request'], github_commits:['查看近期提交','List recent commits'],
   github_runs:['查看工作流运行记录','List workflow runs'], github_file:['读取仓库文件','Read repository file'],
   github_create_issue:['创建 GitHub 议题','Create a GitHub issue'], github_comment:['发布 GitHub 评论','Post a GitHub comment'],
-  drive_search:['搜索云端硬盘','Search Drive'], drive_list:['列出文件','List files'], drive_presentations:['查找演示文稿','Find presentations'], drive_get:['查看文件详情','View file details'],
+  drive_search:['搜索云端硬盘','Search Drive'], drive_list:['列出文件','List files'], drive_presentations:['查找演示文稿','Find presentations'], drive_pdfs:['查找 PDF','Find PDFs'], drive_get:['查看文件详情','View file details'],
   docs_read:['读取文档','Read document'], sheets_read:['读取表格','Read spreadsheet'], slides_list:['列出演示文稿中的幻灯片','List slides'],
   slides_read:['读取幻灯片','Read slide'], docs_create:['新建 Google 文档','Create a Google document'], docs_append:['向 Google 文档追加文字','Append text to a Google document'],
   calendar_list:['列出日历','List calendars'], calendar_events:['查看日程','List events'], calendar_search:['搜索日程','Search events'],
@@ -642,7 +642,25 @@ function closeView(id) {
   records.delete(id);
   for (const key of uiState.keys()) if (key.startsWith(id+'/')) uiState.delete(key);
 }
-async function route() {
+const readRecords = app => api('/api/apps/'+app.id+'/records?version='+app.version);
+async function readApp(id,previous,reopening) {
+  // A revision can land between the two requests. Retry a fresh open once.
+  for (let attempt=0;;attempt++) {
+    const app=await api('/api/apps/'+id);
+    if (previous?.version===app.version) {
+      await syncRecords(previous);
+      return {app:previous};
+    }
+    // A minimized view may still have private input. Only follow our own completed revision.
+    if (reopening && previous && (previous.builtVersion!==app.version || chatPending(previous) || unsaved(previous.id))) {
+      previous.stale=previous.version;
+      return {app:previous};
+    }
+    try { return {app,stored:await readRecords(app)}; }
+    catch (error) { if (attempt || error.status!==409) throw error; }
+  }
+}
+async function route(loaded) {
   cancelDictation();
   const seq = ++loadSequence;
   menu(false);
@@ -654,6 +672,7 @@ async function route() {
     history.replaceState(null,'','/'+location.hash);
   }
   const id = /^#app\/([\w.-]{1,96})$/.exec(location.hash)?.[1];
+  const reopening=current?.id!==id;
   if (!current) {
     homeDraft=goal.value;
     if (id) returnView=deskView;
@@ -677,14 +696,10 @@ async function route() {
     goal.oninput();
     return refreshGallery();
   }
-  const path = '/api/apps/' + id;
   const previous = views.get(id);
-  let app,stored,reuse;
+  let app,stored;
   try {
-    app = await api(path);
-    if (seq!==loadSequence) return;
-    reuse=previous?.version===app.version;
-    stored = reuse ? await syncRecords(previous) : await api(path+'/records');
+    ({app,stored}=loaded || await readApp(id,previous,reopening));
   } catch (error) {
     if (seq!==loadSequence) return;
     history.replaceState(null,'',deskView==='apps' ? '/#apps' : '/');
@@ -697,7 +712,7 @@ async function route() {
     return;
   }
   if (seq !== loadSequence) return;
-  if (reuse) {
+  if (app===previous) {
     current = previous;
   } else {
     closeView(id);
@@ -722,13 +737,13 @@ async function route() {
   if (hasConflicts(id)) conflictsDrawer();
   else if (current.outbox.items.length) void sendNext();
   else if (pinHelpFor===id) {pinHelpFor=null; await manage(true);}
+  else offerUpdate(current);
 }
 function frameFor(app,preview=false) {
   const frame = element('iframe');
   frame.title = app.spec.title;
   if (!preview) frame.onload=safe(async()=>{
-    await syncRecords(app);
-    if (views.get(app.id)!==app) return;
+    if (!await syncRecords(app) || views.get(app.id)!==app) return;
     const data={};
     for (const [key,item] of records.get(app.id)) if (key.startsWith('html.') && item?.key!=null) data[item.key]=item.value;
     frame.contentWindow?.postMessage({bridge:'ulemi',action:'snapshot',data},'*');
@@ -823,6 +838,7 @@ function generate(data, edit) {
       if (edit===current) updateNotice(true);
       return;
     }
+    if (edit) edit.builtVersion=result.version;
     notice('');
     if (!edit) { resetGallery(); archived = false; $('#search').value = ''; language(); }
     gallery.channel?.postMessage({action:'refresh',items:[]});
@@ -986,6 +1002,7 @@ function addTurn(id,prompt,owner) {
   return turn;
 }
 function confirmTool(node,row) {
+  if (row.expires_at && Date.now()>=row.expires_at) return null;
   node.className = 'tool-confirm';
   const fields = element('dl','tool-confirm-args');
   function field(label,value) {
@@ -1002,7 +1019,9 @@ function confirmTool(node,row) {
   const actions = element('div','tool-confirm-actions actions');
   node.replaceChildren(element('strong','',row.server_id ? row.title : t(row.name)),fields,actions);
   return new Promise(resolve => {
+    const expiry = row.expires_at && setTimeout(()=>resolve(null),row.expires_at-Date.now());
     function decide(confirmed,always=false) {
+      clearTimeout(expiry);
       for (const child of actions.children) child.disabled=true;
       resolve(always ? {confirmed,always} : {confirmed});
     }
@@ -1070,11 +1089,17 @@ async function askDesk(prompt,restore,owner,retry) {
     row = await settled(row);
     if (!attached()) return;
     if (row.intent === 'confirm_tool' && row.status === 'done') {
-      if(row.expires_at && Date.now()>=row.expires_at){pending.textContent=t('expired');return;}
       const choice = confirmTool(pending,row);
-      void taskSnapshot();
+      if (choice) void taskSnapshot();
       if (turn === turns.lastChild) turns.scrollTop = Math.max(0,turn.offsetTop - turns.offsetTop - 16);
       const confirmed = await choice;
+      // Mobile browsers can suspend timers while the confirmation is open.
+      if (!confirmed || (row.expires_at && Date.now()>=row.expires_at)) {
+        pending.className='desk-error finished';
+        pending.textContent=t('expired');
+        void taskSnapshot();
+        return;
+      }
       if (!visible()) return;
       pending.className = 'desk-pending';
       pending.textContent = t('working');
@@ -1084,7 +1109,7 @@ async function askDesk(prompt,restore,owner,retry) {
     if (!attached()) return;
     if (row.status !== 'done') {
       if (row.trace_id) turn.append(runDetail(row));
-      pending.className='desk-error';
+      pending.className='desk-error finished';
       pending.textContent=row.error || t('failed');
       return;
     }
@@ -1118,9 +1143,13 @@ async function askDesk(prompt,restore,owner,retry) {
       const job=await listen(row.job_id, label=>{pending.textContent=label;});
       if (job.unchanged) {
         if (owner===current && owner) { drop();updateNotice(true); }
-        else pending.textContent=tr('检查通过，应用没有改动。','Checks passed. No changes made.');
+        else {
+          pending.className='desk-answer';
+          pending.textContent=tr('检查通过，应用没有改动。','Checks passed. No changes made.');
+        }
         return;
       }
+      if (owner && row.app_id===owner.id) owner.builtVersion=job.version;
       if (active()) { resetGallery(); archived = false; $('#search').value = ''; language(); notice(''); }
       gallery.channel?.postMessage({action:'refresh',items:[]});
       await refreshGallery();
@@ -1163,7 +1192,7 @@ async function askDesk(prompt,restore,owner,retry) {
         drop();
         void askDesk(text,id,owner,body).finally(sendNext);
       }));
-    }
+    } else pending.classList.add('finished');
   }
 }
 function showResult(node, result, live=false) {
@@ -1432,6 +1461,7 @@ function recordHash(text, radix = 36) {
 const conflicts = new Map();
 const same = (a,b) => JSON.stringify(a)===JSON.stringify(b);
 const hasConflicts = id => [...conflicts.values()].some(change=>change.app===id);
+const unsaved = id => hasConflicts(id) || [...pending.values()].some(change=>change.app===id);
 function applyRecord(app,key,value,previous) {
   const store=records.get(app.id);
   if (value===undefined) store.delete(key); else store.set(key,value);
@@ -1461,12 +1491,43 @@ function applyRecord(app,key,value,previous) {
     }
   }
 }
+function canLoadUpdate(app) {
+  return app && app.stale===app.version && current===app && views.get(app.id)===app &&
+    location.hash==='#app/'+app.id && !document.hidden && !document.querySelector('dialog[open]') &&
+    !dictation && !app.confirmingPost && !appBusy(app) && !app.outbox.items.length && !running(app.id).length &&
+    !unsaved(app.id);
+}
+async function loadUpdate(app) {
+  if (!canLoadUpdate(app)) return;
+  const seq=loadSequence, epoch=app.epoch;
+  const loaded=await readApp(app.id);
+  if (seq===loadSequence && epoch===app.epoch && canLoadUpdate(app)) await route(loaded);
+}
+function offerUpdate(app) {
+  if (!canLoadUpdate(app)) return;
+  // An iframe can hold unsaved input that the host cannot inspect.
+  notice(tr('应用有更新，请先保存编辑。','Update available. Save edits first.'));
+  $('#notice').append(button(tr('载入新版','Load update'),'quiet',safe(event=>{
+    event.stopPropagation();
+    return loadUpdate(app);
+  })));
+}
 async function syncRecords(app) {
-  const seq=app.read=(app.read||0)+1, epoch=app.epoch;
-  const stored=await api('/api/apps/'+app.id+'/records');
-  if (views.get(app.id)!==app || app.read!==seq) return;
+  const seq=app.read=(app.read||0)+1, epoch=app.epoch, version=app.version;
+  const active=()=>views.get(app.id)===app && app.read===seq && app.version===version;
+  let stored;
+  try { stored=await readRecords(app); }
+  catch (error) {
+    if (!active()) return;
+    if (error.status!==409) throw error;
+    app.stale=version;
+    offerUpdate(app);
+    return;
+  }
+  if (!active()) return;
   if (epoch!==app.epoch) return syncRecords(app);
   mergeRecords(app,stored);
+  return true;
 }
 function mergeRecords(app,stored) {
   const store=records.get(app.id);
@@ -1508,7 +1569,7 @@ function save(app, key, value, html = false) {
           if (error.status===409) {
             const server=await api('/api/apps/'+app);
             if (server.version!==edit.version) edit.stale=true;
-            edit.remote=(await api('/api/apps/'+app+'/records'))[key];
+            edit.remote=(await readRecords(server))[key];
             if (!edit.stale && same(edit.remote,next)) break;
           }
           if (error.status!==503 || attempt>=3) throw error;
@@ -1526,7 +1587,7 @@ function save(app, key, value, html = false) {
       conflictsDrawer();
     }
     return false;
-  }).finally(()=>pending.delete(path));
+  }).finally(()=>{pending.delete(path);offerUpdate(owner);});
   return edit.task;
 }
 function conflictsDrawer() {
@@ -1539,15 +1600,18 @@ function conflictsDrawer() {
     const label=[...app.view.querySelectorAll('input,textarea')].find(n=>n.dataset.key===change.key)?.parentNode?.textContent;
     const actions=element('div','actions');
     async function resolve(mine) {
-      if (!mine) change.remote=(await api('/api/apps/'+app.id+'/records'))[change.key];
-      conflicts.delete(path);
-      records.get(app.id).set(change.key,change.remote);
-      if (mine) await save(app.id,change.key,change.value);
-      else {
-        applyRecord(app,change.key,change.remote,change.value);
+      if (!mine && !change.stale) {
+        try { change.remote=(await readRecords(app))[change.key]; }
+        catch (error) { if (error.status!==409) throw error; change.stale=true; }
       }
+      conflicts.delete(path);
+      if (change.stale) app.stale=app.version;
+      else if (mine) {
+        records.get(app.id).set(change.key,change.remote);
+        await save(app.id,change.key,change.value);
+      } else applyRecord(app,change.key,change.remote,change.value);
       if (hasConflicts(app.id)) conflictsDrawer();
-      else { $('#drawer').close(); notice(''); if (change.stale) await route(); }
+      else { $('#drawer').close(); notice(''); if (change.stale) await loadUpdate(app); }
     }
     if (!change.stale) actions.append(button(t('mine'),'primary',safe(()=>resolve(true))));
     actions.append(button(t('remote'),'quiet',safe(()=>resolve(false))));
@@ -2344,18 +2408,23 @@ async function schedulePost(app,name,foreground) {
   if (!approved || !active() || day!==siteDay(publisher)) throw new Error(t('canceled'));
   let row=await api(path,'POST',{request_id:requestId(),action:name,expected_version:version,
     confirmed:true,interval_ms:86400000,first_at:Date.now(),time_zone,publication:publisher,preview});
-  // Only refresh the receipt. A slow or lost response must never repeat a publication.
+  row=await refreshSchedule(path,row,active);
+  void taskSnapshot();
+  return publicationStatus(row,time_zone);
+}
+// Read the receipt only. A slow connection must never replay the action.
+async function refreshSchedule(path,row,active) {
   for (const delay of [750,1250,2000,3000,5000]) {
-    if (!active() || !['queued','running'].includes(row.last_status)) break;
+    if (!active() || !row.enabled || !['queued','running'].includes(row.last_status)) break;
     await new Promise(resolve=>setTimeout(resolve,delay));
+    if (!active()) break;
     const schedules=await api(path).catch(()=>null);
     if (!schedules) break;
     const next=schedules.find(s=>s.id===row.id);
-    if (!next || next.stale) throw new Error(t('changed'));
+    if (!next || next.stale || next.last_at!==row.last_at) throw new Error(t('changed'));
     row=next;
   }
-  void taskSnapshot();
-  return publicationStatus(row,time_zone);
+  return row;
 }
 async function schedulesDrawer() {
   const app=current, body=drawer('schedules'), path='/api/apps/'+app.id+'/schedules';
@@ -2370,6 +2439,7 @@ async function schedulesDrawer() {
     row.append(element('strong','',(schedule.topic||schedule.prompt)+'  '+t(intervals[schedule.interval_ms]||schedule.interval_ms/60000+' min')),element('p','',status));
     if (schedule.last_at) row.append(element('p','mono',t('last')+' '+new Date(schedule.last_at).toLocaleString(locale)+' '+t(schedule.last_status)));
     const actions=actionGroup();
+    paperRetry(actions,schedule);
     if (!schedule.stale) actions.append(button(t(schedule.enabled?'pause':'resume'),'quiet',safe(async()=>{
       await api(url,'PUT',{enabled:!schedule.enabled});
       await schedulesDrawer();
@@ -2464,7 +2534,10 @@ async function manage(install=false) {
   }
 }
 wireMic($('#dictate'),goal);
-$('#drawer').addEventListener('close',()=>{if(dictation?.mic.closest('dialog'))cancelDictation();});
+$('#drawer').addEventListener('close',()=>{
+  if(dictation?.mic.closest('dialog'))cancelDictation();
+  offerUpdate(current);
+});
 // The outbox belongs to an open app, not a specific revision. Resolve the
 // target and version only when each message reaches the front of the queue.
 const chatPending = app => app.chat?.querySelector('.desk-pending,.tool-confirm,.desk-error:not(.finished)');
@@ -2501,6 +2574,7 @@ async function sendNext() {
   } finally {
     box.busy=false;
     void sendNext();
+    offerUpdate(app);
   }
 }
 $('#composer').addEventListener('submit',safe(async event => {
@@ -2681,7 +2755,7 @@ document.addEventListener('keydown',event => {
     if (deskView!=='apps') {location.hash='apps';window.addEventListener('hashchange',()=>$('#search').focus(),{once:true});} else $('#search').focus();
   }
 });
-window.addEventListener('hashchange',safe(route));
+window.addEventListener('hashchange',safe(()=>route()));
 initStudio();
 initPersonal();
 initGallery();

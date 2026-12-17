@@ -3,11 +3,24 @@ use super::connections;
 use serde_json::{Value, json};
 
 pub(super) const PRESENTATIONS: &str = "drive_presentations";
+pub(super) const PDFS: &str = "drive_pdfs";
+pub(super) const PDF: &str = "application/pdf";
 pub(super) const PRESENTATION_TYPES: [&str; 3] = [
     "application/vnd.ms-powerpoint",
     "application/vnd.openxmlformats-officedocument.presentationml.presentation",
     "application/vnd.google-apps.presentation",
 ];
+const PAGE_FIELDS: &[&str] = &["page_token", "folder_id", "query"];
+
+// A nonempty allowlist identifies an OAuth-only, paginated Drive read.
+// Use the same filter when constructing the query and projecting the result.
+pub(super) fn page_types(name: &str) -> &'static [&'static str] {
+    match name {
+        PRESENTATIONS => &PRESENTATION_TYPES,
+        PDFS => &[PDF],
+        _ => &[],
+    }
+}
 
 // Required arguments precede optional ones. The same schema gates argv construction.
 type Tool = (&'static str, &'static str, &'static [&'static str], usize);
@@ -21,7 +34,13 @@ const TOOLS: &[Tool] = &[
     (
         PRESENTATIONS,
         "List up to 50 visible Google Slides, PPT and PPTX files across My Drive and shared drives, newest modified first. Optional query filters names, folder_id limits to direct children. For more, pass nextPageToken as page_token with unchanged filters. If incompleteSearch is true, results may omit shared drives.",
-        &["page_token", "folder_id", "query"],
+        PAGE_FIELDS,
+        0,
+    ),
+    (
+        PDFS,
+        "List up to 50 visible PDF files across My Drive and shared drives, newest modified first. Optional query filters names, folder_id limits to direct children. For more, pass nextPageToken as page_token with unchanged filters. If incompleteSearch is true, results may omit shared drives.",
+        PAGE_FIELDS,
         0,
     ),
     (
@@ -280,7 +299,7 @@ pub(super) fn plan(name: &str, args: &Value) -> Result<Vec<String>, String> {
     let cmd = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let mut argv = match name {
         // OAuth only. No CLI flags can preserve both sorting and pagination.
-        PRESENTATIONS => return Ok(Vec::new()),
+        _ if !page_types(name).is_empty() => return Ok(Vec::new()),
         "drive_search" => cmd(&["drive", "search", "--max=15", "--", arg("query")]),
         "drive_list" => cmd(&["drive", "ls", "--max=15"]),
         "drive_get" => cmd(&["drive", "get", arg("file_id")]),
@@ -385,7 +404,7 @@ fn select(row: &Value, keys: &[&str]) -> Value {
 
 // Page cursors and parent IDs must survive projection. Trimming the list
 // before following nextPageToken would permanently skip the omitted files.
-pub(super) fn presentations(data: Value) -> Result<Value, String> {
+pub(super) fn drive_page(data: Value, types: &[&str]) -> Result<Value, String> {
     let rows = data["files"].as_array().ok_or("Invalid Drive page")?;
     if rows.len() > 50 {
         return Err("Unexpected Drive page size".into());
@@ -395,7 +414,7 @@ pub(super) fn presentations(data: Value) -> Result<Value, String> {
         if row["trashed"] == true
             || !row["mimeType"]
                 .as_str()
-                .is_some_and(|mime| PRESENTATION_TYPES.contains(&mime))
+                .is_some_and(|mime| types.contains(&mime))
         {
             continue;
         }

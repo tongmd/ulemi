@@ -137,8 +137,52 @@ test('packing workbench with local actions, conflicts, schedules and version res
     assert.equal((await records())['node.notes'], expected);
   }
 
+  // Two independent clients. Leave an edit in flight on the phone during the revision.
+  const mobile=await browser.newPage({baseURL:origin,locale:'en-US',timezoneId:'America/New_York',isMobile:true,hasTouch:true,viewport:{width:375,height:760}});
+  mobile.setDefaultTimeout(8000);
+  mobile.on('pageerror',error=>errors.push(error.message));
+  const notesURL=origin+app+'/records/node.notes';
+  let capture;
+  const intercepted=new Promise(resolve=>{capture=resolve;});
+  const patches=[];
+  await mobile.route('**/*',route=>{
+    const request=route.request();
+    if (request.method()==='PATCH' && request.url()===notesURL) {
+      patches.push(request.postDataJSON());
+      if (patches.length===1) return capture(route);
+    }
+    return new URL(request.url()).origin===origin ? route.continue() : route.abort();
+  });
+  await mobile.goto(page.url());
+  const mobileNotes=mobile.locator('#canvas [data-key="node.notes"]');
+  await mobileNotes.waitFor();
+  const firstVersion=await api(app);
+  await mobileNotes.fill('First draft');
+  // The request event can precede interception. Own the paused route before revising.
+  const edit=await intercepted;
+  assert.equal(patches[0].expected_version,1);
+  assert.equal(patches[0].value,'First draft');
+  await mobileNotes.fill('Phone draft');
+  // Hold a real confirmation UI and its next queued message open across the update.
+  const sent=[];
+  await page.route(origin+'/api/desk',route=>{
+    if (route.request().method()!=='POST') return route.continue();
+    const {prompt}=route.request().postDataJSON();
+    sent.push(prompt);
+    return route.fulfill({json:sent.length===1
+      ? {status:'done',intent:'confirm_tool',name:'calendar_create_event',args:{},prompt,account:'test'}
+      : {status:'done',intent:'answered',answer:'Queue delivered',prompt}});
+  });
+  await page.route('**/api/desk/*/confirm',route=>route.fulfill({json:{status:'done',intent:'answered',answer:'Canceled'}}));
+  const decline=page.locator('#reply .tool-confirm button:last-child');
+  for (const message of ['Add a trip reminder','Review my list']) {
+    await draft.fill(message);
+    await page.click('#create');
+    await decline.waitFor();
+  }
+  await draft.fill('Unsent draft');
   // Use a validated JSON patch to add a selection action without contacting a model.
-  const {job_id} = await api(app + '/revise', {
+  const revision=await mobile.request.post(app + '/revise', {data:{
     request_id: 'add-selection', expected_version: 1, patch: [
       {op: 'replace', path: '/title', value: 'Packing v2'},
       {op: 'add', path: '/actions/-', value: {
@@ -147,7 +191,9 @@ test('packing workbench with local actions, conflicts, schedules and version res
       {op: 'add', path: '/root/children/-', value: {id: 'extras', type: 'List', props: {items: ['Umbrella', 'Scarf']}}},
       {op: 'add', path: '/root/children/-', value: {id: 'copy-button', type: 'Button', props: {label: 'Copy selection', action: 'copy'}}},
     ],
-  });
+  }});
+  assert.equal(revision.status(),202,await revision.text());
+  const {job_id}=await revision.json();
   let result;
   for (let attempt = 0; attempt < 180; attempt++) {
     result = await api('/api/jobs/' + job_id);
@@ -155,9 +201,65 @@ test('packing workbench with local actions, conflicts, schedules and version res
     await delay(100);
   }
   assert.equal(result.status, 'done', result.error);
-  await page.reload();
+  assert.equal((await page.request.get(app+'/records?version=1')).status(),409);
+  assert.deepEqual(await api(app+'/records?version=2'),await records());
+  // Isolate the version guard while the expected field value still matches.
+  assert.equal((await records())['node.notes'],patches[0].expected);
+  assert.equal((await page.request.patch(notesURL,{data:patches[0]})).status(),409);
+  assert.equal((await records())['node.notes'],patches[0].expected);
+  assert.equal((await page.request.put(notesURL,{
+    headers:{'content-type':'application/json'},data:JSON.stringify('New version text'),
+  })).status(),204);
+  async function resume(client,event) {
+    const [read]=await Promise.all([
+      client.waitForResponse(r=>r.url()===origin+app+'/records?version=1'),
+      client.evaluate(event=>(event==='online'?window:document).dispatchEvent(new Event(event)),event),
+    ]);
+    assert.equal(read.status(),409);
+  }
+  await resume(mobile,'online');
+  assert.equal(await mobileNotes.inputValue(),'Phone draft');
+  assert.equal(await mobile.locator('#notice button').count(),0);
+  const [rejected]=await Promise.all([
+    mobile.waitForResponse(response=>response.request()===edit.request()),
+    edit.continue(),
+  ]);
+  assert.equal(rejected.status(),409);
+  const conflict=mobile.locator('#drawer .conflict');
+  await conflict.waitFor();
+  await resume(mobile,'visibilitychange');
+  assert.match(await conflict.innerText(),/Phone draft/);
+  assert.match(await conflict.innerText(),/New version text/);
+  assert.equal(await conflict.getByRole('button',{name:'Keep mine'}).count(),0);
+  assert.equal(await mobile.locator('#notice button').count(),0);
+  assert.equal((await records())['node.notes'],'New version text');
+  await mobile.getByRole('button',{name:'Use server value'}).tap();
+  await mobile.getByRole('button',{name:'Copy selection'}).waitFor();
+  assert.equal(await mobileNotes.inputValue(),'New version text');
+  assert.equal(patches.length,1);
+
+  await resume(page,'visibilitychange');
+  assert.ok(await decline.isVisible());
+  assert.equal(await page.locator('#notice button').count(),0);
+  assert.deepEqual(sent,['Add a trip reminder']);
+  await decline.click();
+  await page.locator('#reply').getByText('Queue delivered').waitFor();
+  assert.deepEqual(sent,['Add a trip reminder','Review my list']);
+  await button('Load update').waitFor();
+  assert.ok(await notes.evaluate((field,before)=>field===before,original));
+  assert.equal(await notes.inputValue(),'My final text');
+  assert.equal(await draft.inputValue(),'Unsent draft');
+  await button('Load update').click();
   await button('Copy selection').waitFor();
-  assert.equal(await notes.inputValue(), 'My final text');
+  assert.equal(await notes.inputValue(),'New version text');
+  assert.equal(await draft.inputValue(),'Unsent draft');
+
+  // If the revision lands just after GET app, the initial open must fetch the new spec.
+  await mobile.route(origin+app,route=>route.fulfill({json:firstVersion}),{times:1});
+  await mobile.reload();
+  await mobile.getByRole('button',{name:'Copy selection'}).waitFor();
+  assert.equal(await mobileNotes.inputValue(),'New version text');
+  await mobile.close();
   for (const expected of ['Passport', 'Scarf']) {
     if (expected === 'Scarf') await button('Scarf').click();
     await button('Copy selection').click();

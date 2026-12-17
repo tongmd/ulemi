@@ -913,7 +913,7 @@ async function tasksDrawer(){
     for (const s of taskRows){
       const when=ms=>new Date(ms).toLocaleString(locale,{timeZone:s.time_zone||timeZone(),month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'});
       const next=s.stale?t('changed'):s.enabled?t('next')+' '+when(s.next_at):t('paused');
-      const status=s.topic && s.last_status==='failed' ? tr('上次检索失败','Last search failed')+'  '+next :
+      const status=paperFailed(s) ? tr('上次检索未完成','Last search incomplete')+'  '+next :
         s.last_checked_at && !s.enabled ? next+'  '+tr('上次检查 ','Last checked ')+when(s.last_checked_at) : next;
       const line=rowItem(s.topic||s.title||s.prompt,status,()=>taskDetails(s),unseen(s)?tr('有新结果','New results'):'›');
       timers.append(line);
@@ -922,6 +922,39 @@ async function tasksDrawer(){
   }
   if(!body.childElementCount)body.append(element('p','',tr('暂无待处理的任务。','No pending tasks.')));
   body.append(actionButton(tr('定期查论文','Track papers'),()=>watchEditor('')));
+}
+function paperFailed(s){
+  return s.topic && ['failed','interrupted'].includes(s.last_status);
+}
+function paperRetry(controls,s){
+  if(!paperFailed(s)||!s.can_retry||!s.enabled||s.stale)return;
+  const label=tr('重新检索','Retry search');
+  controls.append(actionButton(label,async event=>{
+    const control=event.currentTarget, active=()=>control.isConnected && $('#drawer').open;
+    const path='/api/apps/'+s.app_id+'/schedules';
+    control.textContent=tr('检索中…','Searching…');
+    let row;
+    try{
+      row=await api(path+'/'+s.id+'/retry','POST',{slot:s.last_at});
+      row=await refreshSchedule(path,row,active);
+    }catch(error){
+      if(!active())return;
+      // The request may already have arrived. Re-read before offering another attempt.
+      const rows=await api(path).catch(()=>null);
+      if(!active())return;
+      if(!rows){
+        control.textContent=label;
+        throw error;
+      }
+      row=rows.find(item=>item.id===s.id);
+      if(!row||row.stale||!row.enabled||row.last_at!==s.last_at)return tasksDrawer();
+      if(row.can_retry){
+        control.textContent=label;
+        throw error;
+      }
+    }
+    if(active())return taskDetails(row);
+  }));
 }
 async function taskDetails(s){
   const body=titled(s.topic||s.title||s.prompt);
@@ -933,6 +966,7 @@ async function taskDetails(s){
     element('p','',[schedule,t(intervals[s.interval_ms]||'schedule'),s.time_zone].filter(Boolean).join('  ')),
     element('p','',status));
   const controls=actionsLine(actionButton(tr('打开应用','Open app'),()=>{$('#drawer').close();openPinnedApp(s.app_id);},'primary'));
+  paperRetry(controls,s);
   if(!s.stale)controls.append(actionButton(t(s.enabled?'pause':'resume'),async()=>{await api(path,'PUT',{enabled:!s.enabled});await tasksDrawer();}));
   controls.append(actionButton(t('remove'),async()=>{
     if(!confirm(tr('删除这条任务？','Remove this schedule?')))return;
@@ -942,7 +976,8 @@ async function taskDetails(s){
   if(!s.last_at)return;
   const check=s.topic?tr('上次检查','Last checked'):t('last');
   let statusLine=check+' '+when(s.last_checked_at||s.last_at);
-  if(s.topic && s.last_status==='failed')statusLine+='  '+tr('本次检索失败','Search failed');
+  if(paperFailed(s))statusLine+='  '+tr('本次检索未完成','Search incomplete');
+  else if(s.topic && ['running','queued'].includes(s.last_status))statusLine+='  '+tr('检索中…','Searching…');
   else if(s.last_status!=='done')statusLine+='  '+(s.summary||t(s.last_status));
   else if(s.topic&&!s.new_items)statusLine+='  '+tr('没有新增论文','No new papers');
   body.append(element('p','',statusLine));
