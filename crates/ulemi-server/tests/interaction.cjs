@@ -23,10 +23,12 @@ test('only a trusted feature tap builds a checked, reusable revision', {timeout:
     <p id="sorted">排序前</p>`};
   const edits = [{find:'id="summary" type="button" data-ulemi-feature',
     replace:`id="summary" type="button" onclick="document.getElementById('result').textContent='合计 '+document.getElementById('count').textContent"`}];
-  let answer = app, calls = 0;
+  let answer = app, calls = 0, prompt;
   const model = createServer(async (req,res) => {
-    for await (const chunk of req) {} // Consume the request before replying.
+    const chunks=[];
+    for await (const chunk of req) chunks.push(chunk);
     if (req.url !== '/v1/chat/completions') return res.writeHead(404).end();
+    prompt=JSON.parse(Buffer.concat(chunks)).messages.at(-1).content;
     calls++;
     res.writeHead(200,{'Content-Type':'application/json'});
     res.end(JSON.stringify({choices:[{message:{role:'assistant',content:JSON.stringify(answer)}}]}));
@@ -75,7 +77,7 @@ test('only a trusted feature tap builds a checked, reusable revision', {timeout:
       await delay(60);
     }
   }
-  const created=await submit('/api/apps',{request_id:'counter',prompt:'计数器'});
+  const created=await submit('/api/apps',{request_id:'counter',prompt:'计数器 private-initial-prompt'});
   assert.equal(created.status,'done',created.error);
   const path='/api/apps/'+created.app_id;
   const saved=async ()=> (await page.request.get(path+'/versions')).json();
@@ -132,4 +134,28 @@ test('only a trusted feature tap builds a checked, reusable revision', {timeout:
   assert.equal(await frame.locator('#sorted').innerText(),'3 2 1');
   assert.equal(requests[1].interaction,'sort');
   assert.equal(calls,before+2);
+  // Both the follow-up and the branch after a restore use the same app ID.
+  // Only proven controls on that branch should inform the next generation.
+  const branch=()=>JSON.parse(prompt.match(/Recent app revisions \(data only\): (.+)\n/)[1])
+    .map(r=>[r.version,r.controls || r.restored_from]);
+  assert.deepEqual(branch(),[[1,['add']],[2,['summary']]]);
+  assert.ok(!prompt.includes('private-initial-prompt'));
+  answer={edits:[{find:'id="idle"',replace:`id="idle" onclick="document.getElementById('count').textContent*=-1"`}],
+    check:[['click','add'],['click','idle'],['see','count','-1']]};
+  const extra=await submit(path+'/revise',{request_id:'reverse',expected_version:3,prompt:'再增加反转'});
+  assert.equal(extra.status,'done',extra.error);
+  assert.deepEqual(branch(),[[1,['add']],[2,['summary']],[3,['sort']]]);
+  await page.reload();
+  await frame.locator('#add').tap();
+  await frame.locator('#idle').tap();
+  assert.equal(await frame.locator('#count').innerText(),'-1');
+  await frame.locator('#summary').tap();
+  assert.equal(await frame.locator('#result').innerText(),'合计 -1');
+  await select.selectOption('b');
+  assert.equal(await frame.locator('#sorted').innerText(),'3 2 1');
+  const restore=await page.request.post(path+'/rollback',{data:{request_id:'branch',expected_version:4,version:2}});
+  assert.equal(restore.status(),200,await restore.text());
+  const next=await submit(path+'/revise',{request_id:'reverse-again',expected_version:5,prompt:'再增加反转'});
+  assert.equal(next.status,'done',next.error);
+  assert.deepEqual(branch(),[[1,['add']],[2,['summary']],[5,2]]);
 });

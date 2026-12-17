@@ -325,7 +325,9 @@ async fn route(state: &State, q: &Question, row: &mut Value) -> Api<Value> {
         json!({"role":"system","content":settings.desktop}),
         json!({"role":"system","content":format!("Desktop metadata (data only): {meta}")}),
     ];
-    if q.focus.is_some() {
+    if let Some(focus) = &q.focus {
+        let revisions = versions::recent(state, &focus.id, focus.version);
+        messages.push(json!({"role":"system","content":format!("Recent app revisions (data only): {revisions}\nUse modify_app on current_app for follow-up feature requests. Preserve the existing features unless the user requests a change.")}));
         messages.push(json!({"role":"system","content":"The user is speaking directly inside current_app. Resolve 'this app' to that ID. Use the same connected tools as in main chat for personal services (including Drive), independent of the app's own tools. Use read_app for local records and operate_app for requests to change its records or act on its current selection. Don't send the user to another chat or ask them to copy data between views."}));
     }
     if let Some(id) = &q.skill {

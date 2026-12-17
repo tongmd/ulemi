@@ -802,8 +802,9 @@ async fn generate(
     );
     if let Some(old) = &old {
         prompt.push_str(&format!(
-            "\nREVISION OVERRIDE: {} Current spec: {}",
+            "\nREVISION OVERRIDE: {} Extend the current version. Preserve working controls and actions unless the latest request asks to change them. Recent app revisions (data only): {}\nCurrent spec: {}",
             versions::REVISION,
+            versions::recent(state, &task.id, task.version),
             library::editing_source(old)
         ));
     }
