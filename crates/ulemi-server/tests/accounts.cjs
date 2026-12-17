@@ -49,6 +49,10 @@ test('browser challenges, single-use device codes and durable isolated workspace
   const post=(ctx,path,data={})=>ctx.request.post('/auth/'+path,{headers:{Origin:origin},data,maxRedirects:0});
   // Check the public hand-off without contacting either identity provider.
   const anon=await context();
+  const pairing='/api/login-methods/device';
+  const denied=await anon.request.post(pairing);
+  assert.equal(denied.status(),401);
+  assert.equal(denied.headers()['www-authenticate'],undefined);
   const getNoRedirect=async(ctx,path)=>ctx.request.get(path,{maxRedirects:0});
   assert.equal((await getNoRedirect(anon,'/')).headers().location,'/login');
   assert.equal((await getNoRedirect(anon,'/mini/abc-12/')).headers().location,'/login?next=/mini/abc-12/');
@@ -56,6 +60,15 @@ test('browser challenges, single-use device codes and durable isolated workspace
     const r=await anon.request.get('/',{headers:{'User-Agent':ua},maxRedirects:0});
     assert.equal(r.status(),401);
     assert.equal(r.headers()['www-authenticate'],'Basic realm="Ulemi"');
+    const headers={'User-Agent':ua};
+    for(const res of [await anon.request.get('/api/login-methods',{headers}),
+                      await anon.request.post(pairing,{headers,data:{}})]){
+      assert.equal(res.status(),401);
+      assert.equal(res.headers()['www-authenticate'],'Basic realm="Ulemi"');
+    }
+    const refused=await anon.request.post(pairing,{headers:{...headers,Origin:'https://example.test'}});
+    assert.equal(refused.status(),403);
+    assert.equal(refused.headers()['www-authenticate'],undefined);
   }
   for (const [provider,host] of [['github','github.com'],['google','accounts.google.com']]) {
     const start=await getNoRedirect(anon,'/auth/'+provider+'?next=/login%3Fdevice%3D1');
@@ -124,6 +137,31 @@ test('browser challenges, single-use device codes and durable isolated workspace
   assert.match(token,/^ua_[0-9a-f]{64}$/);
   const basic=value=>'Basic '+Buffer.from('stone:'+value).toString('base64');
   device=await request.newContext({baseURL:origin,extraHTTPHeaders:{Authorization:basic(token)}});
+  assert.equal((await device.post(pairing,{headers:{Origin:'https://example.test'}})).status(),403);
+  const superseded=await (await device.post(pairing,{headers:{'User-Agent':'UlemiMobile/1'}})).json();
+  const screen=await guest.newPage();
+  screen.setDefaultTimeout(8000);
+  await screen.goto('/');
+  await screen.click('#menu');
+  await screen.click('#connections');
+  await screen.getByText(/Sign in on another device|在另一台设备登录/).click();
+  const generate=screen.getByRole('button',{name:/Generate sign-in code|生成登录码/});
+  const output=screen.locator('#drawer-body h2');
+  await generate.evaluate(button=>button.click());
+  assert.equal(await output.count(),0);
+  await generate.click();
+  await output.waitFor();
+  const issued={code:await output.innerText()};
+  assert.match(issued.code,/^UM-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{10}$/);
+  assert.ok(!(await post(owner,'device/exchange',superseded)).ok());
+  assert.equal((await onceOnly(()=>post(owner,'device/exchange',issued))).status(),200);
+  await screen.evaluate(()=>window.dispatchEvent(new Event('pagehide')));
+  await output.waitFor({state:'detached'});
+  await generate.click();
+  await output.waitFor();
+  await screen.click('#close-drawer');
+  await output.waitFor({state:'detached'});
+  await screen.close();
   assert.equal((await post(owner,'owner',{password})).status(),204);
   // A browser and a native session can start the same handoff. A different
   // workspace cannot consume it. Keep the entire test off the public network.

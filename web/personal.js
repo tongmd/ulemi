@@ -609,6 +609,40 @@ async function loginMethods(info,warning){
 }
 
 function goConnections(){return actionButton('‹ '+t('connections'),connectionsDrawer);}
+function signInDevice(title){
+  const body=titled(title), drawer=$('#drawer'), space=phoneSpace;
+  const code=element('h2');
+  code.setAttribute('aria-live','polite');
+  let expiry;
+  function clear(){
+    clearTimeout(expiry);
+    code.textContent='';
+    code.remove();
+    drawer.removeEventListener('close',clear);
+    document.removeEventListener('visibilitychange',clear);
+    window.removeEventListener('pagehide',clear);
+  }
+  const issue=actionButton(tr('生成登录码','Generate sign-in code'),async event=>{
+    if(!event.isTrusted||window!==window.top||document.hidden||!drawer.open||space!==phoneSpace)return;
+    const until=Date.now()+180000;
+    code.textContent='';
+    body.append(code);
+    drawer.addEventListener('close',clear);
+    document.addEventListener('visibilitychange',clear);
+    window.addEventListener('pagehide',clear);
+    try{
+      const data=await api(methodsURL+'/device','POST',{});
+      if(!code.isConnected||document.hidden||!drawer.open||space!==phoneSpace||Date.now()>=until)return clear();
+      code.textContent=data.code;
+      expiry=setTimeout(clear,until-Date.now());
+    }catch(e){clear();throw e;}
+  },'primary');
+  const back=goConnections();
+  back.addEventListener('click',clear);
+  body.append(back,element('p','',tr(
+    '在另一台设备打开 Ulemi，选择「工作区登录」或「使用登录码或工作区密码」。登录码只能使用一次，3 分钟内有效。请勿发给他人。',
+    'In Ulemi on your other device, choose “Workspace sign-in” or “Use a login code or workspace password”. The code works once for 3 minutes. Never share it.')),issue);
+}
 async function connectionsDrawer(){
   const body=titled('connections');
   const loading=element('p','',t('working'));body.append(loading);
@@ -637,7 +671,13 @@ async function connectionsDrawer(){
       rowItem(tr('图片工具','Image tools'),'',()=>phoneRequest('images')));
     body.append(local);
   }
-  if(methods?.eligible)body.append(group(rowItem(loginTitle(),tr('绑定或解绑账号','Link or unlink accounts'),()=>loginMethods(methods))));
+  if(methods){
+    const login=group();
+    if(methods.eligible)login.append(rowItem(loginTitle(),tr('绑定或解绑账号','Link or unlink accounts'),()=>loginMethods(methods)));
+    const title=tr('在另一台设备登录','Sign in on another device');
+    login.append(rowItem(title,'',()=>signInDevice(title)));
+    body.append(login);
+  }
   const others=info.devices.filter(d=>d.id!==boundId());
   if (others.length){
     const phones=group();
@@ -839,7 +879,7 @@ async function taskDetails(s){
   }else renderAnswer(details,row);
   if(!unseen(s)||document.hidden)return;
   const next=await api(path+'/read','PUT',{slot:batch.slot});
-  const index=taskRows.findIndex(row=>row.id===s.id);
+  const index=taskRows.findIndex(row=>row.app_id===s.app_id&&row.id===s.id);
   if(index>=0)taskRows[index]=next;
   taskBadge();
   if(details.isConnected && unseen(next))body.append(actionButton(tr('查看另一批未读结果','View another unread result'),()=>taskDetails(next)));

@@ -501,6 +501,8 @@ pub async fn service(state: State, db: &FilePath) -> Result<Router, StartupError
         .route("/auth/email/login", post(password::login))
         .route("/auth/mobile/exchange", post(mobile_exchange))
         .route("/api/login-methods", get(identities::list))
+        // The authenticated Android bridge accepts mutations only under /api.
+        .route("/api/login-methods/device", post(pair))
         .route(
             "/api/login-methods/{provider}/authorize",
             post(identities::authorize),
@@ -524,6 +526,27 @@ pub async fn service(state: State, db: &FilePath) -> Result<Router, StartupError
         .with_state(hub))
 }
 
+fn native_client(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::USER_AGENT)
+        .and_then(|s| s.to_str().ok())
+        .is_some_and(|ua| ua.contains("UlemiAndroid/") || ua.contains("UlemiMobile/"))
+}
+
+fn challenge_needed(h: &Hub, headers: &HeaderMap) -> bool {
+    native_client(headers)
+        && !headers.contains_key(header::AUTHORIZATION)
+        && h.credential(headers).is_none()
+}
+
+fn challenge() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, r#"Basic realm="Ulemi""#)],
+    )
+        .into_response()
+}
+
 async fn boundary(Extract(h): Extract<Hub>, req: Request, next: Next) -> Response {
     let headers = req.headers();
     if !matches!(*req.method(), Method::GET | Method::HEAD)
@@ -536,7 +559,16 @@ async fn boundary(Extract(h): Extract<Hub>, req: Request, next: Next) -> Respons
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let mut response = next.run(req).await;
+    // These routes bypass dispatch. WKWebView sends its credential only
+    // after the first request to a new protection space is challenged.
+    let path = req.uri().path();
+    let mut response = if (path == "/api/login-methods" || path.starts_with("/api/login-methods/"))
+        && challenge_needed(&h, headers)
+    {
+        challenge()
+    } else {
+        next.run(req).await
+    };
     let headers = response.headers_mut();
     headers.insert(
         header::CACHE_CONTROL,
@@ -572,10 +604,7 @@ async fn dispatch(Extract(h): Extract<Hub>, mut req: Request) -> Api<Response> {
         Err(fault) if fault.0 == StatusCode::TOO_MANY_REQUESTS => return Err(fault),
         Err(_) => {
             let path = req.uri().path();
-            let native = headers
-                .get(header::USER_AGENT)
-                .and_then(|s| s.to_str().ok())
-                .is_some_and(|s| s.contains("UlemiAndroid/") || s.contains("UlemiMobile/"));
+            let native = native_client(headers);
             if !native
                 && !headers.contains_key(header::AUTHORIZATION)
                 && req.method() == Method::GET
@@ -588,11 +617,7 @@ async fn dispatch(Extract(h): Extract<Hub>, mut req: Request) -> Api<Response> {
                 }
             }
             if native || headers.contains_key(header::AUTHORIZATION) {
-                return Ok((
-                    StatusCode::UNAUTHORIZED,
-                    [(header::WWW_AUTHENTICATE, r#"Basic realm="Ulemi""#)],
-                )
-                    .into_response());
+                return Ok(challenge());
             }
             return Err(denied());
         }
@@ -1262,21 +1287,9 @@ async fn complete_link(
     Path(service): Path<String>,
     Json(input): Json<CompleteLink>,
 ) -> Api<Response> {
-    // This endpoint bypasses dispatch. WKWebView needs the same challenge
-    // here when it has not yet sent credentials for this protection space.
-    if h.credential(&headers).is_none()
-        && !headers.contains_key(header::AUTHORIZATION)
-        && headers
-            .get(header::USER_AGENT)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|ua| ua.contains("UlemiMobile/") || ua.contains("UlemiAndroid/"))
-    {
+    if challenge_needed(&h, &headers) {
         drive_stage(&service, "complete.challenge");
-        return Ok((
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, r#"Basic realm="Ulemi""#)],
-        )
-            .into_response());
+        return Ok(challenge());
     }
     let workspace = h.identity(&headers).await?;
     drive_stage(&service, "complete.received");
