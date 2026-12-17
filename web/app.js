@@ -746,6 +746,11 @@ function contextFor(app,extra) {
   return {tab,selected:selected.slice(0,80),keys:[...(choice.length ? choice : checks)].map(el=>el.dataset.key).slice(0,80),
     ...app.context,...extra};
 }
+function generationError(job) {
+  const message = job.error==='Model request timed out' ? tr('生成超时，请重试。','Generation timed out. Please retry.')
+    : job.error==='Model request failed' ? tr('暂时无法连接模型服务。','The model service is unavailable.') : job.error || t('proseError');
+  return Object.assign(new Error(message),{finished:true});
+}
 async function listen(id,progress=notice) {
   if (android) {
     let retries = 0;
@@ -761,7 +766,7 @@ async function listen(id,progress=notice) {
         continue;
       }
       if (job.status === 'done') return job;
-      if (['failed','interrupted'].includes(job.status)) throw new Error(job.error || t('proseError'));
+      if (['failed','interrupted'].includes(job.status)) throw generationError(job);
       if (['repairing','validating'].includes(job.status)) progress(t(job.status));
       await new Promise(resolve => setTimeout(resolve,900));
     }
@@ -774,7 +779,7 @@ async function listen(id,progress=notice) {
       if (job.status === 'done') { sse.close(); resolve(job); }
       if (['failed','interrupted'].includes(job.status)) {
         sse.close();
-        reject(new Error(job.error || t('proseError')));
+        reject(generationError(job));
       }
     };
     sse.onerror = () => {
@@ -1107,7 +1112,14 @@ async function askDesk(prompt,restore,owner,retry) {
     if (restore && error.status === 404) return drop();
     pending.className = 'desk-error';
     pending.textContent = error.message;
-    if (!error.status || error.status >= 500) {
+    if (error.finished) {
+      pending.append(button(tr('重新生成','Generate again'),'quiet',()=>{
+        if (!visible()) return;
+        const text=turn.firstChild.textContent;
+        drop();
+        void askDesk(text,undefined,owner).finally(sendNext);
+      }));
+    } else if (!error.status || error.status >= 500) {
       if (interrupted(error)) pending.textContent=tr('连接中断，消息还在这里。','Connection interrupted. Your message is still here.');
       pending.append(button(body ? tr('重试','Retry') : tr('查看进度','Check progress'),'quiet',() => {
         const text = turn.firstChild.textContent;

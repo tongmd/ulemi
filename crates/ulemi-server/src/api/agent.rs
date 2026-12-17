@@ -63,10 +63,21 @@ impl Model {
         } else {
             builder.json(request)
         };
-        let mut response = builder
-            .send()
-            .await
-            .map_err(|_| upstream("Model request failed"))?;
+        let builder = if request["response_format"]["type"] == "json_object"
+            || request["text"]["format"]["type"] == "json_object"
+        {
+            // Building a full runnable app may outlast an interactive chat request.
+            builder.timeout(Duration::from_secs(270))
+        } else {
+            builder
+        };
+        let mut response = builder.send().await.map_err(|e| {
+            upstream(if e.is_timeout() {
+                "Model request timed out"
+            } else {
+                "Model request failed"
+            })
+        })?;
         if !response.status().is_success() {
             return Err(upstream(format!(
                 "Model service returned {}",
@@ -165,6 +176,9 @@ impl Model {
             };
         }
         let mut request = json!({"model":self.name,"messages":messages});
+        if self.protocol == Protocol::Auto && self.name == "gpt-6.3-astra" {
+            request["reasoning_effort"] = json!("low");
+        }
         if json_output {
             request["response_format"] = json!({"type":"json_object"});
         }

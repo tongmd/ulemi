@@ -46,6 +46,7 @@ console.log(JSON.stringify({content:{path:args[3].split('/contents/')[1]},commit
     if (req.url!=='/v1/chat/completions') return res.writeHead(404).end();
     const app = !!JSON.parse(raw).response_format;
     (app ? generated : drafts).push(raw);
+    if (app && generated.length===1) return res.writeHead(503).end();
     res.end(JSON.stringify({choices:[{message:{role:'assistant',content:app?JSON.stringify(spec):draft}}]}));
   });
   model.listen(0,'127.0.0.1');
@@ -83,10 +84,15 @@ console.log(JSON.stringify({content:{path:args[3].split('/contents/')[1]},commit
   assert.equal((await page.request.get('/test.redb.publisher.json')).status(),404);
   await page.fill('#goal','创建每天发布的日记应用，支持预览。私有备注不应传递给撰稿人。');
   await page.tap('#create');
+  const failure=page.locator('.desk-error');
+  await failure.getByText('重新生成').waitFor();
+  assert.ok(!(await failure.textContent()).includes('查看进度'));
+  await failure.getByText('重新生成').tap();
   const frame=page.frameLocator('#canvas iframe');
   await frame.locator('#preview').waitFor();
   const app='/api/apps/'+new URL(page.url()).hash.split('/')[1], path=app+'/schedules';
   const get=async url=>(await page.request.get(url)).json();
+  assert.equal(generated.length,2);
   assert.deepEqual((await get(app)).publisher,publication);
   assert.ok(generated[0].includes('daily_post') && !generated[0].includes(repository));
   for(const [suffix,data] of [
