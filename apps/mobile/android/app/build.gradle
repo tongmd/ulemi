@@ -7,8 +7,8 @@ android {
         applicationId 'dev.ulemi.android'
         minSdk 26
         targetSdk 35
-        versionCode 10
-        versionName '1.6.0'
+        versionCode 11
+        versionName '1.6.1'
     }
     bundle { language { enableSplit = false } }
     compileOptions {
@@ -16,3 +16,5 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 }
+
+dependencies { testImplementation 'junit:junit:4.13.2' }

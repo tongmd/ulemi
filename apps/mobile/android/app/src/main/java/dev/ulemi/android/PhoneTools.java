@@ -3,7 +3,6 @@ package dev.ulemi.android;
 import static android.Manifest.permission.*;
 import static android.app.Activity.RESULT_CANCELED;
 import static android.app.Activity.RESULT_OK;
-import static android.content.pm.PackageManager.PERMISSION_GRANTED;
 
 import android.content.*;
 import android.net.Uri;
@@ -18,9 +17,7 @@ import org.json.*;
 
 /** Native operations are reachable only over the current shell's private port. */
 final class PhoneTools {
-    private static final int CONNECT = 721;
     private final MainActivity activity;
-    private final SharedPreferences asked;
     private final PhoneRecords records;
     private final ThreadPoolExecutor worker = new ThreadPoolExecutor(
         1, 1, 20, TimeUnit.SECONDS, new ArrayBlockingQueue<>(16));
@@ -36,7 +33,6 @@ final class PhoneTools {
 
     PhoneTools(MainActivity activity) {
         this.activity = activity;
-        asked = activity.getSharedPreferences("device-access", Context.MODE_PRIVATE);
         records = new PhoneRecords(activity.getApplicationContext());
         worker.allowCoreThreadTimeOut(true);
     }
@@ -74,15 +70,7 @@ final class PhoneTools {
 
     private String access(String authority, String... permissions) {
         if (activity.getPackageManager().resolveContentProvider(authority, 0) == null) return "unavailable";
-        int count = 0;
-        boolean requested = false;
-        for (String permission : permissions) {
-            if (activity.checkSelfPermission(permission) == PERMISSION_GRANTED) count++;
-            requested |= asked.getBoolean(permission, false);
-        }
-        if (count == permissions.length) return "granted";
-        if (count > 0) return "limited";
-        return requested ? "denied" : "unknown";
+        return activity.phonePermissions.status(permissions);
     }
 
     private boolean supports(String action, String uri) {
@@ -105,32 +93,30 @@ final class PhoneTools {
 
     // Querying status or using another action never causes a permission prompt.
     private void connect(JSONArray scopes, Reply reply) throws JSONException {
-        if (permissionReply != null) { reply.fail(R.string.phone_busy); return; }
+        if (activity.phonePermissions.busy()) { reply.fail(R.string.phone_busy); return; }
         if (scopes.length() == 0 || scopes.length() > 2) throw new IllegalArgumentException();
-        Set<String> missing = new LinkedHashSet<>();
+        Set<String> requested = new LinkedHashSet<>();
         for (int i = 0; i < scopes.length(); i++) {
             switch (scopes.getString(i)) {
-                case "calendar" -> { missing.add(READ_CALENDAR); missing.add(WRITE_CALENDAR); }
-                case "contacts" -> missing.add(READ_CONTACTS);
+                case "calendar" -> { requested.add(READ_CALENDAR); requested.add(WRITE_CALENDAR); }
+                case "contacts" -> requested.add(READ_CONTACTS);
                 default -> throw new IllegalArgumentException();
             }
         }
-        missing.removeIf(p -> activity.checkSelfPermission(p) == PERMISSION_GRANTED);
-        if (missing.isEmpty()) { status(reply); return; }
+        String[] missing = activity.phonePermissions.begin(requested);
+        if (missing.length == 0) { status(reply); return; }
         permissionReply = reply;
         try {
-            activity.requestPermissions(missing.toArray(new String[0]), CONNECT);
-            SharedPreferences.Editor edit = asked.edit();
-            for (String permission : missing) edit.putBoolean(permission, true);
-            edit.apply();
+            activity.requestPermissions(missing, PhonePermissions.CONNECT);
         } catch (RuntimeException ex) {
+            activity.phonePermissions.cancel();
             permissionReply = null;
             reply.fail(R.string.phone_permission);
         }
     }
 
-    void permissionsResult(int request) {
-        if (request != CONNECT || permissionReply == null) return;
+    void permissionsResult() {
+        if (permissionReply == null) return;
         Reply reply = permissionReply;
         permissionReply = null;
         status(reply);

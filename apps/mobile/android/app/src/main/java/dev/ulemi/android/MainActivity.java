@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.content.res.Resources;
 import android.net.Uri;
@@ -28,6 +29,10 @@ public final class MainActivity extends Activity {
     private volatile Transport transport;
     private Credentials credentials;
     private PhoneTools phone;
+    private SharedPreferences asked;
+    final PhonePermissions phonePermissions = new PhonePermissions(
+        p -> checkSelfPermission(p) == android.content.pm.PackageManager.PERMISSION_GRANTED,
+        p -> asked.getBoolean(p, false));
     private int navigation;
     private SignIn form;
     private boolean locked, autoUnlock, connecting, resumed;
@@ -89,6 +94,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        asked = getSharedPreferences("device-access", MODE_PRIVATE);
         setContentView(R.layout.main);
         form = new SignIn(this);
         web = findViewById(R.id.web);
@@ -266,7 +272,14 @@ public final class MainActivity extends Activity {
 
     @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);
-        if (phone != null) phone.permissionsResult(request);
+        if (request != PhonePermissions.CONNECT || !phonePermissions.busy()) return;
+        var answered = phonePermissions.finish(permissions, results);
+        if (!answered.isEmpty()) {
+            SharedPreferences.Editor edit = asked.edit();
+            for (String permission : answered) edit.putBoolean(permission, true);
+            edit.apply();
+        }
+        if (phone != null) phone.permissionsResult();
     }
 
     private final class Workspace extends WebViewClient {
