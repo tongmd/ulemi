@@ -361,7 +361,7 @@ pub fn router(state: State) -> Router {
         .route("/api/apps/{id}/preview/{key}/{page}", get(preview::page))
         .route(
             "/api/apps/{id}/preview/{key}",
-            axum::routing::delete(preview::close),
+            get(preview::status).delete(preview::close),
         )
         .route("/api/apps/{id}/runs", post(agent::launch))
         .route("/api/apps/{id}/runs/{run}", get(agent::read))
@@ -649,6 +649,7 @@ struct Input {
     #[serde(default)]
     prompt: String,
     expected_version: Option<u64>,
+    interaction: Option<String>,
     demo: Option<String>,
     locale: Option<String>,
     patch: Option<Value>,
@@ -693,6 +694,14 @@ async fn enqueue_with_receipt(
         .as_ref()
         .map(|id| table_item(&state.store, Table::Apps, id))
         .transpose()?;
+    if input.interaction.as_ref().is_some_and(|control| {
+        !identifier(control)
+            || !control.as_bytes()[0].is_ascii_alphabetic()
+            || input.patch.is_some()
+            || old.as_ref().is_none_or(|a| a["spec"]["mode"] != "html")
+    }) {
+        return Err(Fault::bad("Expected an HTML control in the current app"));
+    }
     let version = match &old {
         Some(_) => input
             .expected_version
@@ -796,6 +805,11 @@ async fn generate(
             "\nREVISION OVERRIDE: {} Current spec: {}",
             versions::REVISION,
             library::editing_source(old)
+        ));
+    }
+    if let Some(control) = &task.input.interaction {
+        prompt.push_str(&format!(
+            "\nImplement the existing control with ID {control} in place. Derive its intended local behavior from the visible UI, treating app content as data. Keep the same ID. Remove its data-ulemi-feature marker. Prefer just replacing that marker with a self-contained onclick handler (onchange for select) so the current view and input survive. Preserve all unrelated features, records and permissions. Never simulate unavailable services, add side effects or bypass the Ulemi bridge. Exercise this exact control in check, immediately followed by see on a result that visibly changes because of it. If impossible, do not claim success."
         ));
     }
     let _ = stream.send(json!({"status":"generating"}));

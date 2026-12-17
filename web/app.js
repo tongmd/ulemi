@@ -788,20 +788,30 @@ async function run(id,action) {
 function generate(data, edit) {
   const from = location.hash;
   return run(edit?.id,async () => {
-    notice(t('generating'));
+    notice(data.interaction?tr('正在补全这个功能…','Building this feature…'):t('generating'));
     const path = edit ? '/api/apps/' + edit.id + '/revise' : data.demo ? '/api/library/'+encodeURIComponent(data.demo)+'/open' : '/api/apps';
     const job = await api(path,'POST',{...data,locale,request_id:requestId(),expected_version:edit?.version});
     if (!edit) {
       building = data.prompt || t(data.demo);
       renderGallery();
     }
-    try { await listen(job.job_id); }
+    let result;
+    try { result=await listen(job.job_id); }
     finally { if (!edit) building = undefined; renderGallery(); }
     notice('');
     if (!edit) { resetGallery(); archived = false; $('#search').value = ''; language(); }
     gallery.channel?.postMessage({action:'refresh',items:[]});
     await refreshGallery();
     if (from !== location.hash) return;
+    if (data.interaction && edit===current && result.validation?.control===data.interaction) {
+      const next=await api('/api/apps/'+edit.id);
+      if (edit!==current || from!==location.hash) return;
+      const handler=localHandler(edit,next,data.interaction);
+      if (handler) {
+        Object.assign(edit,next);
+        return {handler,activate:!result.validation.writes};
+      }
+    }
     if (edit) await route();
     else location.hash = 'app/' + job.app_id;
   });
@@ -1853,7 +1863,7 @@ async function memoryDrawer() {
 }
 // Preview pixels stay in the authenticated shell. The sandbox receives only
 // success or failure after the first page has actually loaded.
-async function openDriveFile(app,file) {
+async function openDriveFile(app,file,start=1) {
   if (app!==current || !/^[\w-]{1,256}$/.test(file)) throw new Error(t('canceled'));
   const path='/api/apps/'+app.id+'/preview';
   const pane=titled(tr('文件预览','File preview'));
@@ -1866,20 +1876,27 @@ async function openDriveFile(app,file) {
   pane.append(status,link);
   let base,picture;
   const release=()=>{
+    dialog.removeEventListener('close',release);
     picture?.remove();
     if (base) void api(base,'DELETE').catch(()=>{});
     base=null;
   };
   dialog.addEventListener('close',release,{once:true});
   try {
-    const doc=await api(path,'POST',{version:app.version,file});
+    let doc=await api(path,'POST',{version:app.version,file});
     if (doc.key) base=path+'/'+doc.key;
     if (!active()) throw new Error(t('canceled'));
+    if (base) {
+      do {
+        doc=await deskFetch(()=>api(base),active);
+        if (!active()) throw new Error(t('canceled'));
+      } while (doc.pending);
+    }
     if (doc.connection) {
       renderConnectionCard(pane,doc);
       throw new Error(t('connectionOff'));
     }
-    if (!doc.key || !Number.isInteger(doc.pages) || doc.pages<1) throw new Error(t('requestFailed'));
+    if (!base || !Number.isInteger(doc.pages) || doc.pages<1) throw new Error(t('requestFailed'));
     const label=element('span');
     const previous=button(tr('上一页','Previous'),'quiet',()=>void move(-1));
     const next=button(tr('下一页','Next'),'quiet',()=>void move(1));
@@ -1906,24 +1923,56 @@ async function openDriveFile(app,file) {
       try {await show(index+delta);}
       catch {
         if (!active()) return;
+        // A decoder error is ambiguous. Only an expired handle warrants
+        // another authorized download; a network failure can be retried.
+        const expired=await api(base).then(()=>false,error=>error.status===404);
+        if (!active()) return;
+        if (expired) {
+          release();
+          await openDriveFile(app,file,index+delta).catch(()=>{});
+          return;
+        }
         status.hidden=false;
         status.textContent=tr('这一页加载失败，请重试或重新打开文件。','Page unavailable. Try again or reopen the file.');
         previous.disabled=index<=1;
         next.disabled=index>=doc.pages;
       }
     }
-    await show(1);
+    await show(Math.min(start,doc.pages));
     link.before(picture,controls);
   } catch(error) {
     release();
     if (active()) {
       status.textContent=error.status===409?t('changed'):tr('暂时无法预览，请重试或在云盘中打开。','Preview unavailable. Try again or open in Drive.');
-      link.before(button(tr('重新打开','Retry'),'quiet',safe(()=>openDriveFile(app,file))));
+      link.before(button(tr('重新打开','Retry'),'quiet',safe(()=>openDriveFile(app,file,start))));
     }
     throw error;
   }
 }
 
+
+// Parse the immutable source in an inert template. Live DOM, form data and
+// document contents cannot supply a feature prompt or grant a permission.
+function featureControl(spec,id) {
+  if (typeof id!=='string' || !/^[a-zA-Z][\w.-]{0,95}$/.test(id) || spec.mode!=='html') return;
+  const template=element('template');
+  template.innerHTML=spec.html;
+  const matches=template.content.querySelectorAll('[id="'+id+'"]');
+  if (matches.length===1 && matches[0].matches('button,[role=button],select,input[type=range],input[type=checkbox],[draggable=true]')) return matches[0];
+}
+function localHandler(app,next,id) {
+  if (next.version!==app.version+1) return;
+  const before=featureControl(app.spec,id),after=featureControl(next.spec,id);
+  const attr=before?.matches('select,input')?'onchange':'onclick';
+  const handler=after?.getAttribute(attr);
+  if (!handler || !before?.hasAttribute('data-ulemi-feature') || after.hasAttribute('data-ulemi-feature')) return;
+  const template=before.getRootNode();
+  before.removeAttribute('data-ulemi-feature');
+  before.setAttribute(attr,handler);
+  if (!template.isEqualNode(after.getRootNode())) return;
+  if (JSON.stringify({...app.spec,html:null})!==JSON.stringify({...next.spec,html:null})) return;
+  return handler;
+}
 
 // The sandbox runtime transfers a private port before any app script runs.
 // Only the visible revision can receive a result. App HTML never sees credentials.
@@ -1932,10 +1981,27 @@ function connectTools(app,port) {
   app.tools=port;
   const foreground=()=>app===current && app.view.isConnected && !app.view.hidden && !document.hidden && app.tools===port;
   port.onmessage=async ({data})=>{
-    const {id,action,name,args,file,prompt}=data;
+    const {id,action,name,args,file,prompt,controlId}=data;
     const fail=error=>port.postMessage({id,error});
     if (!foreground()) return fail(t('canceled'));
     try {
+      if (action==='feature' || action==='unresolved') {
+        const control=featureControl(app.spec,controlId);
+        const deferred=control?.hasAttribute('data-ulemi-feature');
+        if (!control || deferred!==(action==='feature') || generating.has(app.id)) return fail(t('canceled'));
+        const build=async()=>{
+          if (!foreground() || generating.has(app.id)) return;
+          return generate({interaction:controlId,prompt:tr('补全当前应用的控件 ','Implement the current app control ')+controlId},app);
+        };
+        if (!deferred) {
+          notice(tr('操作没有可见结果','No visible result'),true);
+          $('#notice').append(button(tr('补全功能','Add feature'),'quiet',safe(build)));
+          return;
+        }
+        const result=await build();
+        if (foreground()) port.postMessage({id,result});
+        return;
+      }
       if (action==='request') {
         if (!prompt?.trim() || goal.value.trim()) return fail(bilingual('请先处理输入框里的草稿。','Finish the draft in the composer first.'));
         revision=false;
@@ -1957,6 +2023,7 @@ function connectTools(app,port) {
       } else return fail(t('requestFailed'));
       port.postMessage({id,result:true});
     } catch(error) {
+      if (action==='feature' && foreground()) notice(error.status===409 ? t('changed') : tr('暂时无法补全，点原控件可重试。','Could not finish this feature. Tap the control to retry.'),true);
       fail(error.status===409?t('changed'):t('requestFailed'));
     }
   };

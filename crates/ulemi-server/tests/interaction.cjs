@@ -1,0 +1,135 @@
+// The model and app server both run on loopback. Browser checks use the real sandbox.
+'use strict';
+const assert = require('node:assert/strict');
+const {spawn} = require('node:child_process');
+const {once} = require('node:events');
+const {mkdtemp, rm} = require('node:fs/promises');
+const {createServer} = require('node:http');
+const {tmpdir} = require('node:os');
+const {join, resolve} = require('node:path');
+const {test} = require('node:test');
+const {setTimeout: delay} = require('node:timers/promises');
+const {chromium} = require('playwright');
+
+test('only a trusted feature tap builds a checked, reusable revision', {timeout:60000}, async t => {
+  const addCheck = [['click','add'],['see','count','1']];
+  const app = {mode:'html',title:'计数',check:addCheck,html:`
+    <button id="add" onclick="document.getElementById('count').textContent++">增加</button>
+    <span id="count">0</span>
+    <button id="summary" type="button" data-ulemi-feature>汇总</button>
+    <p id="result">待汇总</p>
+    <button id="idle" type="button">反转</button>
+    <label>排序<select id="sort" data-ulemi-feature><option value="a">升序</option><option value="b">降序</option></select></label>
+    <p id="sorted">排序前</p>`};
+  const edits = [{find:'id="summary" type="button" data-ulemi-feature',
+    replace:`id="summary" type="button" onclick="document.getElementById('result').textContent='合计 '+document.getElementById('count').textContent"`}];
+  let answer = app, calls = 0;
+  const model = createServer(async (req,res) => {
+    for await (const chunk of req) {} // Consume the request before replying.
+    if (req.url !== '/v1/chat/completions') return res.writeHead(404).end();
+    calls++;
+    res.writeHead(200,{'Content-Type':'application/json'});
+    res.end(JSON.stringify({choices:[{message:{role:'assistant',content:JSON.stringify(answer)}}]}));
+  });
+  model.listen(0,'127.0.0.1');
+  await once(model,'listening');
+  t.after(()=>model.close());
+  const dir = await mkdtemp(join(tmpdir(),'ulemi-interaction-'));
+  const binary = process.env.ULEMI_BIN || resolve(__dirname,'../../../target/debug/ulemi');
+  const server = spawn(binary,['serve','--host','127.0.0.1','--port','0','--db',join(dir,'test.redb')],{
+    stdio:['ignore','ignore','pipe'],
+    env:{PATH:process.env.PATH,HOME:dir,NODE_PATH:process.env.NODE_PATH,
+      PLAYWRIGHT_BROWSERS_PATH:process.env.PLAYWRIGHT_BROWSERS_PATH,ULEMI_BROWSER_CHECKS:'required',
+      OPENAI_API_KEY:'local-test',OPENAI_BASE_URL:'http://127.0.0.1:'+model.address().port+'/v1'},
+  });
+  t.after(async ()=>{
+    if (server.pid && server.exitCode===null && server.signalCode===null) {
+      const closed=once(server,'close');
+      server.kill();
+      await closed;
+    }
+    await rm(dir,{recursive:true,force:true});
+  });
+  const origin = await new Promise((accept,reject)=>{
+    let output='';
+    server.once('error',reject);
+    server.once('exit',()=>reject(Error(output)));
+    server.stderr.setEncoding('utf8').on('data',chunk=>{
+      output+=chunk;
+      const match=output.match(/Ulemi listening on (http:\/\/127\.0\.0\.1:\d+)\r?\n/);
+      if (match) accept(match[1]);
+    });
+  });
+  const browser=await chromium.launch().catch(()=>chromium.launch({channel:'chrome'}));
+  t.after(()=>browser.close());
+  const page=await browser.newPage({baseURL:origin,locale:'zh-CN',viewport:{width:390,height:844},hasTouch:true,isMobile:true});
+  page.setDefaultTimeout(12000);
+  await page.route('**/*',route=>new URL(route.request().url()).origin===origin ? route.continue() : route.abort());
+  async function submit(path,data) {
+    const res=await page.request.post(path,{data});
+    assert.equal(res.status(),202,await res.text());
+    const {job_id}=await res.json();
+    for (;;) {
+      const job=await (await page.request.get('/api/jobs/'+job_id)).json();
+      if (['done','failed','interrupted'].includes(job.status)) return job;
+      await delay(60);
+    }
+  }
+  const created=await submit('/api/apps',{request_id:'counter',prompt:'计数器'});
+  assert.equal(created.status,'done',created.error);
+  const path='/api/apps/'+created.app_id;
+  const saved=async ()=> (await page.request.get(path+'/versions')).json();
+  // A real check on an unrelated control must not authorize promotion.
+  answer={edits,check:addCheck};
+  const bad=await submit(path+'/revise',{request_id:'wrong-target',expected_version:1,interaction:'summary',prompt:'汇总'});
+  assert.equal(bad.status,'failed');
+  assert.equal((await saved()).current_version,1);
+
+  answer={edits,check:[['click','summary'],['see','result','合计 0']]};
+  const before=calls, requests=[];
+  page.on('request',req=>{
+    if (req.method()==='POST' && req.url()===origin+path+'/revise') requests.push(req.postDataJSON());
+  });
+  await page.goto('/#app/'+created.app_id);
+  const frame=page.frameLocator('#canvas iframe');
+  await frame.locator('#summary').evaluate(b=>b.click());
+  await frame.locator('#add').tap();
+  assert.equal(await frame.locator('#count').innerText(),'1');
+  assert.equal(requests.length,0);
+  await frame.locator('#summary').tap();
+  await frame.locator('#summary:not([data-ulemi-feature])').waitFor();
+  assert.equal(await frame.locator('#result').innerText(),'合计 1');
+  assert.equal(requests[0].interaction,'summary');
+  assert.equal(requests[0].expected_version,1);
+  const revision=await saved();
+  assert.equal(revision.current_version,2);
+  assert.equal(revision.versions[0].validation.method,'browser');
+  await page.reload();
+  await frame.locator('#add').tap();
+  await frame.locator('#summary').tap();
+  assert.equal(await frame.locator('#result').innerText(),'合计 1');
+  assert.equal(requests.length,1);
+  assert.equal(calls,before+1);
+  // A quiet click alone is ambiguous. An offer to extend an inert button
+  // must not spend tokens or replay the original operation.
+  await frame.locator('#idle').tap();
+  await delay(1050);
+  await frame.locator('#idle').tap();
+  await page.locator('#notice button').waitFor();
+  assert.equal(calls,before+1);
+  assert.equal(requests.length,1);
+  answer={edits:[{find:'id="sort" data-ulemi-feature',replace:`id="sort" onchange="document.getElementById('sorted').textContent=this.value==='b'?'3 2 1':'1 2 3'"`}],
+    check:[['select','sort','b'],['see','sorted','3 2 1']]};
+  const select=frame.locator('#sort');
+  // Selecting through the real browser keyboard is trusted; assigning
+  // a value and dispatching a JS event must never start a build.
+  await select.evaluate(x=>x.dispatchEvent(new Event('change',{bubbles:true})));
+  assert.equal(requests.length,1);
+  await select.focus();
+  await page.keyboard.press('ArrowDown');
+  await select.evaluate(e=>e.blur());
+  await frame.locator('#sort:not([data-ulemi-feature])').waitFor();
+  assert.equal(await frame.locator('#sorted').innerText(),'3 2 1');
+  assert.equal(requests[1].interaction,'sort');
+  assert.equal(calls,before+2);
+});

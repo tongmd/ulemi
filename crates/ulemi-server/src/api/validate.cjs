@@ -212,6 +212,13 @@ async function exercise(page, frame, check) {
   });
   const distance=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
   let acted=false, verified=0, reopened=false, writes=0;
+  let targetVerified=false, beforeTarget;
+  const target=input.interaction;
+  const readVisible=async id=>frame.evaluate(id=>{
+    const el=document.getElementById(id);
+    if (!el?.getClientRects().length || getComputedStyle(el).visibility==='hidden') return null;
+    return (el.matches('input,textarea,select')?el.value:el.innerText)?.slice(0,4096);
+  },id);
   for (const [index,step] of check.entries()) {
     if (!Array.isArray(step) || step.some(s=>typeof s!=='string'||!s.length||s.length>160)) throw Error('Use arrays of short strings in check');
     const [op,id,value]=step;
@@ -240,12 +247,19 @@ async function exercise(page, frame, check) {
     if (!id || !/^[a-zA-Z][\w.:-]*$/.test(id)) throw failure('Use an element ID without #');
     const el=frame.locator('[id="'+id+'"]');
     try {
+      if (id===target && ['click','fill','select','drag'].includes(op)) {
+        const next=check[index+1];
+        if (await el.evaluate(e=>e.hasAttribute('data-ulemi-feature'))) throw Error('Control is still deferred');
+        if (next?.[0]==='see' && next[1]!==target) beforeTarget=await readVisible(next[1]);
+      }
       if (op==='see' && value) {
         await el.waitFor({state:'visible',timeout:1000});
         const read=()=>el.evaluate(e=>e.matches('input,textarea,select')?e.value:e.innerText);
         let text=await read();
         if(!text.includes(value)){await page.waitForTimeout(180);text=await read();}
         if(!text.includes(value))throw Error('expected '+value+' but found '+text.slice(0,110));
+        if (beforeTarget!==undefined && text.slice(0,4096)!==beforeTarget) targetVerified=true;
+        beforeTarget=undefined;
         if (acted && !filled.has(id) && text.slice(0,4096)!==initial[index]) verified++;
       } else if(reopened && !verified) {
         throw Error('use see to verify the restored result before another action');
@@ -275,6 +289,7 @@ async function exercise(page, frame, check) {
       } else throw Error('unsupported step');
     } catch (e) {throw failure(e.message.slice(0,225));}
   }
+  if(target && !targetVerified) throw Error('Exercise '+target+' and immediately verify its visible result on another element with see');
   if(!verified)throw Error('Verify an actual visible change from the initial screen'+(reopened?' after reopen':'')+' using see');
   if(!reopened && (writes || await changedRecords()))
     throw Error('Records changed: use stored, reopen and see to verify the saved result');
@@ -336,6 +351,10 @@ async function validate() {
               if (m.action==='tools' && e.ports[0]) {
                 const port=e.ports[0];
                 port.onmessage=({data:{id,action,name}})=>{
+                  if (action==='openFile' || action==='feature') {
+                    port.postMessage({id,error:'Unavailable in offline checks'});
+                    return;
+                  }
                   const result=name==='drive_presentations'?{files:[]}:{items:[],values:[],text:'',messages:[],threads:[],contacts:[],spaces:[],slides:[],textElements:[]};
                   port.postMessage({id,result:action==='tool'?result:true});
                 };
@@ -369,6 +388,7 @@ async function validate() {
     if (error) throw Error(error);
     if (input.check != null) {
       const result=await exercise(page,frame,input.check);
+      if (input.interaction) result.control=input.interaction;
       if(error)throw Error(error);
       return result;
     }

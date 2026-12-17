@@ -550,26 +550,62 @@ test('app controls and composer use the current workspace without tool declarati
       catch {button.textContent='unavailable';}
     };
   });
-  const pages=[];
-  await page.route('**'+preview+'**',route=>{
+  const jpeg=await page.evaluate(()=>document.createElement('canvas').toDataURL('image/jpeg').split(',')[1]);
+  const calls=[];
+  let opens=0,polls=0,finish;
+  const lateStatus=new Promise(resolve=>{finish=resolve;});
+  await page.route('**'+preview+'**',async route=>{
     const req=route.request();
     const path=new URL(req.url()).pathname;
+    calls.push(req.method()+path.slice(preview.length));
     if (req.method()==='POST') {
       assert.deepEqual(req.postDataJSON(),{version:1,file:'slides'});
-      return route.fulfill({json:{key:'preview-1',pages:2}});
+      return route.fulfill({json:{key:'preview-'+(++opens)}});
     }
     if (req.method()==='DELETE') return route.fulfill({status:204});
-    pages.push(path);
-    return route.fulfill({contentType:'image/svg+xml',body:'<svg xmlns="http://www.w3.org/2000/svg" width="300" height="180"/>'});
+    if (path===preview+'/preview-1') {
+      if (++polls===1) return route.abort();
+      return route.fulfill({json:polls===2 ? {pending:true} : {pages:2}});
+    }
+    if (path===preview+'/preview-3') return calls.filter(c=>c==='GET/preview-3').length===1
+      ? route.fulfill({json:{pages:2}}) : route.fulfill({status:404});
+    if (path===preview+'/preview-3/2') return route.fulfill({status:404});
+    if (path===preview+'/preview-4') return route.fulfill({json:{pages:2}});
+    if (path===preview+'/preview-2') {
+      await lateStatus;
+      return route.fulfill({json:{pages:2}});
+    }
+    return route.fulfill({contentType:'image/jpeg',body:Buffer.from(jpeg,'base64')});
   });
+  const closePreview=async key=>{
+    const closed=page.waitForResponse(r=>r.request().method()==='DELETE'&&r.url()===origin+preview+'/'+key);
+    await page.tap('#close-drawer');
+    assert.equal((await closed).status(),204);
+  };
   await frame.locator('#read-drive').tap();
   await frame.getByRole('button',{name:'loaded'}).waitFor({state:'attached'});
   await page.tap('#drive-next');
   await page.locator('#drawer-body img[src$="/2"]').waitFor();
-  assert.deepEqual(pages,[preview+'/preview-1/1',preview+'/preview-1/2']);
-  const closed=page.waitForRequest(r=>r.method()==='DELETE'&&r.url()===origin+preview+'/preview-1');
-  await page.tap('#close-drawer');
-  await closed;
+  await closePreview('preview-1');
+  assert.deepEqual(calls.splice(0),['POST','GET/preview-1','GET/preview-1','GET/preview-1',
+    'GET/preview-1/1','GET/preview-1/2','DELETE/preview-1']);
+  // Close during conversion. A late ready response must not fetch pixels or reopen the drawer.
+  const pending=page.waitForRequest(r=>r.method()==='GET'&&r.url()===origin+preview+'/preview-2');
+  await frame.locator('#read-drive').tap();
+  await pending;
+  try {await closePreview('preview-2');}
+  finally {finish();}
+  await frame.getByRole('button',{name:'unavailable'}).waitFor({state:'attached'});
+  assert.equal(await page.locator('#drawer[open], #drawer-body img').count(),0);
+  assert.deepEqual(calls.splice(0),['POST','GET/preview-2','DELETE/preview-2']);
+  // The user pauses on page one past the preview lifetime, then taps next.
+  await frame.locator('#read-drive').tap();
+  await page.locator('#drawer-body img[src$="/preview-3/1"]').waitFor();
+  await page.tap('#drive-next');
+  await page.locator('#drawer-body img[src$="/preview-4/2"]').waitFor();
+  await closePreview('preview-4');
+  assert.equal(calls.filter(c=>c==='POST').length,2);
+  assert.ok(!calls.includes('GET/preview-4/1'));
   const request=page.waitForRequest(r=>r.url()===origin+'/api/desk'&&r.method()==='POST');
   await page.fill('#goal','查看连接状态');
   await page.tap('#create');

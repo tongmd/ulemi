@@ -203,10 +203,14 @@ fn content(node: &Node) -> Api<bool> {
 }
 
 async fn validate(spec: &AppSpec) -> Api<Value> {
-    validate_interactions(spec, &Value::Null).await
+    validate_interactions(spec, &Value::Null, None).await
 }
 
-async fn validate_interactions(spec: &AppSpec, check: &Value) -> Api<Value> {
+async fn validate_interactions(
+    spec: &AppSpec,
+    check: &Value,
+    interaction: Option<&str>,
+) -> Api<Value> {
     let required = std::env::var("ULEMI_BROWSER_CHECKS").as_deref() == Ok("required");
     match spec {
         AppSpec::A2ui { root, .. } => {
@@ -227,14 +231,19 @@ async fn validate_interactions(spec: &AppSpec, check: &Value) -> Api<Value> {
             }
         }
     }
-    browser_check(spec, required, check).await
+    browser_check(spec, required || interaction.is_some(), check, interaction).await
 }
 
-async fn browser_check(spec: &AppSpec, required: bool, check: &Value) -> Api<Value> {
+async fn browser_check(
+    spec: &AppSpec,
+    required: bool,
+    check: &Value,
+    interaction: Option<&str>,
+) -> Api<Value> {
     static SLOTS: Semaphore = Semaphore::const_new(2);
     tokio::time::timeout(Duration::from_secs(22), async {
         let _slot = SLOTS.acquire().await.map_err(|_| Error::Overloaded)?;
-        run_browser(spec, required, check).await
+        run_browser(spec, required, check, interaction).await
     })
     .await
     .map_err(|_| {
@@ -245,7 +254,12 @@ async fn browser_check(spec: &AppSpec, required: bool, check: &Value) -> Api<Val
     })?
 }
 
-async fn run_browser(spec: &AppSpec, required: bool, check: &Value) -> Api<Value> {
+async fn run_browser(
+    spec: &AppSpec,
+    required: bool,
+    check: &Value,
+    interaction: Option<&str>,
+) -> Api<Value> {
     use std::process::Stdio;
     let mut cmd = Command::new("node");
     cmd.env_clear()
@@ -299,7 +313,7 @@ async fn run_browser(spec: &AppSpec, required: bool, check: &Value) -> Api<Value
         }),
         AppSpec::Html { html, actions, icon, .. } => json!({
             "icon":icon,
-            "html":html, "required":required || !check.is_null(), "check":check, "css":mini_styles(html),
+            "html":html, "interaction":interaction, "required":required || !check.is_null(), "check":check, "css":mini_styles(html),
             "actions":actions.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
             "bridge":include_str!("../../../../web/runtime.js")
         }),
@@ -374,7 +388,7 @@ pub(super) async fn candidate(
     let mut repairs = 0;
     loop {
         let _ = stream.send(json!({"status":"validating"}));
-        match validate_interactions(&spec, &check).await {
+        match validate_interactions(&spec, &check, task.input.interaction.as_deref()).await {
             Ok(mut report) => {
                 report["repaired"] = json!(repairs > 0);
                 job["validation"] = report;
@@ -595,7 +609,9 @@ mod tests {
         demo["root"] = json!({"id":"tabs","type":"Tabs","props":{"labels":["Pick","Pack"]},
             "children":[{"id":"pick","type":"List","props":{"items":["A","B"]}},demo["root"]]});
         let spec = AppSpec::parse(demo).unwrap();
-        let report = browser_check(&spec, true, &Value::Null).await.unwrap();
+        let report = browser_check(&spec, true, &Value::Null, None)
+            .await
+            .unwrap();
         assert_eq!(report["method"], "browser");
         assert_eq!(report["interaction"], "input+check+select+tab+action");
         assert_eq!(report["actions"], json!(["remaining"]));
@@ -678,7 +694,9 @@ mod tests {
             ["reopen"],
             ["see", "item", "Mint"]
         ]);
-        let report = browser_check(&html(source), true, &check).await.unwrap();
+        let report = browser_check(&html(source), true, &check, None)
+            .await
+            .unwrap();
         assert_eq!(report["writes"], 2);
         for (bad, steps, reason) in [
             (source.to_string(), &echo, "actual visible change"),
@@ -703,7 +721,9 @@ mod tests {
                 "drag did not move",
             ),
         ] {
-            let fault = browser_check(&html(&bad), true, steps).await.unwrap_err();
+            let fault = browser_check(&html(&bad), true, steps, None)
+                .await
+                .unwrap_err();
             assert!(fault.1.contains(reason), "{fault:?}");
         }
     }
@@ -720,12 +740,14 @@ mod tests {
             ["reopen"],
             ["see", "out", "1"]
         ]);
-        let report = browser_check(&html(source), true, &check).await.unwrap();
+        let report = browser_check(&html(source), true, &check, None)
+            .await
+            .unwrap();
         assert_eq!(report["writes"], 1);
         assert_eq!(report["reopened"], true);
         assert_eq!(report["widths"], json!([320, 375, 1024]));
         let incomplete = json!([["click", "add"], ["see", "out", "1"]]);
-        let fault = browser_check(&html(source), true, &incomplete)
+        let fault = browser_check(&html(source), true, &incomplete, None)
             .await
             .unwrap_err();
         assert!(fault.1.contains("Records changed"), "{fault:?}");
@@ -744,7 +766,9 @@ mod tests {
             ),
             (source.replace("min-width:44px", "min-width:390px"), "320px"),
         ] {
-            let fault = browser_check(&html(&bad), true, &check).await.unwrap_err();
+            let fault = browser_check(&html(&bad), true, &check, None)
+                .await
+                .unwrap_err();
             assert!(fault.1.contains(reason), "{fault:?}");
         }
     }

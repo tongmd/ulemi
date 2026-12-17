@@ -543,6 +543,7 @@ async fn dispatch(state: &State, q: &Question, mut result: Value) -> Api<Value> 
                     .unwrap_or(&q.prompt)
                     .to_owned(),
                 expected_version: version,
+                interaction: None,
                 demo: result
                     .get("demo")
                     .and_then(Value::as_str)

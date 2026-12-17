@@ -3,8 +3,9 @@
   const data = new Map(Object.entries(window.__ulemiRecords));
   delete window.__ulemiRecords;
   const pending = new Map();
-  let sequence = 0;
+  let sequence = 0, effects = 0;
   function send(action, detail = {}) {
+    effects++;
     parent.postMessage({bridge:'ulemi',action,...detail}, '*');
   }
   const methods = {
@@ -46,7 +47,66 @@
   parent.postMessage({bridge:'ulemi',action:'tools'},'*',[channel.port2]);
   let gesture;
   const phase=Function.prototype.call.bind(Object.getOwnPropertyDescriptor(Event.prototype,'eventPhase').get);
-  addEventListener('click',event=>{if(event.isTrusted) gesture=event;},true);
+  // Resolve common interactions locally. Never forward keystrokes, field values
+  // or arbitrary page text as requests to change an app.
+  let observing, lastMiss, building;
+  function inspect(event) {
+    if (!event.isTrusted) return;
+    observing?.disconnect();
+    observing=null;
+    if (event.type==='click') gesture=event;
+    // Native edits, selections, shortcuts and drags already have local behavior.
+    // Only committed changes and activations may need another implementation.
+    const control=event.submitter || event.target.closest?.('button,[role=button],input,select,textarea,a,form,[draggable=true]');
+    if (!control || control.disabled || !/^[a-zA-Z][\w.-]{0,95}$/.test(control.id)) return;
+    const button=control.matches('button,[role=button]');
+    const commit=event.type==='change' && control.matches('select,input[type=range],input[type=checkbox]');
+    const deferred=control.hasAttribute('data-ulemi-feature');
+    if (!(event.type==='click' && button || commit || event.type==='submit' && button || event.type==='drop')) return;
+    const controlId=control.id;
+    if (deferred && (commit || event.type==='click')) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (building) return;
+      building=true;
+      gesture=null;
+      request('feature',{controlId},(action,data)=>post({action,...data})).then(result=>{
+        // Apply only a checked, local handler to the original sandbox control.
+        if (!result?.handler || !control.isConnected || control.id!==controlId) return;
+        control.removeAttribute('data-ulemi-feature');
+        control.setAttribute(commit?'onchange':'onclick',result.handler);
+        if (document.hidden || !result.activate) return;
+        if (commit) control.dispatchEvent(new Event('change',{bubbles:true}));
+        else control.click();
+      }).catch(()=>{}).finally(()=>{building=false;});
+      return;
+    }
+    // A quiet click may be valid (copy, audio, canvas). Only suggest a repair
+    // after a second quiet activation; never replay an unknown operation.
+    if (commit || control.matches('[aria-expanded],[aria-pressed],[aria-haspopup]')) return;
+    if (event.type==='click' && control.type==='submit' && control.form) return;
+    const count=effects;
+    const monitor=new MutationObserver(()=>{
+      monitor.disconnect();
+      if (observing===monitor) observing=lastMiss=null;
+    });
+    observing=monitor;
+    monitor.observe(document.documentElement,{subtree:true,childList:true,attributes:true,characterData:true});
+    setTimeout(()=>{
+      monitor.disconnect();
+      if (observing!==monitor) return;
+      observing=null;
+      if (count!==effects || event.defaultPrevented || !control.isConnected || document.hidden) {
+        lastMiss=null;
+        return;
+      }
+      if (lastMiss===control) {
+        lastMiss=null;
+        post({action:'unresolved',controlId});
+      } else lastMiss=control;
+    },900);
+  }
+  for (const type of ['click','input','change','submit','keydown','drop']) addEventListener(type,inspect,true);
   function interact(action,detail) {
     if (!gesture || !phase(gesture)) return Promise.reject(new Error('Tap the control to continue.'));
     gesture=null;
@@ -54,6 +114,7 @@
   }
   function request(action,detail,deliver=send) {
     return new Promise((resolve,reject)=>{
+      if (deliver!==send) effects++;
       const id=String(++sequence);
       const timeout=setTimeout(()=>{
         pending.delete(id);
