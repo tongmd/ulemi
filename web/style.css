@@ -3846,3 +3846,9 @@ dialog#drawer::backdrop {
   font: 13px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--ink-primary);
   white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; tab-size: 2; user-select: text; -webkit-user-select: text;
 }
+
+@media (hover: none) and (pointer: coarse) {
+  #goal {
+    font-size: 16px;
+  }
+}
