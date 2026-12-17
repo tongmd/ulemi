@@ -218,6 +218,36 @@ test('packing workbench with local actions, conflicts, schedules and version res
   const [pending]=await api('/api/schedules');
   assert.ok(pending.unread && pending.last_checked_at >= pending.last_at);
   assert.equal(pending.batch.job_id,pending.last_job_id);
+  const phone=await browser.newPage({locale:'en-US',timezoneId:'America/New_York',viewport:{width:320,height:640},isMobile:true,hasTouch:true});
+  phone.setDefaultTimeout(5000);
+  await phone.goto(origin);
+  const brief=phone.locator('#task-brief');
+  await brief.waitFor();
+  assert.match(await brief.innerText(),/Trip Packing.*New results/s);
+  await phone.fill('#goal','my draft');
+  assert.ok(!await brief.isVisible());
+  await phone.fill('#goal','');
+  await phone.locator('#goal').blur();
+  await phone.tap('#hide-brief');
+  await phone.reload();
+  await phone.waitForFunction(()=>document.querySelector('#task-count').textContent==='1');
+  assert.ok(!await brief.isVisible());
+  assert.equal((await schedules())[0].unread,true);
+  // The other device can still open the exact unread delivery from chat.
+  await page.evaluate(()=>taskSnapshot());
+  assert.ok(!await page.locator('#task-brief').isVisible());
+  await page.goto(origin);
+  await Promise.all([
+    page.waitForResponse(r=>r.url()===origin+app+'/schedules/'+plan.id+'/read' && r.request().method()==='PUT'),
+    page.click('#open-brief')
+  ]);
+  assert.equal(await page.locator('#drawer-title').innerText(),'Trip Packing');
+  await page.locator('#task-brief').waitFor({state:'hidden'});
+  await close();
+  assert.equal((await schedules())[0].unread,false);
+  await phone.close();
+  await page.goto(origin+'/#app/'+id);
+  await page.locator('#stage-title').getByText('Trip Packing',{exact:true}).waitFor();
   const replies=await Promise.all([1,2].map(()=>page.request.put(app+'/schedules/'+plan.id+'/read',{data:{slot:pending.batch.slot}})));
   assert.ok(replies.every(response=>response.ok()));
   assert.equal((await schedules())[0].unread,false);

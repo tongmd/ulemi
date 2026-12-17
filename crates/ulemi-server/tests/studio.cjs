@@ -278,6 +278,35 @@ test('home shortcuts reopen the same workspace app, including from another tab',
     : '[InternetShortcut]\r\nURL=' + origin + path + '\r\n');
 
   const launchTab = await context.newPage();
+  // A shortcut never needs to wait for a potentially large gallery.
+  let release;
+  const blocked=new Promise(resolve=>{release=resolve;});
+  await launchTab.route('**/api/apps?archived=false',async route=>{await blocked;await route.continue();},{times:1});
+  await launchTab.goto(origin + path + '?pin=1');
+  try {
+    await launchTab.locator('.pin-help').waitFor();
+    assert.equal(await launchTab.locator('.pin-help input').inputValue(),origin + path);
+    assert.equal(launchTab.url(),origin + path + '#app/' + id);
+  } finally {release();}
+  await launchTab.locator('.gallery-name input').waitFor();
+  assert.equal(await launchTab.locator('.gallery-name input').inputValue(),'每日一签');
+
+  const phone = await context.newPage();
+  await phone.addInitScript(()=>{
+    window.calls=[];
+    window.webkit={messageHandlers:{ulemiPhone:{postMessage:async msg=>{
+      if (msg.action==='openSafari') window.calls.push(msg.args);
+      return {ok:true};
+    }}}};
+  });
+  await phone.goto(origin + '/#app/' + id);
+  await phone.click('#manage');
+  assert.match(await phone.locator('#pin-feedback').innerText(),/Safari.*分享.*添加到主屏幕/);
+  assert.deepEqual(await phone.evaluate(()=>window.calls),[]);
+  await phone.click('#pin-shortcut');
+  await phone.waitForFunction(()=>window.calls.length===1);
+  assert.deepEqual(await phone.evaluate(()=>window.calls),[{path}]);
+  await phone.close();
   await launchTab.goto(origin + path);
   await launchTab.locator('#stage-title').filter({hasText: '每日一签'}).waitFor();
   assert.equal(await journal(launchTab).getByLabel('我的回答').inputValue(), answer);

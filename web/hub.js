@@ -50,7 +50,9 @@ const miniPath=id=>'/mini/'+encodeURIComponent(id)+'/';
 function pinRow(app) {
   const row=element('div','pin-row'), info=element('div');
   const icon=appIcon(app.spec.title,app.spec.icon);
-  const feedback=element('p','',bilingual('打开同一应用，数据保存在 Ulemi。','Opens this app with your Ulemi data.'));
+  const feedback=element('p','',iosPhone ?
+    bilingual('在 Safari 点分享，选择“添加到主屏幕”。','In Safari, tap Share, then Add to Home Screen.') :
+    bilingual('打开同一应用，数据保存在 Ulemi。','Opens this app with your Ulemi data.'));
   feedback.id='pin-feedback';
   info.append(element('strong','',app.spec.title),feedback);
   const pin=button(bilingual('添加到桌面','Add to home screen'),'primary',async()=>{
@@ -67,14 +69,11 @@ function pinRow(app) {
     try {
       await api('/api/apps/'+app.id+'/shortcut','PUT',data);
       await flush(app.id);
-      if (current===app && pin.isConnected) {
+      if (current===app && pin.isConnected && $('#drawer').open) {
+        if (iosPhone) return await phoneRequest('openSafari',{path:miniPath(app.id)});
         if (location.pathname===miniPath(app.id)) return showPinHelp(app);
         const link=miniPath(app.id)+'?pin=1';
         // Leave the workspace and any unsent drafts intact.
-        if (iosPhone) {
-          await phoneRequest('openSafari',{path:miniPath(app.id)});
-          return showPinHelp(app);
-        }
         const target=element('a'); target.href=link;target.target='_blank';target.rel='noopener';
         target.click();
         showPinHelp(app);

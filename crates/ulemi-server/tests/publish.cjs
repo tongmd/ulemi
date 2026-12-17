@@ -99,6 +99,17 @@ console.log(JSON.stringify({content:{path:args[3].split('/contents/')[1]},commit
   assert.equal(await status(),null);
   assert.equal(drafts.length,0);
   assert.deepEqual(await get(path),[]);
+  const invalidPreview=async (request_id,preview)=>{
+    const response=await page.request.post(path,{data:{
+      request_id,action:'journal',expected_version:1,confirmed:true,interval_ms:86400000,
+      first_at:Date.now(),time_zone:publication.time_zone,publication,preview
+    }});
+    assert.equal(response.status(),422,await response.text());
+    assert.deepEqual(await get(path),[]);
+    assert.equal(await readFile(log,'utf8'),'');
+  };
+  // Even a verbatim guess cannot stand in for a saved preview.
+  await invalidPreview('unsaved',draft);
   for(const [suffix,data] of [
     ['/runs',{request_id:'manual',context:{schedule:'fake',slot:Date.now()}}],
     ['/ai',{request_id:'sched-forged'}],
@@ -114,6 +125,8 @@ console.log(JSON.stringify({content:{path:args[3].split('/contents/')[1]},commit
   await frame.locator('#entry').filter({hasText:'小窗'}).waitFor();
   assert.equal(await frame.locator('#entry').textContent(),draft);
   assert.ok(!drafts[0].includes('私有备注') && !drafts[0].includes(repository));
+  await invalidPreview('missing');
+  await invalidPreview('different',draft+'。');
   await frame.locator('#enable').evaluate(b=>b.click());
   await frame.locator('#result').filter({hasText:'取消'}).waitFor();
   await frame.locator('#enable').tap();
@@ -129,6 +142,7 @@ console.log(JSON.stringify({content:{path:args[3].split('/contents/')[1]},commit
   const confirmed=await response;
   assert.ok(confirmed.ok(),await confirmed.text());
   const data=confirmed.request().postDataJSON();
+  assert.equal(data.preview,draft);
   const day=new Date(data.first_at+offset*3600000).toISOString().slice(0,10);
   const expected=Date.parse(day+'T22:17:00Z')-offset*3600000+86400000;
   for(let i=0;i<100;i++){
@@ -138,6 +152,7 @@ console.log(JSON.stringify({content:{path:args[3].split('/contents/')[1]},commit
   }
   const [row]=await get(path);
   assert.equal(row.last_status,'done',JSON.stringify(row));
+  assert.ok(!Object.hasOwn(row,'preview'));
   assert.equal(row.next_at,expected);
   assert.equal(row.last_at,data.first_at);
   await frame.locator('#result').filter({hasText:'已完成'}).waitFor();
@@ -145,6 +160,19 @@ console.log(JSON.stringify({content:{path:args[3].split('/contents/')[1]},commit
   await frame.locator('#preview').waitFor();
   assert.match(await status(),/已开启每日发布.*已完成/);
   assert.ok(await page.locator('#reply').isHidden());
+  // Neither a reload nor a fresh browser context may regenerate a published entry.
+  const other=await browser.newPage({locale:'zh-CN',viewport:{width:360,height:740},hasTouch:true,isMobile:true});
+  await other.route('**/*',r=>new URL(r.request().url()).origin===origin ? r.continue() : r.abort());
+  await other.goto(page.url());
+  for(const device of [page,other]){
+    const journal=device.frameLocator('#canvas iframe');
+    await journal.locator('#preview').tap();
+    await device.locator('#drawer').getByRole('button',{name:'仅这次'}).tap();
+    await journal.locator('#entry').filter({hasText:'小窗'}).waitFor();
+    assert.equal(await journal.locator('#entry').textContent(),draft);
+  }
+  await other.close();
+  assert.equal(drafts.length,1);
   // Lost replies replay the same request. Other tabs use independent IDs.
   await Promise.all(Array.from({length:8},async(_,i)=>{
     const again=await page.request.post(path,{data:i%2 ? data : {...data,request_id:'tab-'+i, first_at:Date.now()}});

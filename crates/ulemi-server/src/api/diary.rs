@@ -66,6 +66,41 @@ pub(super) fn safe(text: &str) -> bool {
         && !PRIVATE.split_whitespace().any(|word| text.contains(word))
 }
 
+pub(super) fn draft_key(author: &str, date: NaiveDate) -> String {
+    let identity = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(author.trim());
+    format!("diary/{ACCOUNT}/{identity}/{date}")
+}
+
+// Only a fresh approval needs a preview. Future deliveries generate their own
+// draft for the scheduled day. Never persist the supplied text in a schedule.
+pub(super) fn preview_guard(
+    db: &StoreSnapshot,
+    site: &publisher::Publisher,
+    at: u64,
+    first_at: u64,
+    preview: Option<&str>,
+) -> Api<Guard> {
+    let invalid = || Fault::bad("Please preview today's diary again before publishing");
+    let day = |ms: u64| {
+        DateTime::from_timestamp_millis(ms.try_into().ok()?)
+            .map(|t| t.with_timezone(&site.time_zone).date_naive())
+    };
+    let today = day(at).ok_or_else(invalid)?;
+    if first_at.abs_diff(at) > 300_000 || day(first_at) != Some(today) {
+        return Err(invalid());
+    }
+    let key = draft_key(&site.author, today);
+    let saved = db.get(Table::Preferences, &key).ok_or_else(invalid)?;
+    if saved.as_str() != preview || !preview.is_some_and(safe) {
+        return Err(invalid());
+    }
+    Ok(Guard::Expected(
+        Table::Preferences,
+        key,
+        Some(saved.clone()),
+    ))
+}
+
 pub(super) async fn draft(
     state: &State,
     date: NaiveDate,
@@ -73,8 +108,7 @@ pub(super) async fn draft(
     author: &str,
     style: &str,
 ) -> Result<String, String> {
-    let identity = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(author.trim());
-    let key = format!("diary/{ACCOUNT}/{identity}/{date}");
+    let key = draft_key(author, date);
     let generate = async {
         let prompt = format!("你是{author}。用第一人称写一篇今天愿意公开的小日记。你的文风是{style}。
 让一个细节、一种念头或一个比喻自然长开，长短随你。当天的统计只是写作线索，不要报数、写工作总结、套模板或编造经历。安静的日子也可以写一首小诗或一段想象，分清想象与事实。不要透露任何人的身份、名字、地点、技术细节和隐私。

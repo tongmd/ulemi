@@ -7,6 +7,7 @@ use ulemi_store::StoreSnapshot;
 #[serde(deny_unknown_fields)]
 pub(super) struct Create {
     publication: Option<Value>,
+    preview: Option<String>,
     request_id: String,
     action: String,
     expected_version: u64,
@@ -381,6 +382,39 @@ pub(super) async fn list(
     Ok(Json(Value::Array(rows)))
 }
 
+// Bind a second device's confirmation to the existing approval without
+// touching its timer. A later replay after deletion must not recreate it.
+async fn publication_receipt(
+    state: &State,
+    db: &StoreSnapshot,
+    request: &str,
+    saved: &Schedule,
+) -> Api<()> {
+    if let Some(id) = db.get(Table::Idempotency, request) {
+        return if id.as_str() == Some(saved.id.as_str()) {
+            Ok(())
+        } else {
+            Err(Error::Conflict.into())
+        };
+    }
+    let key = format!("{}{}", prefix(&saved.app_id), saved.id);
+    let receipt = state
+        .store
+        .write(Mutation {
+            guards: vec![
+                Guard::Version(account_key(&saved.app_id), saved.expected_version),
+                Guard::Present(Table::Preferences, key),
+            ],
+            receipt: Some((request.into(), json!(saved.id))),
+            ..Mutation::default()
+        })
+        .await?;
+    if receipt != Some(json!(saved.id)) {
+        return Err(Error::Conflict.into());
+    }
+    Ok(())
+}
+
 pub(super) async fn create(
     Extract(state): Extract<State>,
     Path(id): Path<String>,
@@ -418,8 +452,11 @@ pub(super) async fn create(
         ));
     }
     let post = plan["steps"][0]["op"] == "daily_post";
+    let path = prefix(&id);
+    let request = format!("{path}{}", input.request_id);
     let mut first = input.first_at;
     let mut previous = None;
+    let mut preview_guard = None;
     if post {
         let site = state
             .publisher
@@ -428,29 +465,36 @@ pub(super) async fn create(
         if input.publication != Some(site.view())
             || input.interval_ms != 86_400_000
             || input.time_zone.as_deref() != Some(site.time_zone.name())
-            || input.first_at.abs_diff(now() as u64) > 300_000
         {
             return Err(Fault::bad(
                 "Confirm the public destination and daily schedule",
             ));
         }
+        if let Some(raw) = publication(&db, &path) {
+            let existing = read(raw)?;
+            if existing.current(&state, app) {
+                if existing.approved != plan {
+                    return Err(Error::Conflict.into());
+                }
+                publication_receipt(&state, &db, &request, &existing).await?;
+                return Ok(Json(existing.view(&state, &db, app)));
+            }
+            previous = Some(raw.clone());
+        }
+        preview_guard = Some(diary::preview_guard(
+            &db,
+            site,
+            now() as u64,
+            input.first_at,
+            input.preview.as_deref(),
+        )?);
         first = site
             .next(
                 plan["steps"][0]["at"].as_str().ok_or(Error::Storage)?,
                 input.first_at,
             )
             .ok_or_else(|| Fault::bad("Invalid publishing time"))?;
-        if let Some(raw) = publication(&db, &prefix(&id)) {
-            let existing = read(raw)?;
-            if existing.current(&state, app) {
-                if existing.approved != plan {
-                    return Err(Error::Conflict.into());
-                }
-                return Ok(Json(existing.view(&state, &db, app)));
-            }
-            previous = Some(raw.clone());
-        }
-    } else if input.publication.is_some() {
+    } else if input.publication.is_some() || input.preview.is_some() {
         return Err(Fault::bad("The selected action cannot publish"));
     }
     drop(db);
@@ -484,12 +528,10 @@ pub(super) async fn create(
         schedule.retry_unless_present =
             Some(format!("turn/{id}/{}", schedule.request_id(input.first_at)));
     }
-    let path = prefix(&id);
     let key = format!("{path}{}", schedule.id);
     let prune = previous
         .is_some()
         .then(|| (Table::Activity, results(&id, &schedule.id)));
-    let request = format!("{path}{}", input.request_id);
     let mut insert = Mutation {
         guards: vec![
             Guard::Version(account_key(&id), version),
@@ -498,6 +540,7 @@ pub(super) async fn create(
         changes: vec![Change(Table::Preferences, key, Some(json!(schedule)))],
         receipt: Some((request.clone(), json!(schedule.id))),
     };
+    insert.guards.extend(preview_guard);
     // Reserve the recurring watch with its row. Keep a random schedule ID so
     // removing and starting again cannot reuse an old run or seen-paper set.
     let watch = schedule.watch_key();
@@ -532,7 +575,7 @@ pub(super) async fn create(
                     Guard::Version(account_key(&id), version),
                     Guard::Expected(Table::Idempotency, key, Some(winner.clone())),
                 ],
-                receipt: Some((request, winner)),
+                receipt: Some((request.clone(), winner)),
                 ..Mutation::default()
             })
             .await;
@@ -557,6 +600,9 @@ pub(super) async fn create(
         || saved.interval_ms != input.interval_ms
     {
         return Err(Error::Conflict.into());
+    }
+    if post {
+        publication_receipt(&state, &db, &request, &saved).await?;
     }
     Ok(Json(saved.view(&state, &db, app_row(&db, &id)?)))
 }
@@ -848,6 +894,7 @@ mod tests {
     fn input() -> Create {
         Create {
             publication: None,
+            preview: None,
             time_zone: None,
             topic: None,
             request_id: "new".into(),
@@ -865,6 +912,61 @@ mod tests {
             .map(|v| v.0)
     }
 
+    const PREVIEW: &str = "小窗\n\n我想把风留给下一页。";
+
+    fn site(author: &str, url: &str) -> Arc<publisher::Publisher> {
+        Arc::new(publisher::Publisher {
+            repository: "team/journal".into(),
+            author: author.into(),
+            url: url.into(),
+            style: "brief".into(),
+            time_zone: chrono_tz::Asia::Shanghai,
+        })
+    }
+
+    fn draft(day: chrono::NaiveDate) -> Change {
+        Change(
+            Table::Preferences,
+            diary::draft_key("Writer", day),
+            Some(json!(PREVIEW)),
+        )
+    }
+
+    #[tokio::test]
+    async fn preview_must_match_the_site_day_even_within_clock_tolerance() {
+        let (_dir, state) = setup().await;
+        let writer = site("Writer", "https://example.org");
+        let midnight = chrono::DateTime::parse_from_rfc3339("2030-01-02T00:00:00+08:00").unwrap();
+        let day = midnight.date_naive();
+        let at = midnight.timestamp_millis() as u64 + 10_000;
+        // Even identical texts on consecutive dates do not authorize a different day.
+        state
+            .store
+            .write(Mutation {
+                changes: vec![draft(day.pred_opt().unwrap()), draft(day)],
+                ..Mutation::default()
+            })
+            .await
+            .unwrap();
+        let db = state.store.snapshot();
+        let valid = |first, text| diary::preview_guard(&db, &writer, at, first, text).is_ok();
+        assert!(valid(at - 5_000, Some(PREVIEW)));
+        assert!(!valid(at - 20_000, Some(PREVIEW)));
+        assert!(!valid(at + 300_001, Some(PREVIEW)));
+        assert!(!valid(at, None));
+        assert!(!valid(at, Some("另一篇\n\n还没有预览。")));
+        assert!(
+            diary::preview_guard(
+                &db,
+                &site("Other", "https://example.org"),
+                at,
+                at,
+                Some(PREVIEW)
+            )
+            .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn changed_publisher_requires_fresh_approval_for_the_same_slot() {
         let (_dir, mut state) = setup().await;
@@ -872,25 +974,24 @@ mod tests {
             "html":"<p>Journal</p>","actions":[
                 {"id":"other","label":"Other","steps":[{"op":"daily_post","at":"22:00"}]},
                 {"id":"post","label":"Preview","steps":[{"op":"daily_post","at":"22:00"}]}]}});
+        let today = chrono::DateTime::from_timestamp_millis(now() as i64)
+            .unwrap()
+            .with_timezone(&chrono_tz::Asia::Shanghai)
+            .date_naive();
         state
             .store
             .write(Mutation {
-                changes: vec![Change(Table::Apps, account_key("pack"), Some(app))],
+                changes: vec![
+                    Change(Table::Apps, account_key("pack"), Some(app)),
+                    draft(today),
+                ],
                 ..Mutation::default()
             })
             .await
             .unwrap();
-        let site = |author, url| {
-            Arc::new(publisher::Publisher {
-                repository: "team/journal".into(),
-                author: String::from(author),
-                url: String::from(url),
-                style: "brief".into(),
-                time_zone: chrono_tz::Asia::Shanghai,
-            })
-        };
         let consent = |s: &State, id: &str| Create {
             publication: s.publisher.as_ref().map(|p| p.view()),
+            preview: Some(PREVIEW.into()),
             expected_version: 1,
             action: "post".into(),
             request_id: id.into(),
@@ -938,8 +1039,37 @@ mod tests {
         assert_eq!(approved, b.unwrap());
         assert_eq!(approved["enabled"], true);
         assert_eq!(approved["id"], original["id"]);
-        let Json(rows) = list(Extract(state), Path("pack".into())).await.unwrap();
+        let Json(rows) = list(Extract(state.clone()), Path("pack".into()))
+            .await
+            .unwrap();
         assert_eq!(rows, json!([approved]));
+        let target = || Path(("pack".into(), approved["id"].as_str().unwrap().to_owned()));
+        let paused = update(
+            Extract(state.clone()),
+            target(),
+            Json(Update { enabled: false }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let yesterday = || Create {
+            first_at: now() as u64 - 86_400_000,
+            ..consent(&state, "deviceA")
+        };
+        assert_eq!(submit(&state, yesterday()).await.unwrap(), paused);
+        assert_eq!(
+            submit(&state, consent(&state, "deviceC")).await.unwrap(),
+            paused
+        );
+        remove(Extract(state.clone()), target()).await.unwrap();
+        assert!(submit(&state, yesterday()).await.is_err());
+        for device in ["deviceA", "deviceB", "deviceC"] {
+            assert_eq!(
+                submit(&state, consent(&state, device)).await.unwrap_err().0,
+                StatusCode::NOT_FOUND
+            );
+        }
+        assert_eq!(all(Extract(state)).await.unwrap().0, json!([]));
     }
 
     #[test]

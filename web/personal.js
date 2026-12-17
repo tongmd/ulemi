@@ -37,6 +37,7 @@ function showHome(view='chat'){
 function renderNavigation(){
   const view=current?'app':deskView;
   document.body.dataset.view=view;
+  showTaskBrief();
   for(const key of ['apps','chat']){
     const node=$('#nav-'+key);
     if (key===view) node.setAttribute('aria-current','page');
@@ -72,6 +73,10 @@ function initPersonal(){
   $('#nav-apps').onclick=()=>showHome('apps');
   $('#quick-apps').onclick=()=>showHome(deskView==='chat'?'apps':'chat');
   $('#nav-tasks').onclick=safe(tasksDrawer);
+  $('#open-brief').onclick=safe(()=>briefTask && taskDetails(briefTask));
+  $('#hide-brief').onclick=()=>{if(briefTask)hideTaskBrief(briefTask.batch.at);};
+  goal.addEventListener('focus',showTaskBrief);
+  goal.addEventListener('blur',showTaskBrief);
   $('#nav-phone').onclick=safe(welcomePhone);
   $('#drawer').addEventListener('close',()=>{
     refreshConnectionCards();
@@ -92,6 +97,36 @@ function taskBadge(){
     taskRows.filter(s=>unseen(s)).length;
   const badge=$('#task-count');
   badge.textContent=String(n);badge.hidden=!n;
+  showTaskBrief();
+}
+// Keep older deliveries in Tasks. Dismissing the home reminder never reads one.
+let briefTask;
+function hideTaskBrief(at){
+  storeValue('briefThrough',Math.max(at,storedValue('briefThrough',0)));
+  showTaskBrief();
+}
+function showTaskBrief(){
+  const box=$('#task-brief');
+  if(!phoneSpace || current || deskView!=='chat' || location.hash.startsWith('#app/') ||
+     goal.value || document.activeElement===goal){
+    box.hidden=true;
+    return;
+  }
+  let newest=storedValue('briefThrough',0);
+  briefTask=undefined;
+  for(const task of taskRows){
+    if(unseen(task) && task.batch?.at>newest){
+      newest=task.batch.at;
+      briefTask=task;
+    }
+  }
+  box.hidden=!briefTask;
+  if(!briefTask)return;
+  const {topic,title,batch}=briefTask;
+  $('#open-brief span').textContent=topic||title||t('navTasks');
+  $('#open-brief strong').textContent=topic && batch.items ?
+    tr(batch.items+' 篇新论文',batch.items+(batch.items===1?' new paper':' new papers')) : tr('有新结果','New results');
+  $('#hide-brief').setAttribute('aria-label',tr('收起提示，结果保留在任务中','Dismiss reminder and keep results in Tasks'));
 }
 function unseen(s){
   return s.unread===true;
@@ -935,6 +970,7 @@ async function taskDetails(s){
   const next=await api(path+'/read','PUT',{slot:batch.slot});
   const index=taskRows.findIndex(row=>row.app_id===s.app_id&&row.id===s.id);
   if(index>=0)taskRows[index]=next;
+  hideTaskBrief(batch.at);
   taskBadge();
   if(details.isConnected && unseen(next))body.append(actionButton(tr('查看另一批未读结果','View another unread result'),()=>taskDetails(next)));
 }

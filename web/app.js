@@ -565,10 +565,13 @@ function controls() {
   $('#manage').disabled = busy || generating.has(current?.id);
 }
 const flag = (id, key, value) => api('/api/apps/' + id + '/layout/' + key,'PUT',value);
-let gallerySequence = 0, building;
+let gallerySequence = 0, building, galleryLoad;
 async function refreshGallery() {
   const seq = ++gallerySequence;
-  const data = await api('/api/apps?archived=' + archived);
+  galleryLoad = api('/api/apps?archived=' + archived).finally(()=>{
+    if (seq===gallerySequence) galleryLoad=null;
+  });
+  const data = await galleryLoad;
   if (seq !== gallerySequence) return;
   apps = data.apps;
   gallery.hasApps=data.has_apps;
@@ -716,7 +719,7 @@ async function route() {
   rememberApp(id);
   if (hasConflicts(id)) conflictsDrawer();
   else if (current.outbox.items.length) void sendNext();
-  else if (pinHelpFor===id) {pinHelpFor=null; const target=current; await manage(); showPinHelp(target);}
+  else if (pinHelpFor===id) {pinHelpFor=null; await manage(true);}
 }
 function frameFor(app,preview=false) {
   const frame = element('iframe');
@@ -2294,7 +2297,7 @@ async function schedulePost(app,name,foreground) {
   });
   if (!approved || !active() || day!==siteDay(publisher)) throw new Error(t('canceled'));
   let row=await api(path,'POST',{request_id:requestId(),action:name,expected_version:version,
-    confirmed:true,interval_ms:86400000,first_at:Date.now(),time_zone,publication:publisher});
+    confirmed:true,interval_ms:86400000,first_at:Date.now(),time_zone,publication:publisher,preview});
   // Only refresh the receipt. A slow or lost response must never repeat a publication.
   for (const delay of [750,1250,2000,3000,5000]) {
     if (!active() || !['queued','running'].includes(row.last_status)) break;
@@ -2381,13 +2384,18 @@ async function schedulesDrawer() {
   });
   body.append(form);
 }
-async function manage() {
+async function manage(install=false) {
   const app = current;
   const body = drawer('manage');
-  let item = apps.find(a => a.id === app.id);
-  if (!item) item = (await api('/api/apps?archived=' + !archived)).apps.find(a => a.id === app.id);
-  if (!item || drawerMode !== 'manage') return;
-  body.append(pinRow(app));
+  const pin = pinRow(app);
+  body.append(pin);
+  if (install===true) showPinHelp(app);
+  // A direct launch can finish before the initial gallery request.
+  if (galleryLoad) await galleryLoad;
+  if (current!==app || !pin.isConnected || !$('#drawer').open) return;
+  const item = apps.find(a => a.id === app.id) ||
+    (await api('/api/apps?archived=' + !archived)).apps.find(a => a.id === app.id);
+  if (!item || current!==app || !pin.isConnected || !$('#drawer').open) return;
   galleryActions(body,item,true);
   body.append(
     actionGroup(sourceButton(body,() => app.spec),button(t('versions'),'quiet',safe(versionsDrawer)),button(t('schedules'),'quiet',safe(schedulesDrawer))));
@@ -2470,6 +2478,7 @@ $('#composer').addEventListener('submit',safe(async event => {
   }
 }));
 goal.oninput = () => {
+  showTaskBrief();
   $('#create').disabled = !!dictation || composerBusy() || !goal.value.trim();
   goal.style.height = 'auto';
   goal.style.height = goal.scrollHeight + 'px';
