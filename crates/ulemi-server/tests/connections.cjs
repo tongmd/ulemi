@@ -13,6 +13,7 @@ const {test} = require('node:test');
 const {setTimeout: delay} = require('node:timers/promises');
 
 const email = 'owner@example.test';
+const alternate = 'alternate@example.test';
 const login = 'fixture-owner';
 const draft = {to: 'friend@example.test', subject: 'Plan', body: 'An unsent draft.'};
 const secret = 'fixture-credential-must-stay-local';
@@ -33,11 +34,12 @@ const reply = value => {
 if (name === 'gh' && args[0] === 'api' && args.at(-1) === 'user') {
   reply({login:'${login}', token});
 } else if (name === 'gog' && args.slice(-2).join(' ') === 'auth list') {
-  reply([{email:'${email}', services:['gmail','drive'], token}]);
+  reply([{email:'${email}', services:['gmail','drive'], token}, {email:'${alternate}', services:['drive']}]);
 } else if (name === 'gog' && args.includes('--account=${email}') && args.includes('sheets')) {
   reply([['region','cost'],['East','10'],['East'],['East','12.5']]);
 } else if (name === 'gog' && args.includes('--account=${email}') && args.includes('gmail')) {
   if (args.includes('search')) {
+    if (args.includes('subject:failed')) process.exit(1);
     const start=Date.now();
     const deliver=()=>{
       if(args.includes('subject:paused') && !require('node:fs').existsSync(process.env.HOME+'/release') && Date.now()-start<8000) return setTimeout(deliver,20);
@@ -109,7 +111,10 @@ test('account tools require opt-in, isolate private reads, and execute approved 
         assert.equal(input.call_id, items.at(-2).call_id);
         const data = JSON.parse(input.output);
         assert.ok(!names.includes('web_search') && !names.includes('gmail_draft'));
-        if (data.values) {
+        if (data.error) {
+          assert.equal(input.call_id,'call_gmail_search');
+          answer('Lookup failed.');
+        } else if (data.values) {
           assert.ok(names.includes('analyze_table') && !names.includes('gmail_search'));
           call('analyze_table',{column:'cost',group_by:'region'});
         } else if (data.groups) {
@@ -134,6 +139,7 @@ test('account tools require opt-in, isolate private reads, and execute approved 
         if (input.content === 'profile') call('github_profile', {});
         else if (input.content === 'sheet') call('sheets_read',{spreadsheet_id:'example',range:'A1:B4'});
         else if (input.content === 'private') call('gmail_search', {query:'subject:invoice'});
+        else if (input.content === 'failed-read') call('gmail_search', {query:'subject:failed'});
         else if (input.content === 'paused') call('gmail_search', {query:'subject:paused'});
         else if (input.content === 'publish') call('github_comment',{repo:'unit/test',number:'12',body:'Outside'});
         else if (input.content === 'interrupted') call('gmail_draft',{...draft,subject:'In-flight'});
@@ -166,6 +172,7 @@ test('account tools require opt-in, isolate private reads, and execute approved 
   let api = await start(children, dir, model, true);
   const connect = (client, id, account, expected = '', code = 204) =>
     client('connections/' + id, code, {account, expected}, 'PUT');
+  const lastUsed = async id => (await api('connections')).find(s => s.id === id).last_used;
   const confirm = (id, confirmed) => api('desk/' + id + '/confirm', 200, {confirmed});
   const submit = id => api('desk', 202, {request_id:id, prompt:id});
   async function turn(id, status = 'done') {
@@ -185,6 +192,7 @@ test('account tools require opt-in, isolate private reads, and execute approved 
   const services = await api('connections');
   const gmail = services.find(s => s.id === 'gmail');
   assert.equal(gmail.account, '');
+  assert.equal(gmail.last_used, null);
   assert.deepEqual(gmail.available, [email]);
   assert.equal(gmail.tools.find(t => t.name === 'gmail_draft').write, true);
   assert.equal(gmail.tools.find(t => t.name === 'gmail_search').write, false);
@@ -206,13 +214,25 @@ test('account tools require opt-in, isolate private reads, and execute approved 
     assert.deepEqual(partial.find(s=>s.id===fast).available,[other]);
   }
   assert.deepEqual((await api('connections')).find(s=>s.id==='gmail').available,[email]);
+  assert.equal(await lastUsed('drive'), null);
   const summary = await turn('sheet');
   assert.equal(summary.answer,'Totals verified.');
   assert.deepEqual(summary.tools,[{name:'sheets_read',ok:true},{name:'analyze_table',ok:true}]);
+  assert.ok(await lastUsed('drive') > 0);
+  await connect(api, 'drive', alternate, email);
+  assert.equal(await lastUsed('drive'), null);
+  await connect(api, 'drive', email, alternate);
+  assert.equal(await lastUsed('drive'), null);
   await connect(api, 'gmail', '', '', 409);
   assert.equal((await turn('profile')).answer, 'Profile verified.');
+  assert.ok(await lastUsed('github') > 0);
+  assert.equal(await lastUsed('gmail'), null);
   const blocked = await turn('private', 'failed');
   assert.deepEqual(blocked.tools[0], {name:'gmail_search', ok:true});
+  const readAt = await lastUsed('gmail');
+  assert.ok(Number.isSafeInteger(readAt) && readAt > 0);
+  assert.deepEqual((await turn('failed-read')).tools,[{name:'gmail_search',ok:false}]);
+  assert.equal(await lastUsed('gmail'), readAt);
 
   // A read started under an earlier connection must never reach the model.
   const reading=turn('paused','failed');
@@ -220,10 +240,12 @@ test('account tools require opt-in, isolate private reads, and execute approved 
   for(let i=0;i<100 && !(await started());i++) await delay(20);
   assert.ok(await started());
   await connect(api,'gmail','',email);
+  assert.equal(await lastUsed('gmail'), null);
   await connect(api,'gmail',email);
   await writeFile(join(dir,'release'),'');
   const discarded=await reading;
   assert.ok(!discarded.tools.length && !JSON.stringify(discarded).includes('Private invoice'));
+  assert.equal(await lastUsed('gmail'), null);
 
   // A proposal does not outlive access to its selected account.
   assert.equal((await turn('stale')).intent, 'confirm_tool');
@@ -246,6 +268,7 @@ test('account tools require opt-in, isolate private reads, and execute approved 
   assert.equal(canceled.confirmation, false);
   assert.deepEqual(await confirm('cancel', true), canceled);
   assert.deepEqual(await writes(), []);
+  assert.equal(await lastUsed('gmail'), null);
 
   const confirmations = await Promise.all(Array.from({length: 8}, () => confirm('approve', true)));
   assert.ok(confirmations.every(row => row.confirmation && ['running', 'done'].includes(row.status)));
@@ -255,6 +278,8 @@ test('account tools require opt-in, isolate private reads, and execute approved 
   assert.deepEqual(done.tools, [{name:'gmail_draft', ok:true}]);
   assert.equal(done.tool_result.draftId,'draft001');
   assert.match(done.answer,/尚未发送/);
+  const onceAt = await lastUsed('gmail');
+  assert.ok(Number.isSafeInteger(onceAt) && onceAt > readAt);
   assert.deepEqual(await confirm('approve', true), done);
   assert.deepEqual(await submit('approve'), done);
   const work = await writes();
@@ -282,6 +307,7 @@ test('account tools require opt-in, isolate private reads, and execute approved 
   await api('desk/publish/confirm',422,{confirmed:true,always:true});
   await turn('racing');
   await restart();
+  assert.equal(await lastUsed('gmail'), onceAt);
   assert.deepEqual(await pending(),['first','publish','racing']);
   await confirm('publish',false);
   await Promise.all(Array.from({length:24},()=>allow('first')));

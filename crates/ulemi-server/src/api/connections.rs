@@ -100,6 +100,31 @@ pub(super) fn key(id: &str) -> String {
     format!("connection/{ACCOUNT}/{id}")
 }
 
+// Keep one timestamp per service, separate from credentials and reusable
+// permissions. Queue it once without making the tool's receipt depend on it.
+pub(super) fn mark_used(state: &State, key: String, revision: &str) {
+    let db = state.store.snapshot();
+    let Some(row) = db
+        .get(Table::Preferences, &key)
+        .filter(|row| row["revision"] == revision)
+    else {
+        return;
+    };
+    let stamp = now() as u64;
+    if db.get(Table::Activity, &key).and_then(Value::as_u64) >= Some(stamp) {
+        return;
+    }
+    let _ = state.store.submit(Mutation {
+        guards: vec![Guard::Expected(
+            Table::Preferences,
+            key.clone(),
+            Some(row.clone()),
+        )],
+        changes: vec![Change(Table::Activity, key, Some(json!(stamp)))],
+        ..Mutation::default()
+    });
+}
+
 fn connected<'a>(state: &State, db: &'a ulemi_store::StoreSnapshot, id: &str) -> Option<&'a Value> {
     let row = db.get(Table::Preferences, &key(id))?;
     if row["source"] == "host" && enabled(state)
@@ -328,6 +353,7 @@ pub(super) async fn list(Extract(state): Extract<State>) -> Json<Value> {
         list.push(
             json!({"id":id,"account":current.and_then(|c|c["account"].as_str()).unwrap_or_default(),
             "revision":rev, "source":current.and_then(|c|c["source"].as_str()),"oauth":oauth,
+            "last_used":current.and_then(|_|db.get(Table::Activity, &key(id))).and_then(Value::as_u64),
             "available":available,"tools":tools, "permissions":grants::list(&db,"account",id,rev)}),
         );
     }
@@ -384,7 +410,10 @@ async fn replace(state: &State, id: &str, old: Option<Value>, next: Option<Value
         .write_pruning(
             Mutation {
                 guards: vec![Guard::Expected(Table::Preferences, key(id), old)],
-                changes: vec![Change(Table::Preferences, key(id), next)],
+                changes: vec![
+                    Change(Table::Preferences, key(id), next),
+                    Change(Table::Activity, key(id), None),
+                ],
                 ..Mutation::default()
             },
             vec![grants::prune("account", id)],
@@ -566,7 +595,9 @@ pub(super) async fn execute(
     if approval.is_none() {
         verify(state, id, &rev, None)?;
     }
-    project(name, result)
+    let data = project(name, result)?;
+    mark_used(state, key(id), &rev);
+    Ok(data)
 }
 
 fn project(name: &str, result: Value) -> Result<Value, String> {

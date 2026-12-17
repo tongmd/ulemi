@@ -75,7 +75,7 @@ function initPersonal(){
   $('#nav-phone').onclick=safe(welcomePhone);
   $('#drawer').addEventListener('close',()=>{
     refreshConnectionCards();
-    if (drawerMode==='navPhone') storeValue('onboarded',true);
+    if (drawerMode==='navPhone'&&!storedValue('phoneSetup',null)) storeValue('onboarded',true);
     $('#drawer-body').querySelectorAll('input[type=password]').forEach(el=>el.value='');
     drawerMode=null;
   });
@@ -153,7 +153,7 @@ async function restoreWorkspace(){
     if(service==='error') notice(tr('账号未连接，请重试。','Connection failed. Please retry.'));
     return safe(connectionsDrawer)();
   }
-  if(nativePhone && !location.hash && !storedValue('onboarded',false) && !goal.value && !$('#drawer').open) welcomePhone();
+  if(nativePhone && !location.hash && (!storedValue('onboarded',false)||storedValue('phoneSetup',null)) && !goal.value && !$('#drawer').open) welcomePhone();
 }
 function group(...children){const g=element('div','personal-group');g.append(...children);return g;}
 function actionsLine(...items){const row=element('div','personal-actions');row.append(...items);return row;}
@@ -225,7 +225,7 @@ function finishPhoneRequest(payload){
   phoneRequests.get(payload.phone)?.(payload);
 }
 async function phoneRequest(action,args={}){
-  const id=++phoneSerial;
+  const id=++phoneSerial,space=phoneSpace;
   let result;
   if(iosPhone)result=await iosPhone.postMessage({id,action,args});
   else{
@@ -237,6 +237,10 @@ async function phoneRequest(action,args={}){
     });
   }
   if(!result?.ok)throw new Error(result?.error||t('failed'));
+  if(space&&space===phoneSpace&&(Object.hasOwn(phoneScopes,action)||['sms','maps','share'].includes(action))){
+    // A receipt must never become a failed action if device storage is full.
+    try{storeValue('phoneUsage',{...storedValue('phoneUsage',{}),[action]:Date.now()});}catch{}
+  }
   return result.data;
 }
 // Only the signed-in top document can initiate dictation. Never send a result.
@@ -359,15 +363,16 @@ function allowed(action,status){
 function rememberScope(action,yes){
   deviceGrants[action]=yes;storeValue('scopes',deviceGrants);
 }
-async function bindPhone(){
+async function bindPhone(pendingKey){
   if(!phoneSpace){const info=await api('/api/phone');loadDevice(info);}
-  const key=deviceGrants.key || requestId()+requestId();
+  const key=deviceGrants.key || pendingKey || requestId()+requestId();
   await cloudPhone('bind',{key,platform:iosPhone?(/iPad/.test(navigator.userAgent)?'iPad':'iPhone'):'Android'});
   deviceGrants.key=key;
   storeValue('scopes',deviceGrants);
 }
 function welcomePhone(){
   const body=drawer('navPhone'), box=element('div','phone-welcome');
+  const unfinished=storedValue('phoneSetup',null);
   const img=element('img');img.src='/assets/bear.png';img.alt=assistantName;
   box.append(img,element('h2','',greeting()),element('p','',tr('查日程、排旅行，和我说一声就好。','Tell me about your day or your next trip.')));
   box.append(group(
@@ -376,17 +381,35 @@ function welcomePhone(){
     rowItem(tr('短信草稿','Text drafts'),tr('在系统短信中由你发送','Send it yourself in Messages'))
   ));
   box.append(element('p','',tr('授权后同一范围不再反复询问。可从其他设备传入草稿，随时可在连接中撤销。','Reuse these permissions and receive drafts from your other devices. Revoke anytime in Connections.')));
-  const connect=actionButton(t('navPhone'),async()=>{
-    const scopes=iosPhone?['calendar','contacts','reminders']:['calendar','contacts'];
-    const status=await phoneRequest('connect',{scopes});
-    await bindPhone();
-    for(const a of Object.keys(phoneScopes))rememberScope(a,!!allowed(a,status));
+  const pending=status=>(iosPhone?['calendar','contacts','reminders']:['calendar','contacts'])
+    .filter(scope=>(scope==='reminders'?status.reminderPermission:status[scope])==='unknown');
+  const connect=actionButton(unfinished?tr('继续连接','Continue setup'):t('navPhone'),async()=>{
+    const status=await phoneRequest('status');
+    if(!phoneSpace||!connect.isConnected||!$('#drawer').open)return;
+    // The OS owns individual decisions. A resumed tap requests only undecided
+    // ones, and a lost bind response can be retried with the same device key.
+    const key=deviceGrants.key||storedValue('phoneSetup',null)||requestId()+requestId();
+    storeValue('phoneSetup',key);
+    const scopes=pending(status);
+    const next=scopes.length?await phoneRequest('connect',{scopes}):status;
+    if(!connect.isConnected||!$('#drawer').open||storedValue('phoneSetup',null)!==key)return;
+    if(pending(next).length)throw new Error(tr('连接中断，点一次即可继续。','Setup interrupted. Tap to continue.'));
+    await bindPhone(key);
+    if(storedValue('phoneSetup',null)!==key)return;
+    for(const a of Object.keys(phoneScopes)){
+      if(deviceGrants[a]!==false)deviceGrants[a]=!!allowed(a,next);
+    }
+    storeValue('scopes',deviceGrants);
     storeValue('onboarded',true);
+    storeValue('phoneSetup',null);
+    if(!connect.isConnected||!$('#drawer').open)return;
     $('#drawer').close();
-    notice(Object.keys(phoneScopes).every(a=>allowed(a,status))?tr('已连接手机','Phone connected'):tr('已保存你的选择。受限项目可在连接中恢复。','Saved your choices. Review limited access in Connections.'),true);
+    notice(Object.keys(phoneScopes).every(a=>deviceGrants[a])?tr('已连接手机','Phone connected'):tr('已保存你的选择。受限项目可在连接中恢复。','Saved your choices. Review limited access in Connections.'),true);
     void taskSnapshot();
   },'primary');
-  box.append(actionsLine(connect,button(tr('暂时跳过','Skip for now'),'quiet',()=>{$('#drawer').close();})));
+  box.append(actionsLine(connect,button(tr('暂时跳过','Skip for now'),'quiet',()=>{
+    storeValue('phoneSetup',null);storeValue('onboarded',true);$('#drawer').close();
+  })));
   body.append(box);
 }
 // App views may be reused after navigation. A pending phone operation belongs
@@ -704,6 +727,9 @@ async function connectionsDrawer(){
   if(!body.childElementCount)body.append(element('p','',t('connectionEmpty')));
   return services;
 }
+function lastUse(at){
+  return at?tr('上次使用 ','Last used ')+new Date(at).toLocaleString(locale,{dateStyle:'medium',timeStyle:'short'}):'';
+}
 function serviceDetail(r,external,nativeLink){
   const body=titled(external?r.label:t('service_'+r.id)),linked=external?r.enabled:!!r.account;
   body.append(goConnections());
@@ -711,13 +737,13 @@ function serviceDetail(r,external,nativeLink){
   const update=async payload=>{await api(endpoint,'PUT',payload);await connectionsDrawer();};
   if(linked){
     body.append(element('p','',r.account||tr('已连接','Connected')));
+    if(r.last_used)body.append(element('small','',lastUse(r.last_used)));
     for(const rule of r.permissions||[]){
       const revoke=actionButton(tr('撤销','Revoke'),async()=>{
         await api('/api/permissions/'+encodeURIComponent(rule.id),'DELETE');
         await connectionsDrawer();
       });
-      const last=rule.last_used?tr('上次使用 ','Last used ')+new Date(rule.last_used).toLocaleString(locale):'';
-      body.append(group(rowItem(rule.scope||t(rule.name),last,null,revoke)));
+      body.append(group(rowItem(rule.scope||t(rule.name),lastUse(rule.last_used),null,revoke)));
     }
     body.append(actionButton(tr('断开连接','Disconnect'),()=>update(external?{enabled:false,expected:r.revision}:{account:'',expected:r.account})));
   }else if(external){
@@ -758,7 +784,7 @@ function serviceDetail(r,external,nativeLink){
 async function phoneDetails(status){
   const body=titled(tr('这台手机','This phone'));body.append(goConnections());
   if(!status)status=await phoneRequest('status');
-  const scopes=group();
+  const scopes=group(),usage=storedValue('phoneUsage',{});
   for(const [action,[kind,cn,en]] of Object.entries(phoneScopes)){
     const active=allowed(action,status)&&deviceGrants[action];
     const label=active?t('always'):allowed(action,status)?tr('每次询问','Ask each time'):tr('未授权','Not granted');
@@ -772,14 +798,17 @@ async function phoneDetails(status){
       }
       await phoneDetails(status);
     });
-    scopes.append(rowItem(tr(cn,en),label,null,change));
+    scopes.append(rowItem(tr(cn,en),[label,lastUse(usage[action])].filter(Boolean).join(' · '),null,change));
+  }
+  for(const [action,cn,en] of [['sms','短信草稿','Text drafts'],['maps','地图','Maps'],['share','系统分享','Share sheet']]){
+    if(usage[action])scopes.append(rowItem(tr(cn,en),lastUse(usage[action])));
   }
   body.append(scopes);
   if(!deviceGrants.key)body.append(actionButton(t('navPhone'),welcomePhone,'primary'));
   body.append(actionButton(tr('系统权限设置','System permissions'),()=>phoneRequest('settings')));
   if(deviceGrants.key)body.append(actionButton(tr('断开这台手机','Disconnect this phone'),async()=>{
     await cloudPhone('unbind',{id:boundId()});
-    deviceGrants={};storeValue('scopes',{});await connectionsDrawer();
+    deviceGrants={};storeValue('scopes',{});storeValue('phoneSetup',null);await connectionsDrawer();
   }));
 }
 function handoff(d,initial=''){

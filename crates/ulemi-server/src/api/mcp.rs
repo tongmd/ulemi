@@ -251,6 +251,7 @@ pub(super) async fn list(Extract(state): Extract<State>) -> Json<Value> {
             json!({"id":s.id,"label":s.label,"local":s.url.is_empty(),
             "protocol":s.protocol.as_deref().unwrap_or(LEGACY),"enabled":enabled,
             "revision":revision(row),"tools":tools,"user_token":s.user_token,
+            "last_used":row.filter(|_|enabled).and_then(|_|db.get(Table::Activity, &s.key())).and_then(Value::as_u64),
             "permissions":grants::list(&db,"mcp",&s.id,revision(row))})
         })
         .collect();
@@ -314,7 +315,10 @@ pub(super) async fn select(
         .write_pruning(
             Mutation {
                 guards: vec![Guard::Expected(Table::Preferences, s.key(), old)],
-                changes: vec![Change(Table::Preferences, s.key(), Some(record))],
+                changes: vec![
+                    Change(Table::Preferences, s.key(), Some(record)),
+                    Change(Table::Activity, s.key(), None),
+                ],
                 ..Mutation::default()
             },
             vec![grants::prune("mcp", &s.id)],
@@ -430,7 +434,7 @@ struct Call<'a> {
     approval: &'a Value,
     tool: Value,
     args: &'a Value,
-    revision: String,
+    revision: &'a str,
 }
 
 pub(super) async fn execute(
@@ -451,19 +455,21 @@ pub(super) async fn execute(
             .ok_or(STALE)?;
         s.token(state, Some(current))?
     };
-    run(
+    let result = run(
         s,
         Some(Call {
             state,
             approval,
             tool,
             args,
-            revision,
+            revision: &revision,
         }),
         token,
     )
     .await
-    .map_err(String::from)
+    .map_err(String::from)?;
+    connections::mark_used(state, s.key(), &revision);
+    Ok(result)
 }
 
 // A fresh session for every discovery or approved call. Validate the catalog

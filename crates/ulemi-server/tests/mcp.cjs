@@ -15,7 +15,7 @@ test('MCP discovery, approval and revocation across both HTTP protocol generatio
   const secret='fixture-only-secret';
   const names={local:'mcp_dates_interval',modern:'mcp_next_echo',remote:'mcp_work_echo'};
   const calls=[],errors=[],closedSessions=[];
-  let description='Repeat text',duringDiscovery,duringCall;
+  let description='Repeat text',duringDiscovery,duringCall,failCall=false;
   const mock=createServer(async(req,res)=>{
     res.setHeader('Content-Type','application/json');
     if(req.url==='/v1/handshake') return res.end('{}');
@@ -69,6 +69,7 @@ test('MCP discovery, approval and revocation across both HTTP protocol generatio
       assert.deepEqual(params.arguments,{text:'ready'});
       calls.push(req.url);
       if(duringCall)await duringCall();
+      if(failCall)return res.end(result({isError:true,content:[{type:'text',text:'Tool failed'}]}));
       res.setHeader('Content-Type','text/event-stream; charset=utf-8');
       res.write(':alive\r\ndata:\r\n\r\ndata: {"jsonrpc":"2.0","method":"notifications/progress"}\r\n\r\n');
       const payload=result({content:[{type:'text',text:'received'}]});
@@ -121,6 +122,7 @@ test('MCP discovery, approval and revocation across both HTTP protocol generatio
   }
   const confirm=(id,confirmed=true)=>api('desk/'+id+'/confirm',{confirmed});
   const choose=(id,expected='',enabled=true)=>api('mcp/'+id,{enabled,expected},204);
+  const service=async id=>(await api('mcp')).find(r=>r.id===id);
   assert.equal((await api('mcp')).length,3);
   await ask('off');
   await api('mcp/missing',{enabled:true,expected:''},404);
@@ -133,8 +135,9 @@ test('MCP discovery, approval and revocation across both HTTP protocol generatio
   assert.match(calendar.answer,/相隔 5 天/);
   await choose('work');
   assert.deepEqual(closedSessions,['/rpc']);
-  const row=(await api('mcp')).find(x=>x.id==='work');
+  const row=await service('work');
   assert.equal(row.tools[0].name,names.remote);
+  assert.equal(row.last_used,null);
   await api('mcp/work',{enabled:true,expected:''},409);
   for(description of [secret,'fixture-mcp-session']){
     await api('mcp/work',{enabled:true,expected:row.revision},422);
@@ -162,14 +165,21 @@ test('MCP discovery, approval and revocation across both HTTP protocol generatio
   await confirm('cancel',false);
   await ask('remote');
   assert.deepEqual(calls,[]);
+  assert.equal((await service('work')).last_used,null);
   await Promise.all(Array.from({length:12},()=>confirm('remote')));
   assert.match((await api('desk/remote')).answer,/received/);
   assert.deepEqual(calls,['/rpc']);
+  const firstUse=await service('work');
+  assert.ok(Number.isSafeInteger(firstUse.last_used) && firstUse.last_used>0);
+  assert.deepEqual(firstUse.permissions,[]);
   await choose('next');
+  assert.equal((await service('next')).last_used,null);
   assert.equal((await ask('modern')).can_remember,false);
   await api('desk/modern/confirm',{confirmed:true,always:true},422);
   assert.match((await confirm('modern')).answer,/received/);
   assert.deepEqual(calls,['/rpc','/modern']);
+  assert.ok((await service('next')).last_used>0);
+  assert.equal((await service('work')).last_used,firstUse.last_used);
 
   // Losing permission while the remote server is enumerating tools prevents
   // the auto-approved call, even though the connection itself still exists.
@@ -187,9 +197,21 @@ test('MCP discovery, approval and revocation across both HTTP protocol generatio
   assert.deepEqual(calls,['/rpc','/modern','/rpc','/rpc']);
   assert.deepEqual((await api('mcp')).find(r=>r.id==='work').permissions,[]);
   await api('desk/afterRevoke/confirm',{confirmed:true,always:true});
+  const used=await service('work');
+  assert.ok(used.last_used>firstUse.last_used);
   duringCall=()=>api('permissions/'+grant.id,undefined,204);
   const dropped=await ask('late','answered','failed');
   assert.ok(!dropped.tool_result && !JSON.stringify(dropped).includes('received'));
-  assert.deepEqual((await api('mcp')).find(r=>r.id==='work').permissions,[]);
+  assert.deepEqual((await service('work')).permissions,[]);
+  assert.equal((await service('work')).last_used,used.last_used);
+  duringCall=null;
+  failCall=true;
+  await ask('failed-call');
+  assert.equal((await confirm('failed-call')).status,'failed');
+  assert.equal((await service('work')).last_used,used.last_used);
+  await choose('work',used.revision,false);
+  assert.equal((await service('work')).last_used,null);
+  await choose('next',(await service('next')).revision);
+  assert.equal((await service('next')).last_used,null);
   assert.deepEqual(errors,[]);
 });

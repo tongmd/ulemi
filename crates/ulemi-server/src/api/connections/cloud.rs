@@ -590,6 +590,7 @@ pub(super) async fn download(
     let temp = save_file(response, &media, path).await?;
     check()?;
     temp.persist_noclobber(path).map_err(|_| FAILED)?;
+    mark_used(state, key("drive"), rev);
     Ok(media.format)
 }
 
