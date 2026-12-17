@@ -852,7 +852,7 @@ async function phoneDetails(status){
       }
       await phoneDetails(status);
     });
-    scopes.append(rowItem(tr(cn,en),[label,lastUse(usage[action])].filter(Boolean).join(' · '),null,change));
+    scopes.append(rowItem(tr(cn,en),[label,lastUse(usage[action])].filter(Boolean).join('  '),null,change));
   }
   for(const [action,cn,en] of [['sms','短信草稿','Text drafts'],['maps','地图','Maps'],['share','系统分享','Share sheet']]){
     if(usage[action])scopes.append(rowItem(tr(cn,en),lastUse(usage[action])));
@@ -913,7 +913,8 @@ async function tasksDrawer(){
     for (const s of taskRows){
       const when=ms=>new Date(ms).toLocaleString(locale,{timeZone:s.time_zone||timeZone(),month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'});
       const next=s.stale?t('changed'):s.enabled?t('next')+' '+when(s.next_at):t('paused');
-      const status=s.last_checked_at && !s.enabled ? next+'  '+tr('上次检查 ','Last checked ')+when(s.last_checked_at) : next;
+      const status=s.topic && s.last_status==='failed' ? tr('上次检索失败','Last search failed')+'  '+next :
+        s.last_checked_at && !s.enabled ? next+'  '+tr('上次检查 ','Last checked ')+when(s.last_checked_at) : next;
       const line=rowItem(s.topic||s.title||s.prompt,status,()=>taskDetails(s),unseen(s)?tr('有新结果','New results'):'›');
       timers.append(line);
     }
@@ -941,7 +942,8 @@ async function taskDetails(s){
   if(!s.last_at)return;
   const check=s.topic?tr('上次检查','Last checked'):t('last');
   let statusLine=check+' '+when(s.last_checked_at||s.last_at);
-  if(s.last_status!=='done')statusLine+='  '+(s.summary||t(s.last_status));
+  if(s.topic && s.last_status==='failed')statusLine+='  '+tr('本次检索失败','Search failed');
+  else if(s.last_status!=='done')statusLine+='  '+(s.summary||t(s.last_status));
   else if(s.topic&&!s.new_items)statusLine+='  '+tr('没有新增论文','No new papers');
   body.append(element('p','',statusLine));
   const batch=s.batch;
@@ -988,7 +990,7 @@ async function watchEditor(initial,hour=8,minute=0){
   const next=new Date();next.setHours(hour,minute,0,0);
   if(+next<Date.now())next.setDate(next.getDate()+1);
   const zone=timeZone();
-  const clock=formInput(body,tr('每天','Every day')+' · '+zone,localStamp(next).slice(-5),'time');
+  const clock=formInput(body,tr('每天','Every day')+' ('+zone+')',localStamp(next).slice(-5),'time');
   body.append(element('p','',tr('将主题发送到 Crossref。每条追踪独立保存，只标记有新论文的结果。','Sends the topic to Crossref. Each search is independent. Only new papers are flagged.')));
   const id=requestId();
   body.append(actionButton(tr('确认追踪','Start tracking'),async()=>{
@@ -1544,7 +1546,7 @@ function paintConnection(card,accounts,servers,status,info){
     if(state==='failed'){action=retry;work=refreshConnectionCards;}
     if(work){
       const btn=control(action,work);
-      btn.setAttribute('aria-label',action+' · '+title);
+      btn.setAttribute('aria-label',action+' '+title);
       row.append(btn);
     }
     return row;

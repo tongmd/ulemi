@@ -804,8 +804,16 @@ pub(super) async fn paper_search<F: Future<Output = Result<Value, String>> + Sen
     let Some(id) = context["schedule"].as_str() else {
         return first;
     };
-    if !matches!(&first,Err(e) if matches!(e.as_str(), "fetch timed out" | "fetch interrupted" | "fetch failed" | "DNS lookup failed"))
-    {
+    if !first.as_ref().is_err_and(|error| {
+        matches!(
+            error.as_str(),
+            "fetch timed out"
+                | "fetch interrupted"
+                | "fetch failed"
+                | "DNS lookup failed"
+                | ulemi_tools::TRANSIENT_HTTP_ERROR
+        )
+    }) {
         return first;
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1441,6 +1449,23 @@ mod tests {
             .await
             .unwrap();
         let context = json!({"schedule":id,"slot":10_000});
+        let reads = AtomicUsize::new(0);
+        let search_once = |error: &'static str| {
+            let reads = &reads;
+            paper_search(&state, "pack", "watch", &context, "solar", move || {
+                std::future::ready(if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(error.to_string())
+                } else {
+                    Ok(json!({"works":[]}))
+                })
+            })
+        };
+        let result = search_once(ulemi_tools::TRANSIENT_HTTP_ERROR).await;
+        assert_eq!(result.unwrap(), json!({"works":[]}));
+        assert_eq!(reads.swap(0, Ordering::SeqCst), 2);
+        let permanent = "upstream returned an unsuccessful status";
+        assert_eq!(search_once(permanent).await.unwrap_err(), permanent);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
         let calls = AtomicUsize::new(0);
         let timeout = || {
             calls.fetch_add(1, Ordering::SeqCst);

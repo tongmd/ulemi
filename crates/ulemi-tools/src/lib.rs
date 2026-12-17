@@ -1,5 +1,8 @@
 //! Bounded public HTTP fetch. Each connection uses the validated address.
-use reqwest::Url;
+use reqwest::{
+    StatusCode, Url,
+    header::{HeaderMap, RETRY_AFTER},
+};
 use std::{
     net::{IpAddr, Ipv4Addr},
     time::Duration,
@@ -37,6 +40,20 @@ pub async fn fetch(input: &str) -> Result<String, &'static str> {
         .map_err(|_| "fetch timed out")?
 }
 
+pub const TRANSIENT_HTTP_ERROR: &str = "upstream temporarily unavailable";
+
+fn check_status(status: StatusCode, headers: &HeaderMap) -> Result<(), &'static str> {
+    if status.is_success() {
+        return Ok(());
+    }
+    // A server-specified delay takes precedence over a caller's short retry.
+    if matches!(status.as_u16(), 408 | 500 | 502 | 503 | 504) && !headers.contains_key(RETRY_AFTER)
+    {
+        return Err(TRANSIENT_HTTP_ERROR);
+    }
+    Err("upstream returned an unsuccessful status")
+}
+
 async fn fetch_public(input: &str) -> Result<String, &'static str> {
     let url = Url::parse(input).map_err(|_| "invalid URL")?;
     let host = url.domain().ok_or("expected public domain")?;
@@ -63,9 +80,7 @@ async fn fetch_public(input: &str) -> Result<String, &'static str> {
         .build()
         .map_err(|_| "client construction failed")?;
     let mut response = client.get(url).send().await.map_err(|_| "fetch failed")?;
-    if !response.status().is_success() {
-        return Err("upstream returned an unsuccessful status");
-    }
+    check_status(response.status(), response.headers())?;
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| "fetch interrupted")? {
         if bytes.len() + chunk.len() > 262_144 {
@@ -74,4 +89,32 @@ async fn fetch_public(input: &str) -> Result<String, &'static str> {
         bytes.extend(chunk);
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_transient_statuses_without_retry_after_allow_a_short_retry() {
+        let headers = HeaderMap::new();
+        let mut wait = HeaderMap::new();
+        wait.insert(RETRY_AFTER, "60".parse().unwrap());
+        assert_eq!(check_status(StatusCode::OK, &headers), Ok(()));
+        for code in [408, 500, 502, 503, 504] {
+            let status = StatusCode::from_u16(code).unwrap();
+            assert_eq!(check_status(status, &headers), Err(TRANSIENT_HTTP_ERROR));
+            assert_ne!(
+                check_status(status, &wait).unwrap_err(),
+                TRANSIENT_HTTP_ERROR
+            );
+        }
+        for code in [302, 400, 403, 404, 429, 501, 505] {
+            let status = StatusCode::from_u16(code).unwrap();
+            assert_ne!(
+                check_status(status, &headers).unwrap_err(),
+                TRANSIENT_HTTP_ERROR
+            );
+        }
+    }
 }
