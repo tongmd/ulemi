@@ -293,6 +293,22 @@ test('home shortcuts reopen the same workspace app, including from another tab',
   await launchTab.goto(origin + path);
   await launchTab.locator('#notice').filter({hasText: '应用已移除'}).waitFor();
   assert.equal(launchTab.url(), origin + '/');
+  // Loading the same new game in two windows must not create conflicting saves.
+  await page.click('#examples');
+  await page.locator('#drawer-body .personal-row').filter({hasText:/应用中心|Mini apps/}).click();
+  await page.locator('.mini-tile[data-demo="island-mail"]').click();
+  const game = p => journal(p).getByText('→',{exact:true});
+  await game(page).waitFor();
+  await launchTab.goto(page.url());
+  await game(launchTab).waitFor();
+  const ride = p => game(p).evaluate(el => JSON.parse(el.ownerDocument.defaultView.localStorage.getItem('ride')));
+  assert.equal(await ride(page),null);
+  assert.equal(await ride(launchTab),null);
+  const move = page.waitForResponse(r => r.request().method()==='PATCH' && r.url().includes('/records/'));
+  await game(page).click();
+  assert.ok((await move).ok());
+  await launchTab.reload();
+  assert.equal((await ride(launchTab)).player,1);
   assert.deepEqual(errors, []);
 });
 

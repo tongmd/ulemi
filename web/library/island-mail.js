@@ -17,7 +17,7 @@ function path(a,b) {
   }
   return null;
 }
-function start(map) {
+function start(map,persist=true) {
   if(!map) {
     do {
       const [depot,goal,...rest]=shuffle(Array.from({length:34},(_,i)=>i+1));
@@ -27,7 +27,7 @@ function start(map) {
   }
   Object.assign(route,map,{map,time:0,player:0,loaded:false,steps:0,finished:false});
   route.limit=path(0,map.depot).length+path(map.depot,map.goal).length+3;
-  update();
+  update(persist);
 }
 function update(persist=true) {
   let text=route.loaded?t('邮包已取，前往收件人。','Parcel collected. Ride to the recipient.'):t('先到邮局领取邮包。','Visit the post office first.');
@@ -55,7 +55,9 @@ scene.canvas.onpointerdown=e=>{
 };
 const dirs=[['←',-1,'ArrowLeft'],['↑',-7,'ArrowUp'],['↓',7,'ArrowDown'],['→',1,'ArrowRight']];
 hotkeys(Object.fromEntries(dirs.map(([,d,k])=>[k,()=>move(route.player+d)])));
-if(route.map) update(false); else start();
+// Two devices opening a new game share the first route without racing to save it.
+if(route.map) update(false);
+else start({depot:6,goal:28,blocks:[9,10,11,12,15,22,23,24,32]},false);
 root.append(score,scene.canvas,keys(...dirs.map(([k,d])=>btn(k,()=>move(route.player+d)))),status,
   h('small',null,t('点相邻格或用方向键骑行。','Ride with the arrow keys or tap a neighboring square.')),
   group('row',retry,btn(t('新路线','New route'),()=>start(),'primary')));
