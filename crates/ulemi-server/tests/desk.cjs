@@ -627,6 +627,107 @@ test('app controls and composer use the current workspace without tool declarati
   }));
 });
 
+test('a trip from chat is ready on first open and a second install preserves the saved plan', {timeout:25000},async t=>{
+  const trip={destination:'京都',dates:'3 天',itinerary:'第1天 北区\n上午 金阁寺\n第2天 祇园\n下午 茶馆\n第3天 东山\n上午 银阁寺'};
+  let installs=0;
+  const mock=createServer(async(req,res)=>{
+    let body='';
+    for await (const chunk of req) body+=chunk;
+    const tool=JSON.parse(body).tools.find(x=>x.name==='install_app');
+    if (!tool?.parameters.properties.trip) return res.writeHead(400).end();
+    const updated=installs++?{...trip,itinerary:'第1天 新方案\n上午 车站'}:trip;
+    res.setHeader('Content-Type','application/json');
+    res.end(JSON.stringify({output:[toolCall('install_app',{id:'travel-plan',trip:updated})]}));
+  });
+  mock.listen(0,'127.0.0.1');
+  await once(mock,'listening');
+  t.after(()=>mock.close());
+  const origin=await start(t,'http://127.0.0.1:'+mock.address().port);
+  const browser=await chromium.launch().catch(()=>chromium.launch({channel:'chrome'}));
+  t.after(()=>browser.close());
+  const page=await browser.newPage({baseURL:origin,locale:'zh-CN',viewport:{width:390,height:780},hasTouch:true,isMobile:true});
+  page.setDefaultTimeout(6500);
+  const open=async request_id=>{
+    const response=await page.request.post('/api/desk',{data:{request_id,prompt:'把这次行程做成旅行应用',locale:'zh'}});
+    assert.ok(response.ok());
+    for(let i=0;i<120;i++){
+      const row=await (await page.request.get('/api/desk/'+request_id)).json();
+      if(row.status==='running'){await delay(50);continue;}
+      assert.equal(row.status,'done',row.error);
+      assert.equal(row.trip,undefined);
+      const job=await (await page.request.get('/api/jobs/'+row.job_id)).json();
+      if(job.status==='done')return row.app_id;
+      await delay(50);
+    }
+    assert.fail('Trip failed to open');
+  };
+  const id=await open('first');
+  await page.goto('/#app/'+id);
+  const day=page.locator('.planner-day-tab');
+  await day.nth(1).tap();
+  assert.equal(await day.count(),3);
+  await page.getByText('茶馆',{exact:true}).first().waitFor();
+  assert.equal(await open('again'),id);
+  assert.equal(installs,2);
+  const records=await (await page.request.get('/api/apps/'+id+'/records')).json();
+  assert.deepEqual(records,{'node.destination':trip.destination,'node.dates':trip.dates,'node.itinerary':trip.itinerary});
+});
+
+test('interrupted phone setup resumes undecided permissions and reuses a lost bind receipt', {timeout:30000},async t=>{
+  const origin=await start(t,'http://127.0.0.1:1');
+  const browser=await chromium.launch().catch(()=>chromium.launch({channel:'chrome'}));
+  t.after(()=>browser.close());
+  const page=await browser.newPage({baseURL:origin,locale:'zh-CN',isMobile:true,hasTouch:true,viewport:{width:360,height:740}});
+  page.setDefaultTimeout(5500);
+  const native={calendar:'unknown',contacts:'unknown',reminders:false,reminderPermission:'unknown'};
+  const prompts=[],keys=[];
+  await page.exposeFunction('nativeStatus',async scopes=>{
+    if(scopes){
+      prompts.push(scopes);
+      if(prompts.length===1){
+        native.calendar='granted';
+        native.contacts='denied';
+      }else{
+        native.reminders=true;native.reminderPermission='granted';
+      }
+    }
+    return native;
+  });
+  await page.addInitScript(()=>{
+    const postMessage=async({id,action,args})=>{
+      const data=await window.nativeStatus(action==='connect'?args.scopes:null);
+      return {phone:id,ok:true,data};
+    };
+    Object.defineProperty(window,'webkit',{value:{messageHandlers:{ulemiPhone:{postMessage}}}});
+  });
+  await page.route('**/api/phone',async route=>{
+    const req=route.request();
+    if(req.method()!=='POST')return route.continue();
+    keys.push(req.postDataJSON().key);
+    const response=await route.fetch();
+    return keys.length===1?route.fulfill({status:503,body:'interrupted'}):route.fulfill({response});
+  });
+  const drawer=page.locator('#drawer-body');
+  const press=name=>drawer.getByRole('button',{name,exact:true}).tap();
+  await page.goto('/');
+  await press('连接手机');
+  await drawer.locator('.inline-error').waitFor();
+  await page.reload();
+  await press('继续连接');
+  await drawer.locator('.inline-error').waitFor();
+  await page.reload();
+  await press('继续连接');
+  await page.locator('#drawer').waitFor({state:'hidden'});
+  assert.deepEqual(prompts,[['calendar','contacts','reminders'],['reminders']]);
+  assert.equal(keys.length,2);
+  assert.equal(keys[0],keys[1]);
+  assert.equal((await (await page.request.get('/api/phone')).json()).devices.length,1);
+  await page.reload();
+  await page.waitForFunction(()=>!!deviceGrants.key);
+  assert.equal(await page.locator('#drawer[open]').count(),0);
+  assert.deepEqual(await page.evaluate(()=>[deviceGrants['calendar.list'],deviceGrants['contacts.find'],deviceGrants.reminder,storedValue('phoneSetup',null)]),[true,false,true,null]);
+});
+
 test('generated phone controls open trusted sheets without exposing device results', {timeout:40000}, async t=>{
   const operations={
     list:['calendar.list',{days:2}],
@@ -757,6 +858,12 @@ test('generated phone controls open trusted sheets without exposing device resul
   await drawer.getByText(/已取消发送/).waitFor();
   assert.equal(await drawer.locator('textarea').inputValue(),'明天见');
   assert.deepEqual(await calls(),['calendar.list','calendar.add','contacts.find','sms']);
+  await close();
+  const usage=await page.evaluate(()=>storedValue('phoneUsage',{}));
+  assert.deepEqual(Object.keys(usage).sort(),['calendar.add','calendar.list','contacts.find','sms']);
+  assert.ok(Object.values(usage).every(Number.isSafeInteger));
+  await page.evaluate(()=>phoneDetails());
+  assert.equal(await drawer.getByText(/上次使用/).count(),4);
   await close();
   // Simulate another signed-in device revoking the binding. The next tap
   // must not rely on the previous grant even before the task badge refresh.

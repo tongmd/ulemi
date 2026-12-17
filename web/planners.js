@@ -310,6 +310,79 @@ const plannerApi = (() => {
     return !!app.view.querySelector('input[data-key="node.destination"], textarea[data-key="node.destination"]');
   }
 
+  function dayNumber(label) {
+    const number = label.match(/\d+|[一二三四五六七八九十两]+/)?.[0];
+    if (!number || /^\d+$/.test(number)) return Number(number);
+    const digit = n => '〇一二三四五六七八九'.indexOf(n.replace('两', '二'));
+    if (!number.includes('十')) return digit(number);
+    const [tens, ones] = number.split('十');
+    return (tens ? digit(tens) : 1) * 10 + (ones ? digit(ones) : 0);
+  }
+
+  function dayTarget(app, day) {
+    return { index: day.index, title: day.title, version: app.version,
+      destination: readField(app, 'node.destination'), dates: readField(app, 'node.dates') };
+  }
+
+  // Resolve "this day" at submit time. Only the contents are rebased after earlier queued edits.
+  function chatDay(app, prompt) {
+    const state = viewStates.get(app.view);
+    if (state?.kind !== 'travel' || !state.parsed) return;
+    if (/[?？]|怎么|如何|为什么|哪|什么|多少|是否|能否|能不能|可不可以|吗|么|建议|推荐|看看|查看|界面|按钮|样式|功能|应用|\b(?:how|what|why|where|when|should|could|can|would|app|button|layout)\b/i.test(prompt)) return;
+    const command = prompt.replace(/(?:其他|别的|其余)(?:几)?天(?:不要|别)改/g, '');
+    if (/不要改|别改|不改|先不|不用改|\b(?:don't|do not)\s+(?:change|adjust|edit)/i.test(command)) return;
+    if (!/改|调整|换|加|去掉|删除|取消|挪|移到|安排(?:一|个|去|在)|放慢|轻松一?点|少走|别走|不要走|别去|不要去|\b(?:change|adjust|replace|add|remove|move|skip|avoid|shorten|make|reduce)\b/i.test(command)) return;
+    const mentions = prompt.match(/第\s*(?:\d+|[一二三四五六七八九十两]+)\s*[天日]|这(?:一)?天|当天|\b(?:day\s*\d+|this day)\b/gi);
+    if (!mentions) return;
+    const days = state.parsed.days;
+    const n = /^(?:第|day)/i.test(mentions[0]) ? dayNumber(mentions[0]) : NaN;
+    const matches = Number.isNaN(n) ? days.slice(state.activeDay, state.activeDay + 1)
+      : days.filter(day => dayNumber(day.num) === n);
+    if (mentions.length !== 1 || matches.length !== 1) return { error: tr('请指定行程中的某一天。', 'Specify one day from your itinerary.') };
+    return dayTarget(app, matches[0]);
+  }
+
+  async function adjustDay(app, target, instruction) {
+    if (target.error) throw new Error(target.error);
+    const state = viewStates.get(app.view);
+    const changed = tr('行程已变化，未覆盖你的编辑。', 'The itinerary changed. Your edits were preserved.');
+    if (state?.kind !== 'travel' || app.version !== target.version) throw new Error(changed);
+    if (state.revising) throw new Error(tr('正在调整行程，请稍后重试。', 'A revision is in progress. Try again shortly.'));
+    state.revising = state.reviseInput.disabled = state.reviseSubmit.disabled = true;
+    try {
+      await flush(app.id);
+      const key = 'node.itinerary';
+      const path = '/api/apps/' + app.id + '/records/' + key;
+      const raw = readField(app, key);
+      const parsed = parseItinerary(raw);
+      const day = parsed.days[target.index];
+      const sameTrip = () => app.view.contains(state.shell) && app.view.isConnected &&
+        app.version === target.version && target.destination === readField(app, 'node.destination') &&
+        target.dates === readField(app, 'node.dates');
+      if (!sameTrip() || day?.title !== target.title) throw new Error(changed);
+      const original = parsed.lines.slice(day.startLine, day.endLine).join('\n').trim();
+      const result = await reviseTravelDay(app, day.index, original, instruction);
+      const edit = parseItinerary(result?.trim());
+      if (edit.lines[0] !== original.split('\n')[0] || edit.days.length !== 1 ||
+          !edit.days[0].stops.length || edit.footerSections.length) {
+        throw new Error(tr('返回的行程不符合指定日期，未保存。', 'The edit did not match the requested day. Nothing was saved.'));
+      }
+      if (!sameTrip() || raw !== readField(app, key) || pending.has(path) || conflicts.has(path)) {
+        throw Object.assign(new Error(changed), { suggestion: edit.text });
+      }
+      const lines = raw.match(/[^\r\n]*(?:\r\n?|\n)|[^\r\n]+$/g);
+      const ending = lines[day.endLine - 1].match(/(?:\r\n?|\n)$/)?.[0] || '';
+      lines.splice(day.startLine, day.endLine - day.startLine, edit.text + ending);
+      const next = lines.join('');
+      app.view.querySelector('[data-key="node.itinerary"]').value = next;
+      if (!await save(app.id, key, next)) throw new Error(tr('保存失败，请检查冲突面板。', 'Could not save the change. Check the conflict drawer.'));
+      refreshTravel(app, state);
+      return tr('已更新' + day.num + '行程', 'Updated ' + day.num);
+    } finally {
+      state.revising = state.reviseInput.disabled = state.reviseSubmit.disabled = false;
+    }
+  }
+
   function decorateTravel(app) {
     const view = app.view;
     const origStack = view.firstElementChild;
@@ -488,102 +561,34 @@ const plannerApi = (() => {
       refreshTravel(app, state);
     }));
 
-    // Single-day revision via external global reviseTravelDay(app, index, dayText, instruction)
     reviseBox.addEventListener('submit', wrapSafe(async event => {
       event.preventDefault();
       const instruction = reviseInput.value.trim();
-      if (!instruction || state.revising) return;
-      if (typeof reviseTravelDay !== 'function') {
-        reviseStatus.className = 'planner-revise-status is-error';
-        reviseStatus.textContent = tr('单日调整功能尚未就绪。', 'Single-day revision is not ready yet.');
-        return;
-      }
-      if (typeof hasConflicts === 'function' && hasConflicts(app.id)) {
-        reviseStatus.className = 'planner-revise-status is-error';
-        reviseStatus.textContent = tr('存在未解决的编辑冲突，请先处理后再调整。', 'Please resolve edit conflicts before revising.');
-        return;
-      }
-      const parsed = parseItinerary(readField(app, 'node.itinerary'));
-      const dayIdx = Math.min(state.activeDay, parsed.days.length - 1);
-      const day = parsed.days[dayIdx];
-      if (!day) return;
-
-      const itinPath = '/api/apps/' + app.id + '/records/node.itinerary';
-      if (typeof pending !== 'undefined' && pending.has(itinPath) && typeof flush === 'function') {
-        await flush(app.id);
-      }
-
-      const baseRaw = readField(app, 'node.itinerary').replace(/\r\n?/g, '\n');
-      const baseParsed = parseItinerary(baseRaw);
-      const targetDay = baseParsed.days[dayIdx];
-      if (!targetDay) return;
-      const baseVersion = app.version;
-      const dayText = baseParsed.lines.slice(targetDay.startLine, targetDay.endLine).join('\n').trim();
-
-      state.revising = true;
-      reviseInput.disabled = true;
-      reviseSubmit.disabled = true;
+      const day = state.parsed?.days[state.activeDay];
+      if (!instruction || !day || state.revising) return;
       reviseConflictBar.hidden = true;
       reviseConflictBar.replaceChildren();
       reviseStatus.className = 'planner-revise-status';
       reviseStatus.textContent = tr('正在调整这一天的安排…', 'Revising this day…');
-
       try {
-        const nextDayRaw = await reviseTravelDay(app, dayIdx, dayText, instruction);
-        if (!view.isConnected) return;
-        if (typeof nextDayRaw !== 'string' || !nextDayRaw.trim()) {
-          throw new Error(tr('未返回有效的当日行程文本。', 'No revised itinerary text was returned.'));
-        }
-
-        const currentRaw = readField(app, 'node.itinerary').replace(/\r\n?/g, '\n');
-        const hasPendingEdit = typeof pending !== 'undefined' && pending.has(itinPath);
-        const hasConflictEdit = typeof conflicts !== 'undefined' && conflicts.has(itinPath);
-
-        if (app.version !== baseVersion || currentRaw !== baseRaw || hasPendingEdit || hasConflictEdit) {
-          reviseStatus.className = 'planner-revise-status is-error';
-          reviseStatus.textContent = tr('行程在调整期间已发生变化，为避免覆盖你的编辑，未自动替换。', 'The itinerary changed while revising. Your edits were kept safe.');
-          const copyBtn = button(tr('复制新方案', 'Copy revised day'), 'planner-pill-btn', wrapSafe(async () => {
-            if (typeof copyAnswer === 'function') await copyAnswer(nextDayRaw.trim());
-            else await navigator.clipboard.writeText(nextDayRaw.trim());
-            copyBtn.textContent = tr('已复制', 'Copied');
-          }));
-          reviseConflictBar.replaceChildren(copyBtn);
-          reviseConflictBar.hidden = false;
-          showNotice(tr('检测到并发修改，已保留当前行程', 'Concurrent edit detected; current itinerary preserved'));
-          return;
-        }
-
-        const replacementLines = nextDayRaw.replace(/\r\n?/g, '\n').trim().split('\n');
-        const nextLines = baseParsed.lines.slice();
-        nextLines.splice(targetDay.startLine, targetDay.endLine - targetDay.startLine, ...replacementLines);
-        const nextFull = nextLines.join('\n');
-
-        const ta = view.querySelector('[data-key="node.itinerary"]');
-        if (ta) ta.value = nextFull;
-        const ok = await save(app.id, 'node.itinerary', nextFull);
-        if (!view.isConnected) return;
-        if (ok === false) {
-          reviseStatus.className = 'planner-revise-status is-error';
-          reviseStatus.textContent = tr('保存失败，请检查冲突面板。', 'Could not save the change. Check the conflict drawer.');
-          return;
-        }
-
+        const result = await adjustDay(app, dayTarget(app, day), instruction);
         reviseInput.value = '';
         reviseStatus.textContent = '';
         state.reviseOpen = false;
         reviseBox.hidden = true;
         reviseToggle.setAttribute('aria-expanded', 'false');
-        state.lastSig = '';
-        refreshTravel(app, state);
-        showNotice(tr('已更新当日行程', 'Day itinerary updated'));
+        showNotice(result);
       } catch (err) {
-        if (!view.isConnected) return;
         reviseStatus.className = 'planner-revise-status is-error';
-        reviseStatus.textContent = err?.message || tr('调整失败，请稍后重试。', 'Could not revise this day.');
-      } finally {
-        state.revising = false;
-        reviseInput.disabled = false;
-        reviseSubmit.disabled = false;
+        reviseStatus.textContent = err.message;
+        if (err.suggestion) {
+          const copyBtn = button(tr('复制新方案', 'Copy revised day'), 'planner-pill-btn', wrapSafe(async () => {
+            await copyAnswer(err.suggestion);
+            copyBtn.textContent = tr('已复制', 'Copied');
+          }));
+          reviseConflictBar.replaceChildren(copyBtn);
+          reviseConflictBar.hidden = false;
+        }
       }
     }));
 
@@ -1208,7 +1213,7 @@ const plannerApi = (() => {
     else if (state.kind === 'papers') refreshPapers(app, state);
   }
 
-  return { decoratePlanner, refreshPlanner, tripCover };
+  return { decoratePlanner, refreshPlanner, tripCover, chatDay, adjustDay };
 })();
 
 function decoratePlanner(app) { return plannerApi.decoratePlanner(app); }

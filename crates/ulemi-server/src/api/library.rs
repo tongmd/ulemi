@@ -285,11 +285,14 @@ pub(super) async fn revise_day(
         .analyze(prompt, &input.to_string())
         .await
         .map_err(|e| Fault(StatusCode::BAD_GATEWAY, e))?;
-    if day.trim().lines().skip(1).any(|line| {
-        let line = line.trim_start_matches(['#', ' ', '*']);
-        (line.starts_with('第') && line.contains('天'))
-            || line.to_ascii_lowercase().starts_with("day ")
-    }) || day.trim().lines().count() < 2
+    let mut lines = day.trim().lines().peekable();
+    if lines.next() != edit.day.trim().lines().next()
+        || lines.peek().is_none()
+        || lines.any(|line| {
+            let line = line.trim_start_matches(['#', ' ', '*']);
+            (line.starts_with('第') && line.contains(['天', '日']))
+                || line.to_ascii_lowercase().starts_with("day ")
+        })
     {
         return Err(Fault(
             StatusCode::BAD_GATEWAY,

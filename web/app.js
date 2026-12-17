@@ -2422,6 +2422,12 @@ async function sendNext() {
   composerHint();
   try {
     if (item.revision) await generate({prompt:item.prompt},app);
+    else if (item.day) {
+      const turn=addTurn(requestId(),item.prompt,app);
+      const result=await plannerApi.adjustDay(app,item.day,item.prompt);
+      turn.lastChild.replaceWith(element('p','desk-answer',result));
+      revealReply(turn);
+    }
     else await personalMessage(item.prompt);
   } catch (error) {
     const owner=views.get(app.id);
@@ -2446,7 +2452,8 @@ $('#composer').addEventListener('submit',safe(async event => {
   const prompt = goal.value.trim();
   if (dictation || composerBusy() || !prompt) return;
   if (current) {
-    current.outbox.items.push({prompt,revision});
+    const day=revision ? undefined : plannerApi.chatDay(current,prompt);
+    current.outbox.items.push({prompt,revision,day});
     goal.value='';
     goal.oninput();
     composerHint();

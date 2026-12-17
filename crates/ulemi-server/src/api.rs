@@ -657,6 +657,9 @@ async fn remove(Extract(state): Extract<State>, Path(id): Path<String>) -> Api<S
 #[derive(Deserialize)]
 struct Input {
     request_id: String,
+    // Only the trusted conversation dispatcher can prefill a new template.
+    #[serde(skip)]
+    initial_fields: Vec<(&'static str, String)>,
     #[serde(default)]
     prompt: String,
     expected_version: Option<u64>,
@@ -905,6 +908,17 @@ async fn execute(state: State, task: Generation, stream: broadcast::Sender<Value
                     flag_key(&task.id, "template"),
                     Some(json!(demo)),
                 ));
+                // Publish the app and its initial trip together. Reopening an
+                // existing template returns its receipt before reaching here.
+                for (field, value) in &task.input.initial_fields {
+                    let path = format!("{}node.{field}", app_prefix(&task.id));
+                    mutation
+                        .guards
+                        .push(Guard::Missing(Table::Records, path.clone()));
+                    mutation
+                        .changes
+                        .push(Change(Table::Records, path, Some(json!(value))));
+                }
             }
             persist_job(&state.store, mutation)
                 .await
