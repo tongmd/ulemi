@@ -207,6 +207,43 @@ pub(super) async fn mark_read(
 }
 
 impl Schedule {
+    // Two devices can pick different first dates for the same daily or weekly
+    // watch. Compare the local clock (and weekday), including across DST.
+    fn start_key(&self) -> u64 {
+        use chrono::Offset;
+        if self.topic.is_none() || !matches!(self.interval_ms, 86_400_000 | 604_800_000) {
+            return self.first_at;
+        }
+        let mut start = self.first_at as i64;
+        if let Some(zone) = self
+            .time_zone
+            .as_ref()
+            .and_then(|z| z.parse::<chrono_tz::Tz>().ok())
+            && let Some(at) = chrono::DateTime::from_timestamp_millis(start)
+        {
+            start += i64::from(at.with_timezone(&zone).offset().fix().local_minus_utc()) * 1000;
+        }
+        start.rem_euclid(self.interval_ms as i64) as u64
+    }
+
+    fn watch_key(&self) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let topic = self.topic.as_ref()?;
+        let key = json!([
+            self.expected_version,
+            self.action,
+            topic,
+            self.time_zone,
+            self.interval_ms,
+            self.start_key()
+        ]);
+        let digest = auth::hex(&Sha256::digest(key.to_string()));
+        Some(format!(
+            "paper-watch/{}active/{digest}",
+            app_prefix(&self.app_id)
+        ))
+    }
+
     fn current(&self, state: &State, app: &Value) -> bool {
         self.publication.as_ref().is_none_or(|p| {
             state
@@ -452,20 +489,54 @@ pub(super) async fn create(
     let prune = previous
         .is_some()
         .then(|| (Table::Activity, results(&id, &schedule.id)));
-    let creation = state
+    let request = format!("{path}{}", input.request_id);
+    let mut insert = Mutation {
+        guards: vec![
+            Guard::Version(account_key(&id), version),
+            Guard::Expected(Table::Preferences, key.clone(), previous),
+        ],
+        changes: vec![Change(Table::Preferences, key, Some(json!(schedule)))],
+        receipt: Some((request.clone(), json!(schedule.id))),
+    };
+    // Reserve the recurring watch with its row. Keep a random schedule ID so
+    // removing and starting again cannot reuse an old run or seen-paper set.
+    let watch = schedule.watch_key();
+    if let Some(key) = &watch {
+        insert
+            .guards
+            .push(Guard::Missing(Table::Idempotency, key.clone()));
+        insert.changes.push(Change(
+            Table::Idempotency,
+            key.clone(),
+            Some(json!(schedule.id)),
+        ));
+    }
+    let mut creation = state
         .store
-        .write_pruning(
-            Mutation {
+        .write_pruning(insert, prune.into_iter().collect())
+        .await;
+    if matches!(creation, Err(Error::Conflict))
+        && let Some(key) = watch
+    {
+        // Bind this device's request to the winner without editing or resuming it.
+        let winner = state
+            .store
+            .snapshot()
+            .get(Table::Idempotency, &key)
+            .cloned()
+            .ok_or(Error::Conflict)?;
+        creation = state
+            .store
+            .write(Mutation {
                 guards: vec![
                     Guard::Version(account_key(&id), version),
-                    Guard::Expected(Table::Preferences, key.clone(), previous),
+                    Guard::Expected(Table::Idempotency, key, Some(winner.clone())),
                 ],
-                changes: vec![Change(Table::Preferences, key, Some(json!(schedule)))],
-                receipt: Some((format!("{path}{}", input.request_id), json!(schedule.id))),
-            },
-            prune.into_iter().collect(),
-        )
-        .await;
+                receipt: Some((request, winner)),
+                ..Mutation::default()
+            })
+            .await;
+    }
     let db = state.store.snapshot();
     let schedule_id = match creation {
         Ok(Some(receipt)) => receipt.as_str().ok_or(Error::Storage)?.to_owned(),
@@ -481,7 +552,7 @@ pub(super) async fn create(
         || saved.expected_version != version
         || saved.topic != schedule.topic
         || saved.time_zone != schedule.time_zone
-        || saved.first_at != first
+        || saved.start_key() != schedule.start_key()
         || saved.publication != schedule.publication
         || saved.interval_ms != input.interval_ms
     {
@@ -543,12 +614,21 @@ pub(super) async fn remove(
     Path((app, id)): Path<(String, String)>,
 ) -> Api<StatusCode> {
     let (key, old) = lookup(&state.store, &app, &id)?;
+    let watch = read(&old)?.watch_key();
+    let mut delete = change(key, old, None);
+    if let Some(key) = watch
+        && state.store.snapshot().get(Table::Idempotency, &key) == Some(&json!(id))
+    {
+        delete.guards.push(Guard::Expected(
+            Table::Idempotency,
+            key.clone(),
+            Some(json!(id)),
+        ));
+        delete.changes.push(Change(Table::Idempotency, key, None));
+    }
     state
         .store
-        .write_pruning(
-            change(key, old, None),
-            vec![(Table::Activity, results(&app, &id))],
-        )
+        .write_pruning(delete, vec![(Table::Activity, results(&app, &id))])
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -992,20 +1072,140 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn empty_checks_preserve_batches_and_concurrent_reads_only_clear_the_open_slot() {
-        let (_dir, state) = setup().await;
-        let (_other_dir, other) = setup().await;
-        let app =
-            json!({"id":"pack","version":1,"spec":library::app("paper-watch", false).unwrap()});
-        state
-            .store
+    async fn put_watch(store: &Store, version: u64) {
+        let app = json!({"id":"pack","version":version,"spec":library::app("paper-watch", false).unwrap()});
+        store
             .write(Mutation {
                 changes: vec![Change(Table::Apps, account_key("pack"), Some(app))],
                 ..Mutation::default()
             })
             .await
             .unwrap();
+    }
+
+    fn watch(request: &str) -> Create {
+        Create {
+            request_id: request.into(),
+            action: "watch".into(),
+            topic: Some("solar".into()),
+            time_zone: Some("America/New_York".into()),
+            first_at: chrono::DateTime::parse_from_rfc3339("2026-03-07T08:00:00-05:00")
+                .unwrap()
+                .timestamp_millis() as u64,
+            interval_ms: 86_400_000,
+            ..input()
+        }
+    }
+
+    #[tokio::test]
+    async fn simultaneous_watch_confirmations_share_one_run_until_removal() {
+        let (_dir, state) = setup().await;
+        put_watch(&state.store, 1).await;
+        let (a, b) = tokio::join!(
+            submit(&state, watch("phone")),
+            submit(&state, watch("desktop"))
+        );
+        let row = a.unwrap();
+        assert_eq!(row, b.unwrap());
+        assert_eq!(all(Extract(state.clone())).await.unwrap().0, json!([row]));
+        let target = || Path(("pack".into(), row["id"].as_str().unwrap().to_owned()));
+        let paused = update(
+            Extract(state.clone()),
+            target(),
+            Json(Update { enabled: false }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let mut tomorrow = watch("tablet");
+        tomorrow.first_at += 23 * 3_600_000; // 08:00 after the spring DST change.
+        tomorrow.topic = Some(" solar ".into());
+        assert_eq!(submit(&state, tomorrow).await.unwrap(), paused);
+        remove(Extract(state.clone()), target()).await.unwrap();
+        for request in ["phone", "desktop", "tablet"] {
+            assert_eq!(
+                submit(&state, watch(request)).await.unwrap_err().0,
+                StatusCode::NOT_FOUND
+            );
+        }
+        let again = submit(&state, watch("fresh")).await.unwrap();
+        assert_ne!(again["id"], row["id"]);
+        assert_eq!(all(Extract(state)).await.unwrap().0, json!([again]));
+    }
+
+    #[tokio::test]
+    async fn watch_confirmations_are_scoped_to_the_approved_search_and_timing() {
+        let (_dir, state) = setup().await;
+        put_watch(&state.store, 1).await;
+        let (a, b) = tokio::join!(
+            submit(&state, watch("first")),
+            submit(
+                &state,
+                Create {
+                    topic: Some("wind".into()),
+                    ..watch("other")
+                }
+            )
+        );
+        let id = a.unwrap()["id"].clone();
+        assert_ne!(b.unwrap()["id"], id);
+        for change in [
+            Create {
+                first_at: watch("clock").first_at + 60_000,
+                ..watch("clock")
+            },
+            Create {
+                interval_ms: 604_800_000,
+                ..watch("weekly")
+            },
+            Create {
+                time_zone: Some("America/Toronto".into()),
+                ..watch("zone")
+            },
+        ] {
+            assert_ne!(submit(&state, change).await.unwrap()["id"], id);
+        }
+        for invalid in [
+            Create {
+                topic: Some("wind".into()),
+                ..watch("first")
+            },
+            Create {
+                confirmed: false,
+                ..watch("unconfirmed")
+            },
+        ] {
+            assert!(submit(&state, invalid).await.is_err());
+        }
+        assert_eq!(
+            all(Extract(state.clone()))
+                .await
+                .unwrap()
+                .0
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
+        put_watch(&state.store, 2).await;
+        assert!(submit(&state, watch("stale")).await.is_err());
+        let renewed = submit(
+            &state,
+            Create {
+                expected_version: 2,
+                ..watch("renew")
+            },
+        )
+        .await
+        .unwrap();
+        assert_ne!(renewed["id"], id);
+    }
+
+    #[tokio::test]
+    async fn empty_checks_preserve_batches_and_concurrent_reads_only_clear_the_open_slot() {
+        let (_dir, state) = setup().await;
+        let (_other_dir, other) = setup().await;
+        put_watch(&state.store, 1).await;
         let schedule = submit(
             &state,
             Create {
@@ -1090,16 +1290,7 @@ mod tests {
     async fn watch_retry_observes_pause_and_only_retries_the_read_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let (_dir, state) = setup().await;
-        let spec = library::app("paper-watch", false).unwrap();
-        let app = json!({"id":"pack","version":1,"spec":spec});
-        state
-            .store
-            .write(Mutation {
-                changes: vec![Change(Table::Apps, account_key("pack"), Some(app))],
-                ..Mutation::default()
-            })
-            .await
-            .unwrap();
+        put_watch(&state.store, 1).await;
         let row = submit(
             &state,
             Create {
