@@ -351,6 +351,11 @@ async function validate() {
               if (m.action==='tools' && e.ports[0]) {
                 const port=e.ports[0];
                 port.onmessage=({data:{id,action,name}})=>{
+                  if (action==='phone') {
+                    const known=['calendar.list','calendar.add','contacts.find','sms','reminder','maps','share'].includes(name);
+                    port.postMessage(known ? {id,result:{status:'opened'}} : {id,error:'Unknown phone action'});
+                    return;
+                  }
                   if (action==='schedule' || action==='scheduleStatus') {
                     port.postMessage(actions.has(name) ? {id,result:action==='schedule'?'Preview':null} : {id,error:'Unknown app action'});
                     return;

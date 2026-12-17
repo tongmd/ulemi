@@ -627,6 +627,150 @@ test('app controls and composer use the current workspace without tool declarati
   }));
 });
 
+test('generated phone controls open trusted sheets without exposing device results', {timeout:40000}, async t=>{
+  const operations={
+    list:['calendar.list',{days:2}],
+    add:['calendar.add',{title:'会面',start:'2032-04-06T02:30:00Z',minutes:45,location:'大厅'}],
+    contacts:['contacts.find',{name:'小李'}],
+    sms:['sms',{name:'小李',body:'明天见'}],
+    maps:['maps',{query:'车站'}],
+    reminder:['reminder',{title:'带钥匙'}],
+    share:['share',{text:'行程'}],
+    invalid:['calendar.list',{days:8}],
+    extra:['calendar.add',{title:'会面',confirmed:true}],
+    unsupported:['connect',{scopes:['contacts']}]
+  };
+  const app={mode:'html',title:'日程助手',check:[['click','list'],['see','receipt','opened']],
+    html:Object.keys(operations).map(id=>`<button id="${id}">${id}</button>`).join('')+`
+      <p id="receipt"></p>
+      <script>
+        const actions=${JSON.stringify(operations)};
+        for (const id of Object.keys(actions)) document.getElementById(id).onclick=async()=>{
+          const output=document.getElementById('receipt');
+          output.textContent='';
+          try {output.textContent=JSON.stringify(await window.ulemi.phone(...actions[id]));}
+          catch {output.textContent='rejected';}
+        };
+      </script>`};
+  const mock=createServer(async(req,res)=>{
+    for await (const chunk of req) {}
+    if (req.url!=='/v1/chat/completions') return res.writeHead(404).end();
+    res.writeHead(200,{'Content-Type':'application/json'});
+    res.end(JSON.stringify({choices:[{message:{role:'assistant',content:JSON.stringify(app)}}]}));
+  });
+  mock.listen(0,'127.0.0.1');
+  await once(mock,'listening');
+  t.after(()=>mock.close());
+  const origin=await start(t,'http://127.0.0.1:'+mock.address().port);
+  const browser=await chromium.launch().catch(()=>chromium.launch({channel:'chrome'}));
+  t.after(()=>browser.close());
+  const page=await browser.newPage({baseURL:origin,locale:'zh-CN',timezoneId:'Asia/Shanghai',
+    isMobile:true,hasTouch:true,viewport:{width:375,height:780}});
+  page.setDefaultTimeout(6000);
+  const {app_id,job_id}=await (await page.request.post('/api/apps',{
+    data:{request_id:'phone-controls',prompt:'日程助手'}
+  })).json();
+  for (;;) {
+    const job=await (await page.request.get('/api/jobs/'+job_id)).json();
+    if (job.status==='done') break;
+    assert.ok(['queued','running'].includes(job.status),job.error);
+    await delay(60);
+  }
+  const requests=[];
+  await page.route('**/*',route=>{
+    const req=route.request();
+    requests.push(req.method()+' '+new URL(req.url()).pathname,req.postData());
+    return new URL(req.url()).origin===origin ? route.continue() : route.abort();
+  });
+  await page.addInitScript(()=>{
+    if (window!==window.top) return;
+    window.calls=[];
+    const postMessage=async({id,action,args})=>{
+      if (action!=='status') calls.push({action,args});
+      const data={status:{calendar:'granted',contacts:'granted'},
+        'calendar.list':[{title:'private-event',start:args.start,end:args.end}],
+        'calendar.add':{id:'private-receipt'},
+        'contacts.find':[{name:'private-A',phone:'+12025550123'},{name:'private-B',phone:'+12025550124'}],
+        sms:{status:'cancelled'}};
+      return {phone:id,ok:Object.hasOwn(data,action),data:data[action]};
+    };
+    Object.defineProperty(window,'webkit',{value:{messageHandlers:{ulemiPhone:{postMessage}}}});
+  });
+  await page.goto('/#app/'+app_id);
+  const frame=page.frameLocator('#canvas iframe'),drawer=page.locator('#drawer-body');
+  const press=name=>drawer.getByRole('button',{name,exact:true}).tap();
+  const close=()=>page.tap('#close-drawer');
+  const calls=()=>page.evaluate(()=>window.calls.map(c=>c.action));
+  async function invoke(id,expected='{"status":"opened"}',scripted=false) {
+    const button=frame.locator('#'+id);
+    if (scripted) await button.evaluate(b=>b.click());
+    else await button.tap();
+    const receipt=frame.locator('#receipt').filter({hasText:expected});
+    await receipt.waitFor();
+    assert.equal(await receipt.textContent(),expected);
+  }
+  await invoke('list','rejected',true);
+  for (const id of ['invalid','extra','unsupported']) await invoke(id,'rejected');
+  assert.equal(await page.locator('#drawer[open]').count(),0);
+  assert.deepEqual(await calls(),[]);
+  for (const [id,value] of [['maps','车站'],['reminder','带钥匙'],['share','行程']]) {
+    await invoke(id);
+    assert.equal(await drawer.locator('input,textarea').first().inputValue(),value);
+    await close();
+  }
+  assert.deepEqual(await calls(),[]);
+  await invoke('list');
+  await press('始终允许');
+  await drawer.getByText('private-event').waitFor();
+  const range=await page.evaluate(()=>calls[0].args);
+  assert.equal(Date.parse(range.end)-Date.parse(range.start),2*86400000);
+  await close();
+  await page.reload();
+  await invoke('list');
+  await drawer.getByText('private-event').waitFor();
+  await close();
+
+  // Reading events does not authorize writes. Opening an editor never saves.
+  await invoke('add');
+  assert.deepEqual(await drawer.locator('input').evaluateAll(nodes=>nodes.map(n=>n.value)),
+    ['会面','2032-04-06T10:30','2032-04-06T11:15','大厅']);
+  await press('保存到手机');
+  assert.deepEqual(await calls(),['calendar.list']);
+  await press('仅这次');
+  await drawer.getByText('已加入日历').waitFor();
+  assert.match(await drawer.textContent(),/10:30.*11:15/);
+  await close();
+
+  for (const id of ['contacts','sms']) {
+    await invoke(id);
+    assert.equal(await drawer.locator('input').inputValue(),'小李');
+    assert.equal(await drawer.getByRole('button',{name:'仅这次'}).count(),0);
+    assert.deepEqual(await calls(),['calendar.list','calendar.add']);
+    if (id==='contacts') await close();
+  }
+  await press('查找');
+  await press('仅这次');
+  await drawer.getByRole('button',{name:/private-A/}).tap();
+  assert.equal(await drawer.locator('input[type=tel]').inputValue(),'+12025550123');
+  assert.deepEqual(await calls(),['calendar.list','calendar.add','contacts.find']);
+  await press('打开短信');
+  await drawer.getByText(/已取消发送/).waitFor();
+  assert.equal(await drawer.locator('textarea').inputValue(),'明天见');
+  assert.deepEqual(await calls(),['calendar.list','calendar.add','contacts.find','sms']);
+  await close();
+  // Simulate another signed-in device revoking the binding. The next tap
+  // must not rely on the previous grant even before the task badge refresh.
+  const {devices}=await (await page.request.get('/api/phone')).json();
+  assert.equal(devices.length,1);
+  assert.ok((await page.request.post('/api/phone',{data:{op:'unbind',id:devices[0].id}})).ok());
+  await invoke('list');
+  await drawer.getByRole('button',{name:'仅这次'}).waitFor();
+  await press('取消');
+  assert.deepEqual(await calls(),['calendar.list','calendar.add','contacts.find','sms']);
+  assert.doesNotMatch(await frame.locator('body').textContent(),/private-|1202555012/);
+  assert.doesNotMatch(requests.join(' '),/private-|1202555012|POST \/api\/(desk|apps\/[^/ ]+\/(runs|tools))/);
+});
+
 for (const drops of [1, 3]) test('assistant rename survives ' + (drops === 1 ? 'a lost reply' : 'three lost replies and manual retry'), {timeout: 30000}, async t => {
   const origin = await start(t, 'http://127.0.0.1:1');
   const browser = await chromium.launch().catch(() => chromium.launch({channel: 'chrome'}));

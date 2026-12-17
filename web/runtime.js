@@ -145,6 +145,7 @@
     send('context',{context:{...state,highlight}});
   });
   const bridge = Object.freeze({
+    phone(name,args={}) { return interact('phone',{name:String(name),args}); },
     tool(name,args={}) { return interact('tool',{name:String(name),args}); },
     openFile(file) { return interact('openFile',{file}); },
     scheduleStatus(name) { return request('scheduleStatus',{name:String(name)},(action,data)=>post({action,...data})); },

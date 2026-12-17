@@ -3852,3 +3852,32 @@ dialog#drawer::backdrop {
     font-size: 16px;
   }
 }
+
+@supports (-webkit-touch-callout: none) {
+  @media (max-width: 760px) {
+    dialog#drawer #drawer-body label.field:has(> input[type="datetime-local"]) {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    dialog#drawer #drawer-body label.field > input[type="datetime-local"] {
+      -webkit-appearance: none;
+      appearance: none;
+      box-sizing: border-box;
+      width: auto;
+      inline-size: auto;
+      min-width: 0;
+      min-inline-size: 0;
+      max-width: 100%;
+      max-inline-size: 100%;
+      min-height: 44px;
+      justify-self: stretch;
+      padding-left: 0;
+      padding-right: 0;
+      text-align: center;
+    }
+
+    dialog#drawer #drawer-body label.field > input[type="datetime-local"]::-webkit-date-and-time-value {
+      text-align: center;
+    }
+  }
+}

@@ -2063,6 +2063,12 @@ function connectTools(app,port) {
         if (foreground()) port.postMessage({id,result});
         return;
       }
+      if (action==='phone') {
+        if ($('#drawer').open || !navigator.userActivation?.isActive) return fail(t('canceled'));
+        await openPhoneAction(name,args);
+        if (foreground()) port.postMessage({id,result:{status:'opened'}});
+        return;
+      }
       if (action==='scheduleStatus') {
         const result=await postStatus(app,name);
         if (foreground()) port.postMessage({id,result});
