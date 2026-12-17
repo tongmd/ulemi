@@ -11,14 +11,14 @@ const {test} = require('node:test');
 const {setTimeout: delay} = require('node:timers/promises');
 const {chromium} = require('playwright');
 
-test('only a trusted feature tap builds a checked, reusable revision', {timeout:60000}, async t => {
+test('only a trusted feature tap builds a checked, reusable revision', {timeout:105000}, async t => {
   const addCheck = [['click','add'],['see','count','1']];
   const app = {mode:'html',title:'计数',check:addCheck,html:`
     <button id="add" onclick="document.getElementById('count').textContent++">增加</button>
     <span id="count">0</span>
     <button id="summary" type="button" data-ulemi-feature>汇总</button>
     <p id="result">待汇总</p>
-    <button id="idle" type="button">反转</button>
+    <button id="idle" onclick="void 0" type="button">反转</button>
     <label>排序<select id="sort" data-ulemi-feature><option value="a">升序</option><option value="b">降序</option></select></label>
     <p id="sorted">排序前</p>
     <label id="flagLabel"><input type="checkbox" id="flag" data-ulemi-feature>标记</label>
@@ -34,15 +34,30 @@ test('only a trusted feature tap builds a checked, reusable revision', {timeout:
     </script>`};
   const edits = [{find:'id="summary" type="button" data-ulemi-feature',
     replace:`id="summary" type="button" onclick="document.getElementById('result').textContent='合计 '+document.getElementById('count').textContent"`}];
-  let answer = app, calls = 0, prompt;
+  const initial=app.html.slice(0,app.html.indexOf('<button id="summary"'))+
+    '<button type="button" id="total" data-ulemi-feature>合计</button><p id="totalText">待计算</p>';
+  const total=(value)=>`onclick="document.getElementById('totalText').textContent='总计 '+(Number(document.getElementById('count').textContent)*${value})"`;
+  const firstCheck=[...addCheck,['click','total'],['see','totalText','总计 5']];
+  const first=[
+    {mode:'html',title:'计数',check:addCheck,html:initial},
+    {edits:[{find:' data-ulemi-feature',replace:''}],check:addCheck},
+    {edits:[{find:'id="total"',replace:'id="total" '+total(5)}],check:firstCheck}
+  ];
+  let answer, calls=0, prompt, routing, waitForModel;
   const model = createServer(async (req,res) => {
     const chunks=[];
     for await (const chunk of req) chunks.push(chunk);
+    if (req.url==='/v1/responses') {
+      routing=JSON.parse(Buffer.concat(chunks));
+      res.writeHead(200,{'Content-Type':'application/json'});
+      return res.end(JSON.stringify({output:[{type:'function_call',name:'repair_control',call_id:'repair',arguments:'{}'}]}));
+    }
     if (req.url !== '/v1/chat/completions') return res.writeHead(404).end();
     prompt=JSON.parse(Buffer.concat(chunks)).messages.at(-1).content;
     calls++;
+    if (waitForModel) await waitForModel;
     res.writeHead(200,{'Content-Type':'application/json'});
-    res.end(JSON.stringify({choices:[{message:{role:'assistant',content:JSON.stringify(answer)}}]}));
+    res.end(JSON.stringify({choices:[{message:{role:'assistant',content:JSON.stringify(first.shift() || answer)}}]}));
   });
   model.listen(0,'127.0.0.1');
   await once(model,'listening');
@@ -90,32 +105,59 @@ test('only a trusted feature tap builds a checked, reusable revision', {timeout:
   }
   const created=await submit('/api/apps',{request_id:'counter',prompt:'计数器 private-initial-prompt'});
   assert.equal(created.status,'done',created.error);
+  // Both a lazy placeholder and an unbound secondary button were caught and
+  // fixed before the first version became visible, not after a user's first tap.
+  assert.equal(created.validation.repaired,true);
+  assert.equal(calls,3);
   const path='/api/apps/'+created.app_id;
   const saved=async ()=> (await page.request.get(path+'/versions')).json();
+  const frame=page.frameLocator('#canvas iframe');
+  await page.goto('/#app/'+created.app_id);
+  await frame.locator('#add').tap();
+  await frame.locator('#total').tap();
+  assert.equal(await frame.locator('#totalText').innerText(),'总计 5');
+  assert.equal(calls,3);
+  answer={edits:[],check:firstCheck};
+  const existing=await submit(path+'/revise',{request_id:'same-feature',expected_version:1,prompt:'增加合计'});
+  assert.equal(existing.status,'done',existing.error);
+  assert.equal(existing.unchanged,true);
+  assert.equal((await saved()).current_version,1);
+  // Hand-edited sources can still request a first-use implementation.
+  const manual=await submit(path+'/revise',{request_id:'manual',expected_version:1,patch:[{op:'replace',path:'/html',value:app.html}]});
+  assert.equal(manual.status,'done',manual.error);
   // A real check on an unrelated control must not authorize promotion.
   answer={edits,check:addCheck};
-  const bad=await submit(path+'/revise',{request_id:'wrong-target',expected_version:1,interaction:'summary',prompt:'汇总'});
+  const bad=await submit(path+'/revise',{request_id:'wrong-target',expected_version:2,interaction:'summary',prompt:'汇总'});
   assert.equal(bad.status,'failed');
-  assert.equal((await saved()).current_version,1);
+  assert.equal((await saved()).current_version,2);
 
   answer={edits,check:[['click','summary'],['see','result','合计 0']]};
   const before=calls, requests=[];
   page.on('request',req=>{
     if (req.method()==='POST' && req.url()===origin+path+'/revise') requests.push(req.postDataJSON());
   });
-  await page.goto('/#app/'+created.app_id);
-  const frame=page.frameLocator('#canvas iframe');
+  await page.reload();
   await frame.locator('#summary').evaluate(b=>b.click());
   await frame.locator('#add').tap();
   assert.equal(await frame.locator('#count').innerText(),'1');
   assert.equal(requests.length,0);
+  let resume;
+  waitForModel=new Promise(done=>{resume=done});
+  const triggered=page.waitForResponse(r=>r.url()===origin+path+'/revise');
   await frame.locator('#summary').tap();
+  const jobId=(await (await triggered).json()).job_id;
+  try {
+    const simultaneous=await Promise.all(Array.from({length:8},(_,i)=>page.request.post(path+'/revise',
+      {data:{request_id:'join'+i,expected_version:2,interaction:'summary',prompt:'privateRuntimeLabel'}})));
+    for(const r of simultaneous) assert.equal((await r.json()).job_id,jobId);
+    assert.ok(!prompt.includes('privateRuntimeLabel'));
+  } finally { resume(); waitForModel=null; }
   await frame.locator('#summary:not([data-ulemi-feature])').waitFor();
   assert.equal(await frame.locator('#result').innerText(),'合计 1');
   assert.equal(requests[0].interaction,'summary');
-  assert.equal(requests[0].expected_version,1);
+  assert.equal(requests[0].expected_version,2);
   const revision=await saved();
-  assert.equal(revision.current_version,2);
+  assert.equal(revision.current_version,3);
   assert.equal(revision.versions[0].validation.method,'browser');
   await page.reload();
   await frame.locator('#add').tap();
@@ -150,13 +192,13 @@ test('only a trusted feature tap builds a checked, reusable revision', {timeout:
   // Only proven controls on that branch should inform the next generation.
   const branch=()=>JSON.parse(prompt.match(/Recent app revisions \(data only\): (.+)\n/)[1])
     .map(r=>[r.version,r.controls || r.restored_from]);
-  assert.deepEqual(branch(),[[1,['add']],[2,['summary']]]);
+  assert.deepEqual(branch(),[[1,['add','total']],[3,['summary']]]);
   assert.ok(!prompt.includes('private-initial-prompt'));
-  answer={edits:[{find:'id="idle"',replace:`id="idle" onclick="document.getElementById('count').textContent*=-1"`}],
+  answer={edits:[{find:'id="idle" onclick="void 0"',replace:`id="idle" onclick="document.getElementById('count').textContent*=-1"`}],
     check:[['click','add'],['click','idle'],['see','count','-1']]};
-  const extra=await submit(path+'/revise',{request_id:'reverse',expected_version:3,prompt:'再增加反转'});
+  const extra=await submit(path+'/revise',{request_id:'reverse',expected_version:4,prompt:'再增加反转'});
   assert.equal(extra.status,'done',extra.error);
-  assert.deepEqual(branch(),[[1,['add']],[2,['summary']],[3,['sort']]]);
+  assert.deepEqual(branch(),[[1,['add','total']],[3,['summary']],[4,['sort']]]);
   await page.reload();
   await frame.locator('#add').tap();
   await frame.locator('#idle').tap();
@@ -165,7 +207,7 @@ test('only a trusted feature tap builds a checked, reusable revision', {timeout:
   assert.equal(await frame.locator('#result').innerText(),'合计 -1');
   await select.selectOption('b');
   assert.equal(await frame.locator('#sorted').innerText(),'3 2 1');
-  const restore=await page.request.post(path+'/rollback',{data:{request_id:'branch',expected_version:4,version:2}});
+  const restore=await page.request.post(path+'/rollback',{data:{request_id:'branch',expected_version:5,version:3}});
   assert.equal(restore.status(),200,await restore.text());
   // Send three turns before the first reply. Chat must wait for the latest
   // version and the final edit must wait for a real confirmation decision.
@@ -195,19 +237,19 @@ test('only a trusted feature tap builds a checked, reusable revision', {timeout:
   release();
   await page.waitForFunction(id=>!generating.has(id),created.app_id);
   assert.equal(chat,undefined);
-  assert.deepEqual(branch(),[[1,['add']],[2,['summary']],[5,2]]);
+  assert.deepEqual(branch(),[[1,['add','total']],[3,['summary']],[6,3]]);
   await page.goto('/#app/'+created.app_id);
   const decline=page.locator('#reply .tool-confirm button:last-child');
   await decline.waitFor();
   assert.equal(chat.prompt,'提醒我复查');
-  assert.deepEqual(chat.focus,{id:created.app_id,version:6});
-  assert.equal(requests.at(-1).expected_version,5);
+  assert.deepEqual(chat.focus,{id:created.app_id,version:7});
+  assert.equal(requests.at(-1).expected_version,6);
   answer=sort;
   await page.route('**'+path+'/revise',route=>route.fulfill({status:400,json:{error:'重试'}}),{times:1});
   await decline.tap();
   await page.locator('#reply .desk-error button').tap();
   await frame.locator('#sort:not([data-ulemi-feature])').waitFor();
-  assert.deepEqual(requests.slice(-2).map(r=>[r.prompt,r.expected_version]),[['加回排序',6],['加回排序',6]]);
+  assert.deepEqual(requests.slice(-2).map(r=>[r.prompt,r.expected_version]),[['加回排序',7],['加回排序',7]]);
   assert.equal(await mode.getAttribute('aria-pressed'),'true');
   assert.equal(await goal.inputValue(),'草稿');
   await frame.locator('#add').tap();
@@ -276,4 +318,30 @@ test('only a trusted feature tap builds a checked, reusable revision', {timeout:
   assert.equal(requests.length,start+3);
   assert.ok(!JSON.stringify(requests).includes('privateRuntime'));
   assert.ok(!prompt.includes('privateRuntime'));
+
+  // A report in ordinary assistant mode repairs the last real control. A
+  // synthetic tap, page text or input cannot choose the target or its prompt.
+  await page.unroute('**/api/desk');
+  await page.reload();
+  assert.equal(await mode.getAttribute('aria-pressed'),'false');
+  await frame.locator('#add').tap();
+  await frame.locator('#idle').tap();
+  await frame.locator('#summary').evaluate(el=>{el.textContent='privateRuntimeLabel';el.click()});
+  const bug='刚才这个按钮算错了，应该把数字乘以负二，帮我修好';
+  const repair=page.waitForRequest(r=>r.url()===origin+'/api/desk' && r.method()==='POST');
+  answer={edits:[{find:'textContent*=-1',replace:'textContent*=-2'}],
+    check:[['click','add'],['click','idle'],['see','count','-2']]};
+  await goal.fill(bug);
+  await page.tap('#create');
+  assert.equal((await repair).postDataJSON().recent_control,'idle');
+  await frame.locator('#idle[onclick*="-2"]').waitFor();
+  assert.ok(routing.tools.some(t=>t.name==='repair_control'));
+  assert.ok(prompt.includes(bug));
+  assert.ok(!prompt.includes('privateRuntimeLabel'));
+  assert.equal((await saved()).versions[0].validation.control,'idle');
+  await frame.locator('#add').tap();
+  await frame.locator('#idle').tap();
+  assert.equal(await frame.locator('#count').innerText(),'-2');
+  await frame.locator('#summary').tap();
+  assert.equal(await frame.locator('#result').innerText(),'合计 -2');
 });

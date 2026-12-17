@@ -78,6 +78,8 @@
     if (!(event.type==='click' && button || commit || event.type==='submit' && button || event.type==='drop')) return;
     const controlId=control.id;
     if (document.querySelectorAll('[id="'+controlId+'"]').length!==1) return;
+    // Private channel. No form values, selected text or runtime labels.
+    post({action:'focused',controlId});
     if (deferred && (commit || event.type==='click')) {
       event.preventDefault();
       event.stopImmediatePropagation();

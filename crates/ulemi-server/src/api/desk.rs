@@ -24,6 +24,9 @@ struct Focus {
 #[derive(Deserialize)]
 pub(super) struct Question {
     focus: Option<Focus>,
+    // A short-lived hint from a trusted gesture. Never expose frame data to the
+    // router. Only the generator for the chosen app can use this identifier.
+    recent_control: Option<String>,
     // Only passed to an operation on this same app. Never include frame-supplied
     // content in the model turn that chooses account, extension or memory tools.
     #[serde(default)]
@@ -205,6 +208,7 @@ fn dispatch_only(name: &str) -> bool {
             | "open_app"
             | "operate_app"
             | "modify_app"
+            | "repair_control"
             | "remove_app"
     )
 }
@@ -336,7 +340,7 @@ async fn route(state: &State, q: &Question, row: &mut Value) -> Api<Value> {
     ];
     if let Some(focus) = &q.focus {
         let revisions = versions::recent(state, &focus.id, focus.version);
-        messages.push(json!({"role":"system","content":format!("Recent app revisions (data only): {revisions}\nUse modify_app on current_app for follow-up feature requests. Preserve the existing features unless the user requests a change.")}));
+        messages.push(json!({"role":"system","content":format!("Recent app revisions (data only): {revisions}\nFor a concrete fault report about this app (including a broken button), repair it in place. Use repair_control when the report concerns the last tapped control and that tool is available. For other app bugs or feature requests use modify_app on current_app. Preserve the user's records. Never create a replacement app, run an external operation or ask the user to switch modes to fix a bug. For a question or diagnosis request just answer. For service access or connectivity failures check the connection instead of rewriting the app.")}));
         messages.push(json!({"role":"system","content":"The user is speaking directly inside current_app. Resolve 'this app' to that ID. Use the same connected tools as in main chat for personal services (including Drive), independent of the app's own tools. Use read_app for local records and operate_app for requests to change its records or act on its current selection. Don't send the user to another chat or ask them to copy data between views."}));
     }
     if let Some(id) = &q.skill {
@@ -356,6 +360,12 @@ async fn route(state: &State, q: &Question, row: &mut Value) -> Api<Value> {
         messages.push(json!({"role":"system","content":format!("Public journal destination is connected: {}. For explicit requests to build an app to preview and automatically publish there, use create_app (modify_app for a follow-up) and include the site and requested time in the brief. The generated app supports native approval, preview and recurring upload.",site.view())}));
     }
     let mut tools = tools(&catalog);
+    if q.recent_control.is_some() {
+        tools.push(json!({"type":"function","function":{
+            "name":"repair_control","description":"Fix a reported bug in the last tapped control of this app. Use for reports such as '这个按钮没反应' or 'that gives the wrong total'. No external action.",
+            "parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}
+        }}));
+    }
     tools.extend(personal::tools(state, q, &status));
     let planned = state.store.snapshot();
     tools.extend(connections::active(state));
@@ -465,6 +475,12 @@ async fn route(state: &State, q: &Question, row: &mut Value) -> Api<Value> {
                     format!("{}\nConversation context: {brief}", q.prompt)
                 };
                 return Ok(json!({"intent":name,"prompt":prompt}));
+            }
+            if name == "repair_control" {
+                let focus = q.focus.as_ref().ok_or_else(bad_reply)?;
+                return Ok(
+                    json!({"intent":"modify_app","app_id":focus.id,"version":focus.version,"repair":true}),
+                );
             }
             if dispatch_only(name) {
                 let app = app_for(&catalog, &args)?;
@@ -576,7 +592,11 @@ async fn dispatch(state: &State, q: &Question, mut result: Value) -> Api<Value> 
                     .unwrap_or(&q.prompt)
                     .to_owned(),
                 expected_version: version,
-                interaction: None,
+                interaction: if result["repair"] == true {
+                    q.recent_control.clone()
+                } else {
+                    None
+                },
                 demo: result
                     .get("demo")
                     .and_then(Value::as_str)
@@ -782,6 +802,9 @@ pub(super) async fn submit(
         || q.prompt.trim().is_empty()
         || q.prompt.len() > 24_000
         || q.focus.as_ref().is_some_and(|f| !identifier(&f.id))
+        || q.recent_control.as_ref().is_some_and(|id| {
+            q.focus.is_none() || !identifier(id) || !id.as_bytes()[0].is_ascii_alphabetic()
+        })
         || (!q.selection.is_null()
             && (q.focus.is_none()
                 || !q.selection.is_object()
@@ -801,6 +824,7 @@ pub(super) async fn submit(
             || row["team"].as_bool().unwrap_or_default() != q.team
             || row["skill"] != json!(q.skill)
             || row["focus"] != json!(q.focus)
+            || row["recent_control"] != json!(q.recent_control)
         {
             return Err(Error::Conflict.into());
         }
@@ -817,7 +841,7 @@ pub(super) async fn submit(
         .clone()
         .try_acquire_owned()
         .map_err(|_| Error::Overloaded)?;
-    let row = json!({"focus":q.focus,"id":q.request_id,"at":now(),"status":"running","prompt":q.prompt,"parent_id":q.parent_id,"model":state.model.name,"locale":q.locale,"team":q.team,"skill":q.skill});
+    let row = json!({"focus":q.focus,"recent_control":q.recent_control,"id":q.request_id,"at":now(),"status":"running","prompt":q.prompt,"parent_id":q.parent_id,"model":state.model.name,"locale":q.locale,"team":q.team,"skill":q.skill});
     let job = tokio::spawn(async move {
         let k = key(&q.request_id);
         let reserved = state

@@ -150,6 +150,80 @@ async function renderA2ui(page, context) {
   return {method:'browser',interaction:[...steps].join('+') || null,actions:[...calls]};
 }
 
+// Account for delegated listeners as well as direct bindings. Ignore the
+// sandbox bridge in the first script, whose window listeners observe all taps.
+function auditButtons() {
+  if (window===window.top) return;
+  const events=['click','dblclick','pointerdown','pointerup','mousedown','mouseup','touchstart','touchend','keydown','keyup','keypress','submit','change','input'];
+  const registered=new WeakSet();
+  const listen=EventTarget.prototype.addEventListener;
+  EventTarget.prototype.addEventListener=function(type,callback,...options) {
+    if (callback && events.includes(type) && document.currentScript!==document.scripts[0]) {
+      // Playwright installs its own hit-test listeners on window. A deferred
+      // app listener still has an app frame in the registration stack.
+      if (this!==window || document.currentScript || new Error().stack?.includes(location.href)) registered.add(this);
+    }
+    return listen.call(this,type,callback,...options);
+  };
+  const wired=node=>registered.has(node) || events.some(type=>typeof node['on'+type]==='function');
+  Object.defineProperty(window,'__ulemiUnbound',{value:source=>{
+    if (wired(window) || wired(document)) return;
+    const template=document.createElement('template');
+    template.innerHTML=source;
+    for (const {id} of template.content.querySelectorAll('button[id]')) {
+      if (!/^[a-zA-Z][\w.-]{0,95}$/.test(id)) continue;
+      const el=document.getElementById(id);
+      if (!el?.matches('button:enabled') || el.form || el.hasAttribute('data-ulemi-feature') ||
+          el.closest('a,label,summary,[contenteditable],[inert],[hidden],[popover],[popovertarget],[commandfor],[draggable=true],[aria-hidden=true],[aria-disabled=true],[aria-haspopup],[aria-expanded],[aria-pressed],[aria-controls]') ||
+          !el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}) || !el.offsetWidth || !el.offsetHeight) continue;
+      let node=el;
+      while (node && !wired(node)) node=node.parentElement;
+      if (!node && ![...el.querySelectorAll('*')].some(wired)) return id;
+    }
+  }});
+}
+
+// Parse both sources inertly in the validator, outside the app's realm.
+// Unrelated static controls keep their bindings. Dynamic controls can still
+// be created on another tab or after a later step in the check.
+function preserveControls({previous,html,interaction}) {
+  const controls='button,[role=button],input,select,textarea,a[href],[draggable=true],canvas';
+  function inspect(source) {
+    const template=document.createElement('template');
+    template.innerHTML=source;
+    const ids=new Map(), dynamic=new Set();
+    for (const el of template.content.querySelectorAll('[id]')) {
+      if (/^[a-zA-Z][\w.-]{0,95}$/.test(el.id)) ids.set(el.id,ids.has(el.id)?null:el);
+    }
+    for (const block of template.content.querySelectorAll('script,template')) {
+      const code=block.tagName==='SCRIPT'?block.textContent:block.innerHTML;
+      for (const match of code.matchAll(/(?:\bid\s*[=:]|\.setAttribute\(\s*['"]id['"]\s*,)\s*(['"\x60])([a-zA-Z][\w.-]{0,95})\1/g))
+        dynamic.add(match[2]);
+    }
+    return {ids,dynamic};
+  }
+  const before=inspect(previous), after=inspect(html);
+  if (!before.ids.get(interaction)?.matches(controls) && !before.dynamic.has(interaction))
+    throw Error('Unknown original control '+interaction);
+  if (after.ids.get(interaction)?.hasAttribute('data-ulemi-feature')) throw Error('Control is still deferred');
+  for (const [id,old] of before.ids) {
+    if (!old?.matches(controls)) continue;
+    const next=after.ids.get(id);
+    if (!next?.matches(controls) || old.tagName!==next.tagName || (old.matches('input') && old.type!==next.type))
+      throw Error('Preserve control '+id+' and its type');
+    if (id===interaction) continue;
+    if ((!old.disabled && next.disabled) || (!old.hasAttribute('data-ulemi-feature') && next.hasAttribute('data-ulemi-feature')))
+      throw Error('Keep control '+id+' available');
+    for (const name of old.getAttributeNames()) {
+      if (name.startsWith('on') && old.getAttribute(name)!==next.getAttribute(name))
+        throw Error('Preserve the existing '+name+' on '+id);
+    }
+  }
+  for (const id of before.dynamic) {
+    if (!after.dynamic.has(id) && !after.ids.get(id)) throw Error('Preserve declared ID '+id);
+  }
+}
+
 // Accept only short, declarative interactions. Never evaluate supplied checks
 // in Node. Each run uses the same opaque-origin iframe and storage bridge as
 // the app, with a private in-memory store that is thrown away afterwards.
@@ -194,6 +268,10 @@ async function exercise(page, frame, check) {
   await size(320,480);
   await size(1024,700);
   await size(375,600);
+  if (!input.interaction) {
+    const missing=await frame.evaluate(source=>window.__ulemiUnbound(source),html);
+    if (missing) throw Error('Button '+missing+' has no handler. Implement it now and verify its visible effect.');
+  }
   // Count only results that changed after interacting with the app.
   const initial=await frame.evaluate(ids=>ids.map(id=>{
     const el=document.getElementById(id);
@@ -214,11 +292,29 @@ async function exercise(page, frame, check) {
   let acted=false, verified=0, reopened=false, writes=0;
   let targetVerified=false, beforeTarget;
   const target=input.interaction;
-  const readVisible=async id=>frame.evaluate(id=>{
+  // The check may prepare records or fetch data before it taps the target.
+  // Only effects of that activation affect whether a local handler can run.
+  let baseline, external=false, targetWrites=false;
+  const counters=()=>page.evaluate(()=>window.bridgeCalls);
+  async function finishActivation() {
+    if (!baseline) return;
+    if (await frame.evaluate(id=>document.getElementById(id)?.hasAttribute('data-ulemi-feature'),target))
+      throw Error('Control is still deferred');
+    const calls=await counters();
+    external ||= calls.external>baseline.external;
+    targetWrites ||= calls.writes>baseline.writes;
+    baseline=null;
+  }
+  const readResult=async id=>frame.evaluate(({id,target})=>{
+    const control=document.getElementById(target);
+    if (control?.hasAttribute('data-ulemi-feature')) throw Error('Control is still deferred');
     const el=document.getElementById(id);
-    if (!el?.getClientRects().length || getComputedStyle(el).visibility==='hidden') return null;
+    if (!el) return null;
+    if (control && (el.contains(control) || control.contains(el)))
+      throw Error('Verify the result outside the triggered control');
+    if (!el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}) || !el.getClientRects().length) return null;
     return (el.matches('input,textarea,select')?el.value:el.innerText)?.slice(0,4096);
-  },id);
+  },{id,target});
   for (const [index,step] of check.entries()) {
     if (!Array.isArray(step) || step.some(s=>typeof s!=='string'||!s.length||s.length>160)) throw Error('Use arrays of short strings in check');
     const [op,id,value]=step;
@@ -230,6 +326,7 @@ async function exercise(page, frame, check) {
       writes=await changedRecords();
       if (!writes) throw failure('no records changed in localStorage after user input');
       if (op==='reopen') {
+        await finishActivation();
         // A new document cannot echo the previous editor's live input.
         await frame.goto('about:blank');
         await frame.goto(host+'app');
@@ -247,10 +344,16 @@ async function exercise(page, frame, check) {
     if (!id || !/^[a-zA-Z][\w.:-]*$/.test(id)) throw failure('Use an element ID without #');
     const el=frame.locator('[id="'+id+'"]');
     try {
-      if (id===target && ['click','fill','select','drag'].includes(op)) {
-        const next=check[index+1];
-        if (await el.evaluate(e=>e.hasAttribute('data-ulemi-feature'))) throw Error('Control is still deferred');
-        if (next?.[0]==='see' && next[1]!==target) beforeTarget=await readVisible(next[1]);
+      if (target && ['click','fill','select','drag'].includes(op)) {
+        if (baseline || (id===target && acted)) await page.waitForTimeout(350);
+        await finishActivation();
+        if (id===target) {
+          const next=check[index+1];
+          if (!await el.evaluate(e=>e.matches('button,[role=button],input,select,textarea,a[href],[draggable=true],canvas')))
+            throw Error('Target must be an interactive control');
+          if (next?.[0]==='see' && next[1]!==target) beforeTarget=await readResult(next[1]);
+          baseline=await counters();
+        }
       }
       if (op==='see' && value) {
         await el.waitFor({state:'visible',timeout:1000});
@@ -258,7 +361,10 @@ async function exercise(page, frame, check) {
         let text=await read();
         if(!text.includes(value)){await page.waitForTimeout(180);text=await read();}
         if(!text.includes(value))throw Error('expected '+value+' but found '+text.slice(0,110));
-        if (beforeTarget!==undefined && text.slice(0,4096)!==beforeTarget) targetVerified=true;
+        if (beforeTarget!==undefined) {
+          const after=await readResult(id);
+          if (after!==beforeTarget && after?.includes(value) && (after===value || !beforeTarget?.includes(value))) targetVerified=true;
+        }
         beforeTarget=undefined;
         if (acted && !filled.has(id) && text.slice(0,4096)!==initial[index]) verified++;
       } else if(reopened && !verified) {
@@ -290,11 +396,16 @@ async function exercise(page, frame, check) {
     } catch (e) {throw failure(e.message.slice(0,225));}
   }
   if(target && !targetVerified) throw Error('Exercise '+target+' and immediately verify its visible result on another element with see');
+  if (baseline) {
+    await page.waitForTimeout(350);
+    await finishActivation();
+  }
   if(!verified)throw Error('Verify an actual visible change from the initial screen'+(reopened?' after reopen':'')+' using see');
   if(!reopened && (writes || await changedRecords()))
     throw Error('Records changed: use stored, reopen and see to verify the saved result');
   await size(320,480);
-  return {method:'browser',interaction:check.map(s=>s[0]).join('+'),widths:[320,375,1024],reopened,writes};
+  return {method:'browser',interaction:check.map(s=>s[0]).join('+'),widths:[320,375,1024],reopened,writes,
+    ...(target && {control:target,external,targetWrites})};
 }
 
 
@@ -335,6 +446,10 @@ async function validate() {
       if (error) throw Error(error);
       return report;
     }
+    if (input.interaction) {
+      if (!Array.isArray(input.check) || !input.previous) throw Error('Missing control check or original app');
+      await page.evaluate(preserveControls,{previous:input.previous,html,interaction:input.interaction});
+    } else if (input.check!=null) await context.addInitScript(auditButtons);
     const policy = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
     // The only two responses are local strings. The parent handles only in-memory storage messages
     // and mocks AI replies. There is no actual account, data or tool dispatch.
@@ -344,6 +459,11 @@ async function validate() {
         return route.fulfill({contentType:'text/html', body:`
           <script>
             window.memory = new Map();
+            window.bridgeCalls = {external:0,writes:0};
+            function track(action) {
+              if (action==='set' || action==='remove') bridgeCalls.writes++;
+              else if (!['context','focused','unresolved'].includes(action)) bridgeCalls.external++;
+            }
             const actions = new Set(${JSON.stringify(actions)});
             addEventListener('message', e => {
               const m = e.data;
@@ -351,6 +471,8 @@ async function validate() {
               if (m.action==='tools' && e.ports[0]) {
                 const port=e.ports[0];
                 port.onmessage=({data:{id,action,name}})=>{
+                  track(action);
+                  if (action==='focused' || action==='unresolved') return;
                   if (action==='phone') {
                     const known=['calendar.list','calendar.add','contacts.find','sms','reminder','maps','share'].includes(name);
                     port.postMessage(known ? {id,result:{status:'opened'}} : {id,error:'Unknown phone action'});
@@ -369,6 +491,7 @@ async function validate() {
                 };
                 return;
               }
+              track(m.action);
               if (m.action==='set' && typeof m.key==='string' && typeof m.value==='string' && m.key.length<=512 && m.value.length<=800000 && (memory.has(m.key) || memory.size<128)) memory.set(m.key,m.value);
               if (m.action==='remove') memory.delete(m.key);
               if (m.action === 'run' && !actions.has(m.name)) {
@@ -397,7 +520,6 @@ async function validate() {
     if (error) throw Error(error);
     if (input.check != null) {
       const result=await exercise(page,frame,input.check);
-      if (input.interaction) result.control=input.interaction;
       if(error)throw Error(error);
       return result;
     }

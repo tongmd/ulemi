@@ -121,10 +121,11 @@ function button(label, className, action) {
   return node;
 }
 let noticeTimer;
-function notice(message, dismiss=false) {
+function notice(message, dismiss=false, passthrough=false) {
   clearTimeout(noticeTimer);
   if (dismiss || message===t('saved')) noticeTimer=setTimeout(()=>notice(''),2800);
   const banner = $('#notice');
+  banner.style.pointerEvents = passthrough ? 'none' : '';
   banner.textContent = message;
   banner.hidden = !message;
 }
@@ -659,6 +660,7 @@ async function route() {
   }
   if (!id) deskView=location.hash==='#apps'?'apps':'chat';
   if (current) {
+    delete current.lastControl;
     current.draft = goal.value;
     current.revision = revision;
     current.view.hidden = true;
@@ -800,6 +802,10 @@ async function run(id,action) {
   try { await flush(id); return await action(); }
   finally { generating.delete(id); controls(); void sendNext(); }
 }
+function updateNotice(unchanged) {
+  notice(unchanged ? tr('检查通过，应用没有改动。','Checks passed. No changes made.')
+    : tr('已更新，可以再试了。','Updated. Try it now.'),true,true);
+}
 function generate(data, edit) {
   const from = location.hash;
   return run(edit?.id,async () => {
@@ -813,21 +819,32 @@ function generate(data, edit) {
     let result;
     try { result=await listen(job.job_id); }
     finally { if (!edit) building = undefined; renderGallery(); }
+    if (result.unchanged) {
+      if (edit===current) updateNotice(true);
+      return;
+    }
     notice('');
     if (!edit) { resetGallery(); archived = false; $('#search').value = ''; language(); }
     gallery.channel?.postMessage({action:'refresh',items:[]});
     await refreshGallery();
     if (from !== location.hash) return;
+    const ready=()=>notice(tr('已补好，再点一次即可使用。','Ready. Tap the control again to use it.'),true,true);
     if (data.interaction && edit===current && result.validation?.control===data.interaction) {
       const next=await api('/api/apps/'+edit.id);
       if (edit!==current || from!==location.hash) return;
       const handler=localHandler(edit,next,data.interaction);
       if (handler) {
         Object.assign(edit,next);
-        return {handler,activate:!result.validation.writes};
+        const activate=!result.validation.external && !result.validation.targetWrites &&
+          !/\b(?:ulemi|localStorage|sessionStorage)\b/.test(handler);
+        if (!activate) ready();
+        return {handler,activate};
       }
     }
-    if (edit) await route();
+    if (edit) {
+      await route();
+      if (data.interaction && current?.id===edit.id) ready();
+    }
     else location.hash = 'app/' + job.app_id;
   });
 }
@@ -1035,7 +1052,7 @@ async function askDesk(prompt,restore,owner,retry) {
     const device_status=restore ? undefined : await deskDeviceStatus();
     if (owner && !attached()) return drop();
     if (!restore) body={
-      ...(owner ? {focus:{id:owner.id,version:owner.version},selection:contextFor(owner),parent_id:owner.chatParent}
+      ...(owner ? {focus:{id:owner.id,version:owner.version},recent_control:recentControl(owner),selection:contextFor(owner),parent_id:owner.chatParent}
         : {...consumeDeskModes(),parent_id:parent[parent.length-1]?.dataset.id}),
       prompt,request_id:id,locale,local_time:new Date().toString(),device_status
     };
@@ -1097,8 +1114,13 @@ async function askDesk(prompt,restore,owner,retry) {
       return;
     }
     if (row.job_id) {
-      pending.textContent = t('generating');
-      await listen(row.job_id, label=>{pending.textContent=label;});
+      pending.textContent = row.repair ? t('repairing') : t('generating');
+      const job=await listen(row.job_id, label=>{pending.textContent=label;});
+      if (job.unchanged) {
+        if (owner===current && owner) { drop();updateNotice(true); }
+        else pending.textContent=tr('检查通过，应用没有改动。','Checks passed. No changes made.');
+        return;
+      }
       if (active()) { resetGallery(); archived = false; $('#search').value = ''; language(); notice(''); }
       gallery.channel?.postMessage({action:'refresh',items:[]});
       await refreshGallery();
@@ -1109,7 +1131,12 @@ async function askDesk(prompt,restore,owner,retry) {
         await onRun(await api('/api/apps/'+owner.id+'/runs/'+row.run_id));
         return drop();
       }
-      if (row.job_id && owner===current) {drop();return route();}
+      if (row.job_id && owner===current) {
+        drop();
+        await route();
+        if (current?.id===owner.id) updateNotice(false);
+        return;
+      }
     }
     const jump=active();
     pending.replaceWith(appResult(row));
@@ -1119,6 +1146,10 @@ async function askDesk(prompt,restore,owner,retry) {
     pending.className = 'desk-error';
     pending.textContent = error.message;
     if (error.finished) {
+      if (owner) {
+        pending.classList.add('finished');
+        pending.textContent=tr('没能通过检查，已保留原版。可以再描述一下问题。','The change failed validation. Your app is unchanged. You can describe the problem again.');
+      }
       pending.append(button(tr('重新生成','Generate again'),'quiet',()=>{
         if (!visible()) return;
         const text=turn.firstChild.textContent;
@@ -2006,10 +2037,15 @@ async function openDriveFile(app,file,start=1) {
 
 // Parse the immutable source in an inert template. Live DOM, form data and
 // document contents cannot supply a feature prompt or grant a permission.
+const featureTemplates=new WeakMap();
 function featureSource(spec,id) {
   if (typeof id!=='string' || !/^[a-zA-Z][\w.-]{0,95}$/.test(id) || spec.mode!=='html') return;
-  const template=element('template');
-  template.innerHTML=spec.html;
+  let template=featureTemplates.get(spec);
+  if (!template) {
+    template=element('template');
+    template.innerHTML=spec.html;
+    featureTemplates.set(spec,template);
+  }
   const matches=template.content.querySelectorAll('[id="'+id+'"]');
   if (matches.length) {
     if (matches.length===1 && matches[0].matches('button,[role=button],select,input[type=range],input[type=checkbox],[draggable=true]')) return {control:matches[0]};
@@ -2023,15 +2059,20 @@ function featureSource(spec,id) {
     for (const match of declarations) if (match[2]===id) return {dynamic:true};
   }
 }
+function recentControl(app) {
+  const last=app?.lastControl;
+  if (last && app.version===last.version && Date.now()-last.at<120000) return last.id;
+}
 function localHandler(app,next,id) {
   if (next.version!==app.version+1) return;
   const before=featureSource(app.spec,id)?.control,after=featureSource(next.spec,id)?.control;
   const attr=before?.matches('select,input')?'onchange':'onclick';
   const handler=after?.getAttribute(attr);
   if (!handler || !before?.hasAttribute('data-ulemi-feature') || after.hasAttribute('data-ulemi-feature')) return;
-  const template=before.getRootNode();
-  before.removeAttribute('data-ulemi-feature');
-  before.setAttribute(attr,handler);
+  const template=before.getRootNode().cloneNode(true);
+  const patched=template.getElementById(id);
+  patched.removeAttribute('data-ulemi-feature');
+  patched.setAttribute(attr,handler);
   if (!template.isEqualNode(after.getRootNode())) return;
   if (JSON.stringify({...app.spec,html:null})!==JSON.stringify({...next.spec,html:null})) return;
   return handler;
@@ -2048,6 +2089,11 @@ function connectTools(app,port) {
     const fail=error=>port.postMessage({id,error});
     if (!foreground()) return fail(t('canceled'));
     try {
+      if (action==='focused') {
+        // Only a stable ID in the saved source can be used to repair this app.
+        app.lastControl=featureSource(app.spec,controlId) ? {id:controlId,at:Date.now(),version:app.version} : null;
+        return;
+      }
       if (action==='feature' || action==='unresolved') {
         const source=featureSource(app.spec,controlId);
         const deferred=source?.control?.hasAttribute('data-ulemi-feature');
@@ -2421,7 +2467,7 @@ wireMic($('#dictate'),goal);
 $('#drawer').addEventListener('close',()=>{if(dictation?.mic.closest('dialog'))cancelDictation();});
 // The outbox belongs to an open app, not a specific revision. Resolve the
 // target and version only when each message reaches the front of the queue.
-const chatPending = app => app.chat?.querySelector('.desk-pending,.tool-confirm,.desk-error');
+const chatPending = app => app.chat?.querySelector('.desk-pending,.tool-confirm,.desk-error:not(.finished)');
 const appBusy = app => generating.has(app.id) || app.outbox.busy || chatPending(app);
 async function sendNext() {
   const app=current;

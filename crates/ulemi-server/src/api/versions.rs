@@ -257,10 +257,36 @@ async fn validate(spec: &AppSpec) -> Api<Value> {
     validate_interactions(spec, &Value::Null, None).await
 }
 
+// A tap authorizes a local implementation only. Compare with the immutable
+// version on every attempt, including repairs that return a JSON patch.
+#[derive(Clone, Copy)]
+struct Interaction<'a> {
+    control: &'a str,
+    previous: &'a str,
+}
+
+fn interaction<'a>(
+    control: &'a str,
+    before: &'a Value,
+    candidate: &AppSpec,
+) -> Api<Interaction<'a>> {
+    let invalid = || Fault::bad("A control revision may change only the current app's HTML");
+    let previous = before["html"].as_str().ok_or_else(invalid)?;
+    let AppSpec::Html { html, .. } = candidate else {
+        return Err(invalid());
+    };
+    let mut original = json!(candidate);
+    original["html"] = json!(previous);
+    if &original != before || previous == html {
+        return Err(invalid());
+    }
+    Ok(Interaction { control, previous })
+}
+
 async fn validate_interactions(
     spec: &AppSpec,
     check: &Value,
-    interaction: Option<&str>,
+    interaction: Option<Interaction<'_>>,
 ) -> Api<Value> {
     let required = std::env::var("ULEMI_BROWSER_CHECKS").as_deref() == Ok("required");
     match spec {
@@ -289,7 +315,7 @@ async fn browser_check(
     spec: &AppSpec,
     required: bool,
     check: &Value,
-    interaction: Option<&str>,
+    interaction: Option<Interaction<'_>>,
 ) -> Api<Value> {
     static SLOTS: Semaphore = Semaphore::const_new(2);
     tokio::time::timeout(Duration::from_secs(22), async {
@@ -309,7 +335,7 @@ async fn run_browser(
     spec: &AppSpec,
     required: bool,
     check: &Value,
-    interaction: Option<&str>,
+    interaction: Option<Interaction<'_>>,
 ) -> Api<Value> {
     use std::process::Stdio;
     let mut cmd = Command::new("node");
@@ -364,7 +390,8 @@ async fn run_browser(
         }),
         AppSpec::Html { html, actions, icon, .. } => json!({
             "icon":icon,
-            "html":html, "interaction":interaction, "required":required || !check.is_null(), "check":check, "css":mini_styles(html),
+            "html":html, "interaction":interaction.map(|i| i.control), "previous":interaction.map(|i| i.previous),
+            "required":required || !check.is_null(), "check":check, "css":mini_styles(html),
             "actions":actions.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
             "bridge":include_str!("../../../../web/runtime.js")
         }),
@@ -387,10 +414,13 @@ async fn run_browser(
     if report["method"] != "browser" && (required || report["method"] != "syntax") {
         return Err(unavailable());
     }
+    if interaction.is_some_and(|i| report["control"] != i.control) {
+        return Err(Fault::bad("Missing browser proof for this control"));
+    }
     Ok(report)
 }
 
-pub(super) const REVISION: &str = r#"For an HTML change return {"edits":[{"find":"exact unique source fragment","replace":"new fragment"}],"check":[...]}. Use small sequential literal replacements, not regex. Preserve storage keys and untouched code. Each find must occur exactly once in the current HTML. Leave bundled assets intact. Include a browser check that exercises the requested feature with fresh storage. For structural changes or A2UI return {"patch":[...]} using RFC 6902 instead. Never change app mode."#;
+pub(super) const REVISION: &str = r#"For an HTML change return {"edits":[{"find":"exact unique source fragment","replace":"new fragment"}],"check":[...]}. Use small sequential literal replacements, not regex. Preserve storage keys and untouched code. Each find must occur exactly once in the current HTML. Leave bundled assets intact. Include a browser check that exercises the requested feature with fresh storage. For structural changes or A2UI return {"patch":[...]} using RFC 6902 instead. If all requested behavior already works, return an empty edits array with a real check demonstrating that behavior. Never change app mode."#;
 
 // Only the model sees this shortened source. Apply edits to the full immutable
 // version, and reject ambiguous matches before constructing a new candidate.
@@ -439,7 +469,37 @@ pub(super) async fn candidate(
     let mut repairs = 0;
     loop {
         let _ = stream.send(json!({"status":"validating"}));
-        match validate_interactions(&spec, &check, task.input.interaction.as_deref()).await {
+        let target = task
+            .input
+            .interaction
+            .as_deref()
+            .map(|id| {
+                let old = task.old.as_ref().ok_or_else(Fault::missing)?;
+                interaction(id, &old["spec"], &spec)
+            })
+            .transpose();
+        // One tap must never be needed just to finish generating a new app.
+        // A hand-edited source can deliberately request first-use compilation.
+        let deferred = |html: &str| {
+            html.to_ascii_lowercase()
+                .matches("data-ulemi-feature")
+                .count()
+        };
+        let validation = match target {
+            Err(error) => Err(error),
+            Ok(_)
+                if task.input.patch.is_none()
+                    && task.input.demo.is_none()
+                    && matches!(&spec, AppSpec::Html {html,..} if deferred(html) > task.old.as_ref()
+                    .and_then(|a| a["spec"]["html"].as_str()).map_or(0,deferred)) =>
+            {
+                Err(Fault::bad(
+                    "Implement every control now. Remove data-ulemi-feature, wire real handlers and verify their effects.",
+                ))
+            }
+            Ok(target) => validate_interactions(&spec, &check, target).await,
+        };
+        match validation {
             Ok(mut report) => {
                 report["repaired"] = json!(repairs > 0);
                 if matches!(spec, AppSpec::Html { .. })
@@ -509,6 +569,93 @@ mod tests {
 
     fn html(source: &str) -> AppSpec {
         AppSpec::parse(json!({"mode":"html","title":"Test","html":source})).unwrap()
+    }
+
+    #[test]
+    fn control_repair_cannot_modify_the_app_contract() {
+        let original = json!(html("<button id=add>Add</button>"));
+        let local = html("<button id=add onclick='add()'>Add</button>");
+        assert!(interaction("add", &original, &local).is_ok());
+        for patch in [
+            json!({"op":"replace","path":"/title","value":"New title"}),
+            json!({"op":"add","path":"/actions","value":[
+                {"id":"total","label":"Count","steps":[{"op":"selected"},{"op":"count"}]}
+            ]}),
+        ] {
+            let repaired = revise(&local, &json!({"patch":[patch]})).unwrap();
+            assert!(interaction("add", &original, &repaired).is_err());
+        }
+        let other = AppSpec::parse(ulemi_core::demo("packing", false).unwrap()).unwrap();
+        assert!(interaction("add", &original, &other).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires Node, Playwright, and local sandboxed Chromium or Chrome"]
+    async fn browser_proves_a_control_and_marks_external_effects() {
+        let source = r#"<button id="edit" data-ulemi-feature>Edit</button><output id="out">Ready</output><button id="other">Other</button>"#;
+        let before = json!(html(source));
+        let check = json!([["click", "edit"], ["see", "out", "Done"]]);
+        let verify = async |candidate: String| {
+            let next = html(&candidate);
+            let target = interaction("edit", &before, &next)?;
+            browser_check(&next, true, &check, Some(target)).await
+        };
+        let local = source.replace(
+            "data-ulemi-feature",
+            r#"onclick="ulemi.setContext({});document.getElementById('out').textContent='Done'""#,
+        );
+        let result = verify(local.clone()).await.unwrap();
+        assert_eq!(result["control"], "edit");
+        assert_eq!(result["external"], false);
+        assert_eq!(result["targetWrites"], false);
+        for call in ["ulemi.ai('hello')", "ulemi.phone('share',{})"] {
+            let report = verify(local.replace("ulemi.setContext({})", call))
+                .await
+                .unwrap();
+            assert_eq!(report["external"], true);
+        }
+        for broken in [
+            local.replace("id=\"other\"", "id=\"gone\""),
+            local.replace("onclick", "data-ulemi-feature onclick"),
+            local.replace("Ready", "Done"),
+            local
+                .replace("Edit</button><output", "Edit<output")
+                .replace("</output>", "</output></button>"),
+        ] {
+            assert!(verify(broken).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires Node, Playwright, and local sandboxed Chromium or Chrome"]
+    async fn browser_separates_setup_calls_from_control_writes() {
+        let source = r#"<button id="prepare" onclick="localStorage.record='yes';ulemi.ai('Setup')">Prepare</button>
+            <button id="show" data-ulemi-feature>Show</button><output id="out"></output><output id="saved"></output>
+            <script>document.getElementById('saved').textContent=localStorage.record||''</script>"#;
+        let before = json!(html(source));
+        let check = json!([
+            ["click", "prepare"],
+            ["click", "show"],
+            ["see", "out", "yes"],
+            ["stored"],
+            ["reopen"],
+            ["see", "saved", "yes"]
+        ]);
+        for call in ["", "localStorage.record='yes';"] {
+            let spec = html(&source.replace(
+                "data-ulemi-feature",
+                &format!(
+                    r#"onclick="{call}document.getElementById('out').textContent=localStorage.record""#
+                ),
+            ));
+            let target = interaction("show", &before, &spec).unwrap();
+            let report = browser_check(&spec, true, &check, Some(target))
+                .await
+                .unwrap();
+            assert_eq!(report["writes"], 1);
+            assert_eq!(report["external"], false);
+            assert_eq!(report["targetWrites"], !call.is_empty());
+        }
     }
 
     #[test]
