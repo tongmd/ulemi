@@ -352,6 +352,10 @@ pub(super) async fn app_ai(
     Ok(Json(row))
 }
 
+pub(super) async fn start_manual(state: State, id: String, turn: Turn) -> Api<Value> {
+    start_turn(state, id, turn, false, false).await
+}
+
 pub(super) async fn start(state: State, id: String, turn: Turn) -> Api<Value> {
     start_turn(state, id, turn, false, true).await
 }

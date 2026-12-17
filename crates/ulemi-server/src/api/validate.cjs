@@ -351,6 +351,10 @@ async function validate() {
               if (m.action==='tools' && e.ports[0]) {
                 const port=e.ports[0];
                 port.onmessage=({data:{id,action,name}})=>{
+                  if (action==='schedule') {
+                    port.postMessage(actions.has(name) ? {id,result:'Preview'} : {id,error:'Unknown app action'});
+                    return;
+                  }
                   if (action==='openFile' || action==='feature') {
                     port.postMessage({id,error:'Unavailable in offline checks'});
                     return;

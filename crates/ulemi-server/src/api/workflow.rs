@@ -135,6 +135,32 @@ pub(super) async fn run(
     for step in &action.steps {
         progress(step.name())?;
         match step {
+            Step::DailyPost { .. } => {
+                let site = state
+                    .publisher
+                    .as_ref()
+                    .ok_or("No public journal connected")?;
+                let scheduled = !subscription.is_empty();
+                let slot = if scheduled {
+                    context["slot"].as_i64().ok_or("Invalid publishing date")?
+                } else {
+                    now() as i64
+                };
+                let date = chrono::DateTime::from_timestamp_millis(slot)
+                    .ok_or("Invalid publishing date")?
+                    .with_timezone(&site.time_zone)
+                    .date_naive();
+                let draft =
+                    diary::draft(state, date, site.time_zone, &site.author, &site.style).await?;
+                if scheduled {
+                    schedules::check_publication(state, id, &action.id, context, site.view())?;
+                    progress("commit")?;
+                    let url = site.publish(date, &draft).await?;
+                    rows.push(format!("已提交 {date} 的日记，网站更新后可查看。\n{url}"));
+                } else {
+                    rows.push(draft);
+                }
+            }
             Step::Input { field } => {
                 let (path, _, value) = input(field)?;
                 expect(&snapshot, &mut update, &path);

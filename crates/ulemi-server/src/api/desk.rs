@@ -343,6 +343,9 @@ async fn route(state: &State, q: &Question, row: &mut Value) -> Api<Value> {
     if q.team {
         return team::run(state, row, messages).await;
     }
+    if let Some(site) = &state.publisher {
+        messages.push(json!({"role":"system","content":format!("Public journal destination is connected: {}. For explicit requests to build an app to preview and automatically publish there, use create_app (modify_app for a follow-up) and include the site and requested time in the brief. The generated app supports native approval, preview and recurring upload.",site.view())}));
+    }
     let mut tools = tools(&catalog);
     tools.extend(personal::tools(state, q, &status));
     let planned = state.store.snapshot();
@@ -577,7 +580,7 @@ async fn dispatch(state: &State, q: &Question, mut result: Value) -> Api<Value> 
                     Value::Null
                 },
             };
-            let run = agent::start(state.clone(), id.ok_or_else(bad_reply)?, turn).await?;
+            let run = agent::start_manual(state.clone(), id.ok_or_else(bad_reply)?, turn).await?;
             result["run_id"] = run["id"].clone();
         }
         _ => {}

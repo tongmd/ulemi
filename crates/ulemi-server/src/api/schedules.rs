@@ -6,6 +6,7 @@ use ulemi_store::StoreSnapshot;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Create {
+    publication: Option<Value>,
     request_id: String,
     action: String,
     expected_version: u64,
@@ -24,6 +25,8 @@ pub(super) struct Update {
 
 #[derive(Serialize, Deserialize)]
 struct Schedule {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publication: Option<Value>,
     id: String,
     app_id: String,
     action: String,
@@ -317,25 +320,62 @@ pub(super) async fn create(
             "Confirm a fixed public search topic for this watch",
         ));
     }
-    let schedule = Schedule {
+    let post = plan["steps"][0]["op"] == "daily_post";
+    let mut first = input.first_at;
+    if post {
+        let site = state
+            .publisher
+            .as_ref()
+            .ok_or_else(|| Fault::bad("No publication destination"))?;
+        if input.publication != Some(site.view())
+            || input.interval_ms != 86_400_000
+            || input.time_zone.as_deref() != Some(site.time_zone.name())
+            || input.first_at.abs_diff(now() as u64) > 300_000
+        {
+            return Err(Fault::bad(
+                "Confirm the public destination and daily schedule",
+            ));
+        }
+        first = site
+            .next(
+                plan["steps"][0]["at"].as_str().ok_or(Error::Storage)?,
+                input.first_at,
+            )
+            .ok_or_else(|| Fault::bad("Invalid publishing time"))?;
+    } else if input.publication.is_some() {
+        return Err(Fault::bad("The selected action cannot publish"));
+    }
+    let mut schedule = Schedule {
+        publication: input.publication,
         topic,
         time_zone: input.time_zone,
-        id: new_id(),
+        // All devices approving this version share one publication slot.
+        id: if post {
+            format!("post-{version}")
+        } else {
+            new_id()
+        },
         app_id: id.clone(),
         action: input.action,
         prompt: plan["label"].as_str().ok_or(Error::Storage)?.to_owned(),
         approved: plan,
         expected_version: version,
-        first_at: input.first_at,
+        first_at: first,
         interval_ms: input.interval_ms,
         enabled: true,
-        next_at: input.first_at,
+        next_at: first,
         last_at: None,
         retry_unless_present: None,
     };
+    if post {
+        // Start the requested first delivery in the same transaction as approval.
+        schedule.last_at = Some(input.first_at);
+        schedule.retry_unless_present =
+            Some(format!("turn/{id}/{}", schedule.request_id(input.first_at)));
+    }
     let path = prefix(&id);
     let key = format!("{path}{}", schedule.id);
-    let receipt = state
+    let creation = state
         .store
         .write(Mutation {
             guards: vec![
@@ -345,16 +385,24 @@ pub(super) async fn create(
             changes: vec![Change(Table::Preferences, key, Some(json!(schedule)))],
             receipt: Some((format!("{path}{}", input.request_id), json!(schedule.id))),
         })
-        .await?
-        .ok_or(Error::Storage)?;
+        .await;
     let db = state.store.snapshot();
-    let key = format!("{path}{}", receipt.as_str().ok_or(Error::Storage)?);
+    let schedule_id = match creation {
+        Ok(Some(receipt)) => receipt.as_str().ok_or(Error::Storage)?.to_owned(),
+        Err(Error::Conflict) if post && app_row(&db, &id)?["version"] == version => {
+            schedule.id.clone()
+        }
+        Err(e) => return Err(e.into()),
+        _ => return Err(Error::Storage.into()),
+    };
+    let key = format!("{path}{schedule_id}");
     let saved = read(db.get(Table::Preferences, &key).ok_or(Error::Missing)?)?;
     if saved.approved != schedule.approved
         || saved.expected_version != version
         || saved.topic != schedule.topic
         || saved.time_zone != schedule.time_zone
-        || saved.first_at != input.first_at
+        || saved.first_at != first
+        || saved.publication != schedule.publication
         || saved.interval_ms != input.interval_ms
     {
         return Err(Error::Conflict.into());
@@ -510,6 +558,32 @@ pub(super) fn claim(
     )))
 }
 
+// The publishing destination is provisioned by the workspace operator, outside
+// generated HTML. Bind both that destination and the exact action to the approval.
+pub(super) fn check_publication(
+    state: &State,
+    app: &str,
+    action: &str,
+    context: &Value,
+    destination: Value,
+) -> Result<(), String> {
+    let db = state.store.snapshot();
+    let id = context["schedule"].as_str().ok_or("Missing approval")?;
+    let row = db
+        .get(Table::Preferences, &format!("{}{id}", prefix(app)))
+        .ok_or("Approval removed")?;
+    let s = read(row).map_err(|_| "Invalid approval")?;
+    if s.publication != Some(destination)
+        || !s.enabled
+        || action != s.action
+        || s.last_at != context["slot"].as_u64()
+        || !app_row(&db, app).is_ok_and(|a| s.current(a))
+    {
+        return Err("Publication approval changed".into());
+    }
+    Ok(())
+}
+
 // Retry only a transient read failure, never the action or its storage effects.
 // Recheck the original approved slot after the delay and before any network I/O.
 pub(super) async fn paper_search<F: Future<Output = Result<Value, String>> + Send>(
@@ -613,6 +687,7 @@ mod tests {
 
     fn input() -> Create {
         Create {
+            publication: None,
             time_zone: None,
             topic: None,
             request_id: "new".into(),
@@ -639,6 +714,7 @@ mod tests {
         };
         let first = ts("2026-03-07T08:00:00-05:00");
         let s = Schedule {
+            publication: None,
             id: "daily".into(),
             app_id: "p".into(),
             action: "watch".into(),

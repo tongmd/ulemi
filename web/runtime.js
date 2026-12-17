@@ -60,7 +60,7 @@
     const control=event.submitter || event.target.closest?.('button,[role=button],input,select,textarea,a,form,[draggable=true]');
     if (!control || control.disabled || !/^[a-zA-Z][\w.-]{0,95}$/.test(control.id)) return;
     const button=control.matches('button,[role=button]');
-    const commit=event.type==='change' && control.matches('select,input[type=range],input[type=checkbox]');
+    const commit=event.type==='change' && control.matches('select');
     const deferred=control.hasAttribute('data-ulemi-feature');
     if (!(event.type==='click' && button || commit || event.type==='submit' && button || event.type==='drop')) return;
     const controlId=control.id;
@@ -136,6 +136,7 @@
   const bridge = Object.freeze({
     tool(name,args={}) { return interact('tool',{name:String(name),args}); },
     openFile(file) { return interact('openFile',{file}); },
+    schedule(name) { return interact('schedule',{name:String(name)}); },
     request(prompt) { return interact('request',{prompt:String(prompt)}); },
     ai(prompt,context = {}) { return request('ai',{prompt:String(prompt),context}); },
     run(name,context = {}) { return request('run',{name:String(name),context}); },

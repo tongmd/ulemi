@@ -3683,7 +3683,7 @@ dialog#drawer::backdrop {
   }
 
   #goal {
-    max-height: 72px;
+    max-height: 82px;
   }
 
   .reply {
@@ -3707,7 +3707,7 @@ dialog#drawer::backdrop {
 
   #goal {
     min-height: 34px;
-    max-height: 52px;
+    max-height: 78px;
     padding: 6px 4px;
   }
 

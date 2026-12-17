@@ -477,7 +477,8 @@ let assistantName='Ulemi', profileRead=0, renameRequest=0, appliedRename=0;
 
 function composerHint() {
   const hint = current ? t(revision ? 'change' : 'ask') : tr('给 '+assistantName+' 发消息','Message '+assistantName);
-  goal.placeholder = hint;
+  const queued=current?.outbox.items.length;
+  goal.placeholder = queued ? tr('还有 '+queued+' 条待发送',queued+' queued') : hint;
   goal.setAttribute('aria-label',hint);
 }
 function greeting() {
@@ -542,6 +543,7 @@ function language() {
   controls();
   renderGallery();
 }
+const composerBusy = () => !current && (generating.has(undefined) || location.hash.startsWith('#app/'));
 function controls() {
   const opened = !!current;
   deskModes(opened);
@@ -551,14 +553,15 @@ function controls() {
   $('#mode').setAttribute('aria-pressed',String(revision));
   $('#mode').title = t(revision ? 'agent' : 'revise');
   composerHint();
-  const busy = generating.has(current?.id) || (!opened && location.hash.startsWith('#app/'));
+  const busy = composerBusy();
   if(busy && dictation?.mic===$('#dictate'))cancelDictation();
   $('#dictate').disabled=busy;
   $('#create').disabled = busy || !!dictation || !goal.value.trim();
   $('#create').textContent = t(busy ? 'working' : 'send');
   $('#minimize').title=t('minimize');
   $('#minimize').setAttribute('aria-label',t('minimize'));
-  for (const node of document.querySelectorAll('#goal, #examples, #mode, #manage, #gallery-create, .starter')) node.disabled = busy;
+  for (const node of document.querySelectorAll('#goal, #examples, #mode, #gallery-create, .starter')) node.disabled = busy;
+  $('#manage').disabled = busy || generating.has(current?.id);
 }
 const flag = (id, key, value) => api('/api/apps/' + id + '/layout/' + key,'PUT',value);
 let gallerySequence = 0, building;
@@ -692,7 +695,8 @@ async function route() {
     current = previous;
   } else {
     closeView(id);
-    current = {...app,view:element('div','app-view'),draft:previous?.draft || '',context:{}};
+    current = {...app,view:element('div','app-view'),draft:previous?.draft || '',context:{},
+      revision:previous?.revision,outbox:previous?.outbox || {items:[]}};
     views.set(id,current);
     $('#canvas').append(current.view);
     records.set(id,new Map(Object.entries(stored)));
@@ -710,6 +714,7 @@ async function route() {
   renderGallery();
   rememberApp(id);
   if (hasConflicts(id)) conflictsDrawer();
+  else if (current.outbox.items.length) void sendNext();
   else if (pinHelpFor===id) {pinHelpFor=null; const target=current; await manage(); showPinHelp(target);}
 }
 function frameFor(app,preview=false) {
@@ -783,7 +788,7 @@ async function run(id,action) {
   generating.add(id);
   controls();
   try { await flush(id); return await action(); }
-  finally { generating.delete(id); controls(); }
+  finally { generating.delete(id); controls(); void sendNext(); }
 }
 function generate(data, edit) {
   const from = location.hash;
@@ -1012,12 +1017,13 @@ async function askDesk(prompt,restore,owner,retry) {
       if (owner===current) showProgress();
     }
   };
-  const visible = () => turn.isConnected && (!owner || (current===owner && owner.chat===turn));
+  const attached = () => owner ? views.get(owner.id)===owner && owner.chat===turn : turn.isConnected;
+  const visible = () => attached() && (!owner || current===owner);
   const poll = () => deskFetch(()=>api('/api/desk/' + encodeURIComponent(id)),visible);
   let body=retry;
   try {
     const device_status=restore ? undefined : await deskDeviceStatus();
-    if (owner && !visible()) return drop();
+    if (owner && !attached()) return drop();
     if (!restore) body={
       ...(owner ? {focus:{id:owner.id,version:owner.version},selection:contextFor(owner),parent_id:owner.chatParent}
         : {...consumeDeskModes(),parent_id:parent[parent.length-1]?.dataset.id}),
@@ -1027,7 +1033,7 @@ async function askDesk(prompt,restore,owner,retry) {
     body=null;
     turn.firstChild.textContent = row.prompt;
     async function settled(receipt) {
-      while (receipt.status === 'running' && turn.isConnected) {
+      while (receipt.status === 'running' && attached()) {
         if (receipt.children) liveChildren(pending,receipt.children);
         await new Promise(resolve => setTimeout(resolve,650));
         receipt = await poll();
@@ -1035,7 +1041,7 @@ async function askDesk(prompt,restore,owner,retry) {
       return receipt;
     }
     row = await settled(row);
-    if (!turn.isConnected) return;
+    if (!attached()) return;
     if (row.intent === 'confirm_tool' && row.status === 'done') {
       if(row.expires_at && Date.now()>=row.expires_at){pending.textContent=t('expired');return;}
       const choice = confirmTool(pending,row);
@@ -1048,7 +1054,7 @@ async function askDesk(prompt,restore,owner,retry) {
       row = await settled(await api('/api/desk/' + encodeURIComponent(id) + '/confirm','POST',confirmed));
       void taskSnapshot();
     }
-    if (!turn.isConnected) return;
+    if (!attached()) return;
     if (row.status !== 'done') {
       if (row.trace_id) turn.append(runDetail(row));
       pending.className='desk-error';
@@ -1106,7 +1112,7 @@ async function askDesk(prompt,restore,owner,retry) {
       pending.append(button(body ? tr('重试','Retry') : tr('查看进度','Check progress'),'quiet',() => {
         const text = turn.firstChild.textContent;
         drop();
-        void askDesk(text,id,owner,body);
+        void askDesk(text,id,owner,body).finally(sendNext);
       }));
     }
   }
@@ -1148,7 +1154,13 @@ function showProgress() {
     const app=current;
     reply.hidden=false;
     if (!reply.contains(app.chat)) {
-      reply.replaceChildren(button('×','quiet close',()=>{app.chat=null;reply.hidden=true;}),app.chat);
+      reply.replaceChildren(button('×','quiet close',()=>{
+        const cancel=app.chat.querySelector('.tool-confirm button:last-child');
+        if (cancel) return cancel.click();
+        app.chat=null;
+        reply.hidden=true;
+        void sendNext();
+      }),app.chat);
       reply.scrollTop=0;
     }
     return;
@@ -1158,7 +1170,8 @@ function showProgress() {
     ((row.action==='plan' && current.view.querySelector('.planner-travel')) ||
      (row.action==='watch' && current.view.querySelector('.planner-papers')) ||
      (current.spec.mode==='html' && current.spec.actions?.some(a=>a.id===row.action && a.steps.some(step=>step.op==='set_field'))));
-  reply.hidden = !live.length && (!row || rendered || current.dismissed===row.id);
+  const preview = row?.status==='done' && row.action && row.action===current.previewAction;
+  reply.hidden = !live.length && (!row || rendered || preview || current.dismissed===row.id);
   if (row && !document.hidden) localStorage.setItem(seenKey(id),row.id);
   if (reply.hidden) return;
   for (const task of live) {
@@ -1259,9 +1272,12 @@ async function flush(id) {
 async function ask(prompt,context,action,userChat=false) {
   const app=current;
   await flush(app.id);
-  if (app!==current) return;
+  if (app!==current) {
+    if (userChat) throw new Error(t('canceled'));
+    return;
+  }
   if (userChat) return askDesk(prompt,undefined,app);
-  app.chat=null;
+  if (!chatPending(app)) app.chat=null;
   const input={prompt,action,context:contextFor(app,context),request_id:requestId(),expected_version:app.version};
   const path='/api/apps/'+app.id+'/runs';
   let row;
@@ -1279,7 +1295,10 @@ function confirmAction(prompt,context) {
   if (!confirm(t('confirmAction') + '\n\n' + prompt)) throw new Error(t('canceled'));
   return ask(prompt,context);
 }
+const dailyPost = action => action?.steps.length===1 && action.steps[0].op==='daily_post';
+const siteDay = publisher => new Date().toLocaleDateString('en-CA',{timeZone:publisher.time_zone});
 function describe(action) {
+  if (dailyPost(action)) return tr('仅预览今日日记，不会发布。','Preview today’s diary only. This does not publish.');
   const labels = new Map();
   function collect(node) {
     if (node?.props?.label) labels.set(node.id,node.props.label);
@@ -1338,7 +1357,12 @@ async function runAction(name,context,fromFrame=false) {
     }
     app.lastAction=Date.now();
   }
-  return ask(action.label,context,name);
+  if (!dailyPost(action)) return ask(action.label,context,name);
+  app.previewAction=fromFrame ? name : null;
+  const day=app.publisher && siteDay(app.publisher);
+  const text=await ask(action.label,{},name);
+  if (text) app.diary={name,day,text};
+  return text;
 }
 function recordHash(text, radix = 36) {
   let hash = 2166136261;
@@ -1988,9 +2012,10 @@ function connectTools(app,port) {
       if (action==='feature' || action==='unresolved') {
         const control=featureControl(app.spec,controlId);
         const deferred=control?.hasAttribute('data-ulemi-feature');
-        if (!control || deferred!==(action==='feature') || generating.has(app.id)) return fail(t('canceled'));
+        if (!control || deferred!==(action==='feature')) return fail(t('canceled'));
         const build=async()=>{
-          if (!foreground() || generating.has(app.id)) return;
+          if (!foreground()) return;
+          if (appBusy(app)) throw new Error(t('working'));
           return generate({interaction:controlId,prompt:tr('补全当前应用的控件 ','Implement the current app control ')+controlId},app);
         };
         if (!deferred) {
@@ -2000,6 +2025,15 @@ function connectTools(app,port) {
         }
         const result=await build();
         if (foreground()) port.postMessage({id,result});
+        return;
+      }
+      if (action==='schedule') {
+        if (app.confirmingPost) return fail(t('working'));
+        app.confirmingPost=true;
+        try {
+          const result=await schedulePost(app,name,foreground);
+          if (foreground()) port.postMessage({id,result});
+        } finally { app.confirmingPost=false; }
         return;
       }
       if (action==='request') {
@@ -2024,7 +2058,7 @@ function connectTools(app,port) {
       port.postMessage({id,result:true});
     } catch(error) {
       if (action==='feature' && foreground()) notice(error.status===409 ? t('changed') : tr('暂时无法补全，点原控件可重试。','Could not finish this feature. Tap the control to retry.'),true);
-      fail(error.status===409?t('changed'):t('requestFailed'));
+      fail(error.status===409?t('changed'):error.message===t('canceled')?t('canceled'):t('requestFailed'));
     }
   };
 }
@@ -2168,11 +2202,51 @@ async function versionsDrawer() {
   }
 }
 const intervals = {60000:'minute',3600000:'hour',86400000:'day',604800000:'week'};
+async function schedulePost(app,name,foreground) {
+  const action=app.spec.actions?.find(a=>a.id===name);
+  const {publisher,version}=app;
+  if (!dailyPost(action) || !publisher) throw new Error(t('unknown'));
+  const {author,url,time_zone}=publisher;
+  const path='/api/apps/'+app.id+'/schedules';
+  const status=row=>{
+    const state=row.enabled ? tr('已开启每日发布','Daily publishing enabled') : t('paused');
+    const last=row.last_status ? ' '+t('last')+' '+(row.last_status==='done'?tr('已完成','Completed'):t(row.last_status)) : '';
+    return state+last+(row.next_at?' '+t('next')+' '+new Date(row.next_at).toLocaleString(locale,{timeZone:time_zone})+' '+time_zone:'');
+  };
+  const modal=$('#drawer');
+  const active=()=>foreground() && app.version===version;
+  const saved=(await api(path)).find(row=>!row.stale && row.action===name && row.expected_version===version);
+  if (saved) return status(saved);
+  if (!active() || modal.open) throw new Error(t('canceled'));
+  const day=siteDay(publisher);
+  app.previewAction=name;
+  const preview=app.diary?.name===name && app.diary.day===day ? app.diary.text : await ask(action.label,{},name);
+  if (!preview || !active() || modal.open) throw new Error(t('canceled'));
+  const body=titled(tr('确认公开发布','Confirm public publishing'));
+  body.append(element('strong','',author),element('p','',url),
+    element('p','',t('day')+' '+action.steps[0].at+' '+time_zone),
+    element('p','desk-answer',preview));
+  const approved=await new Promise(resolve=>{
+    let yes=false;
+    const timer=setTimeout(()=>modal.close(),90000);
+    modal.addEventListener('close',()=>{clearTimeout(timer);resolve(yes);},{once:true});
+    body.append(button(tr('发布今天这篇并开启每日发布','Publish today’s post and enable daily publishing'),'primary',event=>{
+      if (!event.isTrusted || !modal.open) return;
+      yes=true;
+      modal.close();
+    }));
+  });
+  if (!approved || !active() || day!==siteDay(publisher)) throw new Error(t('canceled'));
+  const row=await api(path,'POST',{request_id:requestId(),action:name,expected_version:version,
+    confirmed:true,interval_ms:86400000,first_at:Date.now(),time_zone,publication:publisher});
+  void taskSnapshot();
+  return status(row);
+}
 async function schedulesDrawer() {
   const app=current, body=drawer('schedules'), path='/api/apps/'+app.id+'/schedules';
   const schedules=await api(path);
   if (drawerMode!=='schedules' || app!==current) return;
-  const options=(app.spec.actions||[]).filter(a=>a.steps[0].op!=='selected');
+  const options=(app.spec.actions||[]).filter(a=>a.steps[0].op!=='selected' && !dailyPost(a));
   for (const schedule of schedules) {
     const row=element('article','receipt');
     const url=path+'/'+schedule.id;
@@ -2193,7 +2267,11 @@ async function schedulesDrawer() {
     row.append(actions);
     body.append(row);
   }
-  if (!options.length) return body.append(element('p','',t('noActions')));
+  if (!options.length) {
+    if (!schedules.length) body.append(element('p','',app.spec.actions?.some(dailyPost)
+      ? tr('在应用内预览并确认公开发布。','Preview and approve public publishing in the app.') : t('noActions')));
+    return;
+  }
   const form=element('form','schedule-form');
   const name=element('select'), interval=element('select'), start=element('input');
   const controls=[[name,'action'],[interval,'frequency'],[start,'first']];
@@ -2267,21 +2345,59 @@ async function manage() {
 }
 wireMic($('#dictate'),goal);
 $('#drawer').addEventListener('close',()=>{if(dictation?.mic.closest('dialog'))cancelDictation();});
+// The outbox belongs to an open app, not a specific revision. Resolve the
+// target and version only when each message reaches the front of the queue.
+const chatPending = app => app.chat?.querySelector('.desk-pending,.tool-confirm,.desk-error');
+const appBusy = app => generating.has(app.id) || app.outbox.busy || chatPending(app);
+async function sendNext() {
+  const app=current;
+  if (!app?.outbox.items.length || location.hash!=='#app/'+app.id || appBusy(app)) return;
+  const box=app.outbox;
+  const item=box.items.shift();
+  box.busy=true;
+  composerHint();
+  try {
+    if (item.revision) await generate({prompt:item.prompt},app);
+    else await personalMessage(item.prompt);
+  } catch (error) {
+    const owner=views.get(app.id);
+    if (owner?.outbox!==box) return;
+    if (owner===current && item.revision) notice('');
+    const pending=addTurn(requestId(),item.prompt,owner).lastChild;
+    pending.className='desk-error';
+    pending.textContent=error.message;
+    pending.append(button(tr('重试','Retry'),'quiet',()=>{
+      owner.chat=null;
+      showProgress();
+      box.items.unshift(item);
+      void sendNext();
+    }));
+  } finally {
+    box.busy=false;
+    void sendNext();
+  }
+}
 $('#composer').addEventListener('submit',safe(async event => {
   event.preventDefault();
   const prompt = goal.value.trim();
-  if (dictation || generating.has(current?.id) || !prompt || (!current && location.hash.startsWith('#app/'))) return;
-  const owner=current;
-  const request = current && revision ? generate({prompt},current) : personalMessage(prompt);
+  if (dictation || composerBusy() || !prompt) return;
+  if (current) {
+    current.outbox.items.push({prompt,revision});
+    goal.value='';
+    goal.oninput();
+    composerHint();
+    return sendNext();
+  }
+  const request = personalMessage(prompt);
   goal.value='';
   goal.oninput();
   try { await request; } catch(e) {
-    if (owner===current && !goal.value) {goal.value=prompt; goal.oninput();}
-    if (owner===current) throw e;
+    if (!current && !goal.value) {goal.value=prompt; goal.oninput();}
+    if (!current) throw e;
   }
 }));
 goal.oninput = () => {
-  $('#create').disabled = !!dictation || generating.has(current?.id) || !goal.value.trim();
+  $('#create').disabled = !!dictation || composerBusy() || !goal.value.trim();
   goal.style.height = 'auto';
   goal.style.height = goal.scrollHeight + 'px';
 };

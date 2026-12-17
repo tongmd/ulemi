@@ -352,6 +352,18 @@ impl State {
     pub fn provider_storage(mut self, path: PathBuf) -> Result<Self, &'static str> {
         let providers = Arc::get_mut(&mut self.providers).ok_or("Workspace already started")?;
         let memory_path = path.with_extension("agent").join("MEMORY.md");
+        // Provisioning is local to this workspace. No model or HTTP request can change the destination.
+        let config = path.with_extension("publisher.json");
+        if config.try_exists().map_err(|_| "Publisher unavailable")? {
+            let site: publisher::Publisher = serde_json::from_slice(
+                &std::fs::read(config).map_err(|_| "Could not read publisher")?,
+            )
+            .map_err(|_| "Invalid publisher")?;
+            if !site.valid() {
+                return Err("Invalid publisher");
+            }
+            self.publisher = Some(Arc::new(site));
+        }
         providers.secret = Some(path);
         if let Some(saved) = self.store.snapshot().get(Table::Preferences, STORAGE) {
             let model = providers

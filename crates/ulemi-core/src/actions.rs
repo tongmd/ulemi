@@ -53,6 +53,9 @@ pub struct Action {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Step {
+    DailyPost {
+        at: String,
+    },
     Input {
         field: String,
     },
@@ -103,6 +106,7 @@ pub enum Step {
 impl Step {
     pub fn name(&self) -> &'static str {
         match self {
+            Self::DailyPost { .. } => "daily_post",
             Self::Input { .. } => "input",
             Self::Inputs { .. } => "inputs",
             Self::SearchPapers { .. } => "search_papers",
@@ -195,6 +199,7 @@ pub(super) fn validate(
                 step,
                 Input { .. }
                     | Inputs { .. }
+                    | DailyPost { .. }
                     | SearchPapers { .. }
                     | Checked { .. }
                     | Unchecked { .. }
@@ -224,6 +229,18 @@ pub(super) fn validate(
                 return Err(format!("{} requires {name} in agent.tools", action.id));
             }
             let valid = match step {
+                DailyPost { at } => {
+                    root.is_none()
+                        && action.steps.len() == 1
+                        && at.len() == 5
+                        && at.split_once(':').is_some_and(|(h, m)| {
+                            h.len() == 2
+                                && m.len() == 2
+                                && h.bytes().chain(m.bytes()).all(|c| c.is_ascii_digit())
+                                && h < "24"
+                                && m < "60"
+                        })
+                }
                 Input { field } | SetField { field } => {
                     identifier(field)
                         && root.is_none_or(|node| matches!(find(node, field), Some(Kind::Input)))

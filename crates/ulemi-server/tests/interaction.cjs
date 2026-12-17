@@ -120,8 +120,9 @@ test('only a trusted feature tap builds a checked, reusable revision', {timeout:
   await page.locator('#notice button').waitFor();
   assert.equal(calls,before+1);
   assert.equal(requests.length,1);
-  answer={edits:[{find:'id="sort" data-ulemi-feature',replace:`id="sort" onchange="document.getElementById('sorted').textContent=this.value==='b'?'3 2 1':'1 2 3'"`}],
+  const sort={edits:[{find:'id="sort" data-ulemi-feature',replace:`id="sort" onchange="document.getElementById('sorted').textContent=this.value==='b'?'3 2 1':'1 2 3'"`}],
     check:[['select','sort','b'],['see','sorted','3 2 1']]};
+  answer=sort;
   const select=frame.locator('#sort');
   // Selecting through the real browser keyboard is trusted; assigning
   // a value and dispatching a JS event must never start a build.
@@ -155,7 +156,50 @@ test('only a trusted feature tap builds a checked, reusable revision', {timeout:
   assert.equal(await frame.locator('#sorted').innerText(),'3 2 1');
   const restore=await page.request.post(path+'/rollback',{data:{request_id:'branch',expected_version:4,version:2}});
   assert.equal(restore.status(),200,await restore.text());
-  const next=await submit(path+'/revise',{request_id:'reverse-again',expected_version:5,prompt:'再增加反转'});
-  assert.equal(next.status,'done',next.error);
+  // Send three turns before the first reply. Chat must wait for the latest
+  // version and the final edit must wait for a real confirmation decision.
+  await page.reload();
+  const mode=page.locator('#mode'), goal=page.locator('#goal');
+  async function send(value) {
+    await mode.tap();
+    await goal.fill(value);
+    await page.locator('#create').tap();
+  }
+  let release, chat;
+  const gate=new Promise(resolve=>{release=resolve;});
+  await page.route('**'+path+'/revise',async route=>{await gate; await route.continue();},{times:1});
+  await page.route('**/api/desk',route=>{
+    if (route.request().method()!=='POST') return route.continue();
+    chat=route.request().postDataJSON();
+    return route.fulfill({json:{status:'done',intent:'confirm_tool',prompt:chat.prompt,name:'calendar_create_event',account:'test',args:{}}});
+  });
+  await page.route('**/api/desk/*/confirm',route=>route.fulfill({json:{status:'done',intent:'answered',answer:'取消'}}));
+  await send('再增加反转');
+  await send('提醒我复查');
+  await send('加回排序');
+  await goal.fill('草稿');
+  assert.equal(chat,undefined);
+  await page.goto('/#apps');
+  await mode.waitFor({state:'hidden'});
+  release();
+  await page.waitForFunction(id=>!generating.has(id),created.app_id);
+  assert.equal(chat,undefined);
   assert.deepEqual(branch(),[[1,['add']],[2,['summary']],[5,2]]);
+  await page.goto('/#app/'+created.app_id);
+  const decline=page.locator('#reply .tool-confirm button:last-child');
+  await decline.waitFor();
+  assert.equal(chat.prompt,'提醒我复查');
+  assert.deepEqual(chat.focus,{id:created.app_id,version:6});
+  assert.equal(requests.at(-1).expected_version,5);
+  answer=sort;
+  await page.route('**'+path+'/revise',route=>route.fulfill({status:400,json:{error:'重试'}}),{times:1});
+  await decline.tap();
+  await page.locator('#reply .desk-error button').tap();
+  await frame.locator('#sort:not([data-ulemi-feature])').waitFor();
+  assert.deepEqual(requests.slice(-2).map(r=>[r.prompt,r.expected_version]),[['加回排序',6],['加回排序',6]]);
+  assert.equal(await mode.getAttribute('aria-pressed'),'true');
+  assert.equal(await goal.inputValue(),'草稿');
+  await frame.locator('#add').tap();
+  await frame.locator('#idle').tap();
+  assert.equal(await frame.locator('#count').innerText(),'-1');
 });

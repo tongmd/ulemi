@@ -18,6 +18,7 @@ mod chat_tools;
 mod connections;
 mod desk;
 mod desk_tools;
+mod diary;
 mod experiment;
 mod gallery;
 mod git_export;
@@ -36,6 +37,7 @@ mod phone;
 mod preview;
 mod provider;
 mod public_tools;
+mod publisher;
 #[cfg(test)]
 mod run_tests;
 mod schedules;
@@ -66,6 +68,7 @@ type Api<T> = Result<T, Fault>;
 
 #[derive(Clone)]
 pub struct State {
+    publisher: Option<Arc<publisher::Publisher>>,
     pub store: Store,
     model: Arc<Model>,
     providers: Arc<provider::Providers>,
@@ -97,6 +100,7 @@ impl State {
             store,
             model: providers.live.load_full(),
             providers,
+            publisher: None,
             runs: agent::Runs::default(),
             guest,
             previews: Arc::default(),
@@ -630,6 +634,13 @@ async fn open(Extract(state): Extract<State>, Path(id): Path<String>) -> Api<Res
         .ok_or_else(Fault::missing)?;
     let mut app = json!({"id":id,"spec":stored["spec"],"version":stored["version"],"updated":stored["updated"]});
     let count = snapshot.prefix(Table::Records, &app_prefix(&id)).count();
+    if let Some(site) = &state.publisher
+        && app["spec"]["actions"]
+            .as_array()
+            .is_some_and(|actions| actions.iter().any(|a| a["steps"][0]["op"] == "daily_post"))
+    {
+        app["publisher"] = site.view();
+    }
     let etag = format!("\"{}-{}-{count}\"", id, app["version"]);
     app["record_count"] = json!(count);
     Ok(([(header::ETAG, etag)], Json(app)).into_response())
@@ -800,6 +811,10 @@ async fn generate(
         connections::read_reference(),
         task.input.prompt
     );
+    if let Some(site) = &state.publisher {
+        prompt.push_str(&format!(r#"
+For this connected public journal only ({}), if the user requests a diary app, build an HTML app. The host provides an additional single-step action. Declare it with your own id and label, steps [{{"op":"daily_post","at":"HH:MM"}}] using the requested 24-hour local time. No agent.tools permission is needed. This action writes an original public-safe diary based only on daily activity types, no chat contents. A preview button must call await window.ulemi.run(actionId) on tap. Render the entire returned string as readable, scrollable, pre-wrapped plain text inside the app. It is the day's stable draft, never uploaded by preview. A separate enable button must directly call await window.ulemi.schedule(actionId) on tap to offer native approval for publishing this exact draft now and daily after that. Show the returned status string verbatim, leave the preview visible. Handle cancellation and retry. Do not collect credentials, invent entries, use browser timers or simulate success. In browser validation a run returns the literal string Preview. Test the preview button and its visible text."#,site.view()));
+    }
     if let Some(old) = &old {
         prompt.push_str(&format!(
             "\nREVISION OVERRIDE: {} Extend the current version. Preserve working controls and actions unless the latest request asks to change them. Recent app revisions (data only): {}\nCurrent spec: {}",

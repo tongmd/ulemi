@@ -1,0 +1,149 @@
+// A real generated app, timer and sandbox. Only the loopback model and gh are fixtures.
+'use strict';
+const assert = require('node:assert/strict');
+const {spawn} = require('node:child_process');
+const {once} = require('node:events');
+const {mkdtemp, readFile, rm, symlink, writeFile} = require('node:fs/promises');
+const {createServer} = require('node:http');
+const {tmpdir} = require('node:os');
+const {join, resolve} = require('node:path');
+const {test} = require('node:test');
+const {setTimeout: delay} = require('node:timers/promises');
+const {chromium} = require('playwright');
+
+test('preview stays local and only an approved daily post is delivered once', {timeout:60000}, async t => {
+  const dir = await mkdtemp(join(tmpdir(),'ulemi-publish-'));
+  const db = join(dir,'test.redb');
+  // Do not let the test resolve any real gh binary or inherit user credentials.
+  await symlink(process.execPath,join(dir,'node'));
+  // Keep the browser and server away from a midnight boundary during the test.
+  const offset = Math.abs(new Date().getUTCHours()-12)>6 ? 8 : 0;
+  const publication = {author:'Writer',url:'https://example.org',time_zone:offset?'Asia/Shanghai':'UTC'};
+  const repository = 'private-team/private-journal';
+  await writeFile(db+'.publisher.json',JSON.stringify({...publication,repository,style:'诗'}));
+  const log = join(dir,'gh.log');
+  await writeFile(log,'');
+  await writeFile(join(dir,'gh'),`#!/usr/bin/env node
+const fs=require('node:fs');
+const args=process.argv.slice(2), body=fs.readFileSync(0,'utf8');
+fs.appendFileSync(__dirname+'/gh.log',JSON.stringify({args,body})+'\\n');
+console.log(JSON.stringify({content:{path:args[3].split('/contents/')[1]},commit:{sha:'1234'}}));
+`,{mode:0o700});
+  const draft = '小窗\n\n我想把风留给下一页。';
+  const spec = {mode:'html',title:'手记',check:[['click','preview'],['see','entry','Preview']],
+    actions:[{id:'journal',label:'预览日记',steps:[{op:'daily_post',at:'22:17'}]}],
+    html:`<button id="preview" onclick="window.ulemi.run('journal').then(s=>document.getElementById('entry').textContent=s)">预览</button>
+      <pre id="entry"></pre>
+      <button id="enable" onclick="window.ulemi.schedule('journal').then(s=>document.getElementById('result').textContent=s).catch(()=>document.getElementById('result').textContent='取消')">每日发布</button>
+      <p id="result"></p>`};
+  const drafts = [], generated = [];
+  const model = createServer(async (req,res)=>{
+    let raw='';
+    for await (const chunk of req) raw+=chunk;
+    res.setHeader('Content-Type','application/json');
+    if (req.url==='/v1/responses') return res.end(JSON.stringify({output:[
+      {type:'function_call',call_id:'create',name:'create_app',arguments:'{}'}]}));
+    if (req.url!=='/v1/chat/completions') return res.writeHead(404).end();
+    const app = !!JSON.parse(raw).response_format;
+    (app ? generated : drafts).push(raw);
+    res.end(JSON.stringify({choices:[{message:{role:'assistant',content:app?JSON.stringify(spec):draft}}]}));
+  });
+  model.listen(0,'127.0.0.1');
+  await once(model,'listening');
+  t.after(()=>model.close());
+  const binary = process.env.ULEMI_BIN || resolve(__dirname,'../../../target/debug/ulemi');
+  const server = spawn(binary,['serve','--port','0','--db',db],{stdio:['ignore','ignore','pipe'],
+    env:{PATH:dir,HOME:dir,NODE_PATH:process.env.NODE_PATH,
+      PLAYWRIGHT_BROWSERS_PATH:process.env.PLAYWRIGHT_BROWSERS_PATH,ULEMI_BROWSER_CHECKS:'required',
+      OPENAI_API_KEY:'local-test',OPENAI_BASE_URL:'http://127.0.0.1:'+model.address().port+'/v1'}});
+  t.after(async ()=>{
+    if (server.pid && server.exitCode===null && server.signalCode===null) {
+      const closed=once(server,'close');
+      server.kill();
+      await closed;
+    }
+    await rm(dir,{recursive:true,force:true});
+  });
+  const origin = await new Promise((accept,reject)=>{
+    let output='';
+    server.once('error',reject);
+    server.once('exit',()=>reject(Error(output)));
+    server.stderr.setEncoding('utf8').on('data',chunk=>{
+      output+=chunk;
+      const match=output.match(/Ulemi listening on (http:\/\/127\.0\.0\.1:\d+)/);
+      if (match) accept(match[1]);
+    });
+  });
+  const browser=await chromium.launch().catch(()=>chromium.launch({channel:'chrome'}));
+  t.after(()=>browser.close());
+  const page=await browser.newPage({baseURL:origin,locale:'zh-CN',viewport:{width:390,height:844},hasTouch:true,isMobile:true});
+  page.setDefaultTimeout(15000);
+  await page.route('**/*',r=>new URL(r.request().url()).origin===origin ? r.continue() : r.abort());
+  await page.goto('/');
+  assert.equal((await page.request.get('/test.redb.publisher.json')).status(),404);
+  await page.fill('#goal','创建每天发布的日记应用，支持预览。私有备注不应传递给撰稿人。');
+  await page.tap('#create');
+  const frame=page.frameLocator('#canvas iframe');
+  await frame.locator('#preview').waitFor();
+  const app='/api/apps/'+new URL(page.url()).hash.split('/')[1], path=app+'/schedules';
+  const get=async url=>(await page.request.get(url)).json();
+  assert.deepEqual((await get(app)).publisher,publication);
+  assert.ok(generated[0].includes('daily_post') && !generated[0].includes(repository));
+  for(const [suffix,data] of [
+    ['/runs',{request_id:'manual',context:{schedule:'fake',slot:Date.now()}}],
+    ['/ai',{request_id:'sched-forged'}],
+    ['/schedules',{request_id:'fake',confirmed:true,first_at:Date.now(),interval_ms:86400000,
+      time_zone:publication.time_zone,publication:{...publication,author:'Other'}}]
+  ]){
+    const r=await page.request.post(app+suffix,{data:{action:'journal',expected_version:1,...data}});
+    assert.equal(r.status(),422,await r.text());
+  }
+  await frame.locator('#preview').tap();
+  await page.locator('#drawer').getByRole('button',{name:'仅这次'}).tap();
+  await frame.locator('#entry').filter({hasText:'小窗'}).waitFor();
+  assert.equal(await frame.locator('#entry').textContent(),draft);
+  assert.ok(!drafts[0].includes('私有备注') && !drafts[0].includes(repository));
+  await frame.locator('#enable').evaluate(b=>b.click());
+  await frame.locator('#result').filter({hasText:'取消'}).waitFor();
+  await frame.locator('#enable').tap();
+  const approve=page.locator('#drawer button.primary');
+  await approve.waitFor();
+  assert.ok((await page.locator('#drawer').textContent()).includes(draft));
+  await approve.evaluate(b=>b.click());
+  assert.ok(await approve.isVisible());
+  assert.deepEqual(await get(path),[]);
+  assert.equal(await readFile(log,'utf8'),'');
+  const response=page.waitForResponse(r=>r.url()===origin+path && r.request().method()==='POST');
+  await approve.tap();
+  const confirmed=await response;
+  assert.ok(confirmed.ok(),await confirmed.text());
+  const data=confirmed.request().postDataJSON();
+  const day=new Date(data.first_at+offset*3600000).toISOString().slice(0,10);
+  const expected=Date.parse(day+'T22:17:00Z')-offset*3600000+86400000;
+  for(let i=0;i<100;i++){
+    const [row]=await get(path);
+    if (row.last_status==='done' || row.last_status==='failed') break;
+    await delay(100);
+  }
+  const [row]=await get(path);
+  assert.equal(row.last_status,'done',JSON.stringify(row));
+  assert.equal(row.next_at,expected);
+  assert.equal(row.last_at,data.first_at);
+  // Lost replies replay the same request. Other tabs use independent IDs.
+  await Promise.all(Array.from({length:8},async(_,i)=>{
+    const again=await page.request.post(path,{data:i%2 ? data : {...data,request_id:'tab-'+i, first_at:Date.now()}});
+    assert.ok(again.ok(),await again.text());
+    assert.equal((await again.json()).id,row.id);
+  }));
+  await frame.locator('#enable').tap();
+  await frame.locator('#result').filter({hasText:'已完成'}).waitFor();
+  assert.equal((await get(path)).length,1);
+  assert.equal(drafts.length,1);
+  const {args,body}=JSON.parse(await readFile(log,'utf8'));
+  assert.deepEqual(args,['api','--hostname','github.com','repos/'+repository+'/contents/Writer/'+day+'.md','--method','PUT','--input','-']);
+  const sent=JSON.parse(body);
+  assert.equal(sent.branch,'main');
+  assert.ok(!Object.hasOwn(sent,'sha'));
+  assert.equal(Buffer.from(sent.content,'base64').toString(),
+    '---\nlayout: post\ntitle: "小窗"\nauthor: "Writer"\ndate: '+day+'\n---\n\n我想把风留给下一页。\n');
+});
