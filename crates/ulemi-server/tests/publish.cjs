@@ -95,6 +95,10 @@ console.log(JSON.stringify({content:{path:args[3].split('/contents/')[1]},commit
   assert.equal(generated.length,2);
   assert.deepEqual((await get(app)).publisher,publication);
   assert.ok(generated[0].includes('daily_post') && !generated[0].includes(repository));
+  const status=()=>frame.locator('#preview').evaluate(el=>el.ownerDocument.defaultView.ulemi.scheduleStatus('journal'));
+  assert.equal(await status(),null);
+  assert.equal(drafts.length,0);
+  assert.deepEqual(await get(path),[]);
   for(const [suffix,data] of [
     ['/runs',{request_id:'manual',context:{schedule:'fake',slot:Date.now()}}],
     ['/ai',{request_id:'sched-forged'}],
@@ -105,6 +109,7 @@ console.log(JSON.stringify({content:{path:args[3].split('/contents/')[1]},commit
     assert.equal(r.status(),422,await r.text());
   }
   await frame.locator('#preview').tap();
+  assert.equal(await page.locator('#drawer h3').innerText(),'预览今日日记');
   await page.locator('#drawer').getByRole('button',{name:'仅这次'}).tap();
   await frame.locator('#entry').filter({hasText:'小窗'}).waitFor();
   assert.equal(await frame.locator('#entry').textContent(),draft);
@@ -136,6 +141,10 @@ console.log(JSON.stringify({content:{path:args[3].split('/contents/')[1]},commit
   assert.equal(row.next_at,expected);
   assert.equal(row.last_at,data.first_at);
   await frame.locator('#result').filter({hasText:'已完成'}).waitFor();
+  await page.reload();
+  await frame.locator('#preview').waitFor();
+  assert.match(await status(),/已开启每日发布.*已完成/);
+  assert.ok(await page.locator('#reply').isHidden());
   // Lost replies replay the same request. Other tabs use independent IDs.
   await Promise.all(Array.from({length:8},async(_,i)=>{
     const again=await page.request.post(path,{data:i%2 ? data : {...data,request_id:'tab-'+i, first_at:Date.now()}});
@@ -145,6 +154,38 @@ console.log(JSON.stringify({content:{path:args[3].split('/contents/')[1]},commit
   await frame.locator('#enable').tap();
   await frame.locator('#result').filter({hasText:'已完成'}).waitFor();
   assert.equal((await get(path)).length,1);
+
+  async function edit(expected_version,patch){
+    const result=await page.request.post(app+'/revise',{data:{request_id:'edit-'+expected_version,expected_version,patch}});
+    assert.equal(result.status(),202,await result.text());
+    const {job_id}=await result.json();
+    for(;;){
+      const job=await get('/api/jobs/'+job_id);
+      if (!['queued','running'].includes(job.status)) return assert.equal(job.status,'done',job.error);
+      await delay(100);
+    }
+  }
+  async function restore(expected_version){
+    const result=await page.request.post(app+'/rollback',{data:{request_id:'restore-'+expected_version,expected_version,version:1}});
+    assert.equal(result.status(),200,await result.text());
+  }
+  // A display change must retain this same timer and its original delivery.
+  await edit(1,[{op:'replace',path:'/html',value:spec.html.replace('每日发布','每日刊登')},
+    {op:'replace',path:'/actions/0/label',value:'查看手记'}]);
+  const duplicate=await page.request.post(path,{data:{...data,request_id:'another-tab',expected_version:2,first_at:Date.now()}});
+  assert.ok(duplicate.ok(),await duplicate.text());
+  assert.deepEqual(await get(path),[{...row,expected_version:2,prompt:'查看手记'}]);
+  const toggle=enabled=>page.request.put(path+'/'+row.id,{data:{enabled}});
+  assert.equal((await toggle(false)).status(),200);
+  await restore(2);
+  assert.deepEqual(await get(path),[{...row,expected_version:3,enabled:false,next_at:null}]);
+  assert.equal((await toggle(true)).status(),200);
+  // Changed time invalidates consent. Restoring the old clock cannot revive it.
+  await edit(3,[{op:'replace',path:'/actions/0/steps/0/at',value:'19:00'}]);
+  assert.equal((await get(path))[0].stale,true);
+  await restore(4);
+  assert.deepEqual(await get(path),[{...row,expected_version:3,stale:true,enabled:false,next_at:null}]);
+  assert.equal((await toggle(true)).status(),409);
   assert.equal(drafts.length,1);
   const {args,body}=JSON.parse(await readFile(log,'utf8'));
   assert.deepEqual(args,['api','--hostname','github.com','repos/'+repository+'/contents/Writer/'+day+'.md','--method','PUT','--input','-']);

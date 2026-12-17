@@ -1190,7 +1190,8 @@ function showProgress() {
     ((row.action==='plan' && current.view.querySelector('.planner-travel')) ||
      (row.action==='watch' && current.view.querySelector('.planner-papers')) ||
      (current.spec.mode==='html' && current.spec.actions?.some(a=>a.id===row.action && a.steps.some(step=>step.op==='set_field'))));
-  const preview = row?.status==='done' && row.action && row.action===current.previewAction;
+  const preview = row?.status==='done' && row.action && (row.action===current.previewAction ||
+    (current.previewAction===undefined && current.spec.actions?.some(a=>a.id===row.action && dailyPost(a))));
   reply.hidden = !live.length && (!row || rendered || preview || current.dismissed===row.id);
   if (row && !document.hidden) localStorage.setItem(seenKey(id),row.id);
   if (reply.hidden) return;
@@ -1317,6 +1318,9 @@ function confirmAction(prompt,context) {
 }
 const dailyPost = action => action?.steps.length===1 && action.steps[0].op==='daily_post';
 const siteDay = publisher => new Date().toLocaleDateString('en-CA',{timeZone:publisher.time_zone});
+function actionLabel(action){
+  return dailyPost(action) ? tr('预览今日日记','Preview today’s diary') : action.label;
+}
 function describe(action) {
   if (dailyPost(action)) return tr('仅预览今日日记，不会发布。','Preview today’s diary only. This does not publish.');
   const labels = new Map();
@@ -1353,12 +1357,12 @@ async function runAction(name,context,fromFrame=false) {
     if(!active || !actionAllowed(app,action)){
       const canceled=()=>new Error(t('canceled'));
       if(!phoneSpace){
-        if(!confirm(action.label+'\n\n'+describe(action)))throw canceled();
+        if(!confirm(actionLabel(action)+'\n\n'+describe(action)))throw canceled();
       }else{
         const modal=$('#drawer');
         if(modal.open)throw canceled();
         const body=titled('permissionScope');
-        body.append(element('h3','',action.label),element('p','',describe(action)),
+        body.append(element('h3','',actionLabel(action)),element('p','',describe(action)),
           element('p','',tr('仅限当前版本的这项操作，可在应用管理中撤销。','Only this action in this version. Revoke it in Manage.')));
         const choice=await new Promise(resolve=>{
           let answer;
@@ -1380,7 +1384,7 @@ async function runAction(name,context,fromFrame=false) {
   if (!dailyPost(action)) return ask(action.label,context,name);
   app.previewAction=fromFrame ? name : null;
   const day=app.publisher && siteDay(app.publisher);
-  const text=await ask(action.label,{},name);
+  const text=await ask(actionLabel(action),{},name);
   if (text) app.diary={name,day,text};
   return text;
 }
@@ -1997,16 +2001,26 @@ async function openDriveFile(app,file,start=1) {
 
 // Parse the immutable source in an inert template. Live DOM, form data and
 // document contents cannot supply a feature prompt or grant a permission.
-function featureControl(spec,id) {
+function featureSource(spec,id) {
   if (typeof id!=='string' || !/^[a-zA-Z][\w.-]{0,95}$/.test(id) || spec.mode!=='html') return;
   const template=element('template');
   template.innerHTML=spec.html;
   const matches=template.content.querySelectorAll('[id="'+id+'"]');
-  if (matches.length===1 && matches[0].matches('button,[role=button],select,input[type=range],input[type=checkbox],[draggable=true]')) return matches[0];
+  if (matches.length) {
+    if (matches.length===1 && matches[0].matches('button,[role=button],select,input[type=range],input[type=checkbox],[draggable=true]')) return {control:matches[0]};
+    return;
+  }
+  // Dynamic controls may only offer a repair for a literal ID in the original
+  // script or template. Runtime labels, values and computed IDs stay local.
+  for (const block of template.content.querySelectorAll('script,template')) {
+    const code=block.tagName==='SCRIPT'?block.textContent:block.innerHTML;
+    const declarations=code.matchAll(/(?:\bid\s*[=:]|\.setAttribute\(\s*['"]id['"]\s*,)\s*(['"`])([a-zA-Z][\w.-]{0,95})\1/g);
+    for (const match of declarations) if (match[2]===id) return {dynamic:true};
+  }
 }
 function localHandler(app,next,id) {
   if (next.version!==app.version+1) return;
-  const before=featureControl(app.spec,id),after=featureControl(next.spec,id);
+  const before=featureSource(app.spec,id)?.control,after=featureSource(next.spec,id)?.control;
   const attr=before?.matches('select,input')?'onchange':'onclick';
   const handler=after?.getAttribute(attr);
   if (!handler || !before?.hasAttribute('data-ulemi-feature') || after.hasAttribute('data-ulemi-feature')) return;
@@ -2030,20 +2044,27 @@ function connectTools(app,port) {
     if (!foreground()) return fail(t('canceled'));
     try {
       if (action==='feature' || action==='unresolved') {
-        const control=featureControl(app.spec,controlId);
-        const deferred=control?.hasAttribute('data-ulemi-feature');
-        if (!control || deferred!==(action==='feature')) return fail(t('canceled'));
+        const source=featureSource(app.spec,controlId);
+        const deferred=source?.control?.hasAttribute('data-ulemi-feature');
+        if (!source || (!source.dynamic && deferred!==(action==='feature'))) return fail(t('canceled'));
+        const version=app.version;
         const build=async()=>{
-          if (!foreground()) return;
+          if (!foreground() || app.version!==version) return;
           if (appBusy(app)) throw new Error(t('working'));
           return generate({interaction:controlId,prompt:tr('补全当前应用的控件 ','Implement the current app control ')+controlId},app);
         };
         if (!deferred) {
           notice(tr('操作没有可见结果','No visible result'),true);
           $('#notice').append(button(tr('补全功能','Add feature'),'quiet',safe(build)));
+          if (action==='feature') port.postMessage({id,result:null});
           return;
         }
         const result=await build();
+        if (foreground()) port.postMessage({id,result});
+        return;
+      }
+      if (action==='scheduleStatus') {
+        const result=await postStatus(app,name);
         if (foreground()) port.postMessage({id,result});
         return;
       }
@@ -2222,25 +2243,32 @@ async function versionsDrawer() {
   }
 }
 const intervals = {60000:'minute',3600000:'hour',86400000:'day',604800000:'week'};
-async function schedulePost(app,name,foreground) {
+function publicationStatus(row,timeZone) {
+  const state=row.enabled ? tr('已开启每日发布','Daily publishing enabled') : t('paused');
+  const last=row.last_status ? ' '+t('last')+' '+(row.last_status==='done'?tr('已完成','Completed'):t(row.last_status)) : '';
+  return state+last+(row.enabled&&row.next_at?' '+t('next')+' '+new Date(row.next_at).toLocaleString(locale,{timeZone})+' '+timeZone:'');
+}
+async function postStatus(app,name) {
   const action=app.spec.actions?.find(a=>a.id===name);
-  const {publisher,version}=app;
-  if (!dailyPost(action) || !publisher) throw new Error(t('unknown'));
+  if (!dailyPost(action) || !app.publisher) throw new Error(t('unknown'));
+  const rows=await api('/api/apps/'+app.id+'/schedules');
+  const row=rows.find(s=>!s.stale && s.action===name && s.expected_version===app.version);
+  return row ? publicationStatus(row,app.publisher.time_zone) : null;
+}
+async function schedulePost(app,name,foreground) {
+  const {version}=app;
+  const saved=await postStatus(app,name);
+  if (saved) return saved;
+  const action=app.spec.actions.find(a=>a.id===name);
+  const {publisher}=app;
   const {author,url,time_zone}=publisher;
   const path='/api/apps/'+app.id+'/schedules';
-  const status=row=>{
-    const state=row.enabled ? tr('已开启每日发布','Daily publishing enabled') : t('paused');
-    const last=row.last_status ? ' '+t('last')+' '+(row.last_status==='done'?tr('已完成','Completed'):t(row.last_status)) : '';
-    return state+last+(row.next_at?' '+t('next')+' '+new Date(row.next_at).toLocaleString(locale,{timeZone:time_zone})+' '+time_zone:'');
-  };
   const modal=$('#drawer');
   const active=()=>foreground() && app.version===version;
-  const saved=(await api(path)).find(row=>!row.stale && row.action===name && row.expected_version===version);
-  if (saved) return status(saved);
   if (!active() || modal.open) throw new Error(t('canceled'));
   const day=siteDay(publisher);
   app.previewAction=name;
-  const preview=app.diary?.name===name && app.diary.day===day ? app.diary.text : await ask(action.label,{},name);
+  const preview=app.diary?.name===name && app.diary.day===day ? app.diary.text : await ask(actionLabel(action),{},name);
   if (!preview || !active() || modal.open) throw new Error(t('canceled'));
   const body=titled(tr('确认公开发布','Confirm public publishing'));
   body.append(element('strong','',author),element('p','',url),
@@ -2270,7 +2298,7 @@ async function schedulePost(app,name,foreground) {
     row=next;
   }
   void taskSnapshot();
-  return status(row);
+  return publicationStatus(row,time_zone);
 }
 async function schedulesDrawer() {
   const app=current, body=drawer('schedules'), path='/api/apps/'+app.id+'/schedules';
@@ -2365,7 +2393,7 @@ async function manage() {
   if (app.spec.actions?.length) body.append(element('h3','',t('action')));
   for (const action of app.spec.actions||[]) {
     const row=element('article','receipt');
-    row.append(button(action.label,'quiet',safe(async()=>{
+    row.append(button(actionLabel(action),'quiet',safe(async()=>{
       $('#drawer').close();
       await runAction(action.id);
     })),element('p','mono',describe(action)));

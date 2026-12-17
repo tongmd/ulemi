@@ -20,7 +20,18 @@ test('only a trusted feature tap builds a checked, reusable revision', {timeout:
     <p id="result">待汇总</p>
     <button id="idle" type="button">反转</button>
     <label>排序<select id="sort" data-ulemi-feature><option value="a">升序</option><option value="b">降序</option></select></label>
-    <p id="sorted">排序前</p>`};
+    <p id="sorted">排序前</p>
+    <label id="flagLabel"><input type="checkbox" id="flag" data-ulemi-feature>标记</label>
+    <label>权重<input type="range" min="0" max="10" value="4" id="weight" data-ulemi-feature></label>
+    <p id="score">待计算</p>
+    <script>
+      const double=document.createElement('button');
+      double.id='double';
+      double.type='button';
+      double.textContent='翻倍';
+      double.dataset.ulemiFeature='';
+      document.body.append(double);
+    </script>`};
   const edits = [{find:'id="summary" type="button" data-ulemi-feature',
     replace:`id="summary" type="button" onclick="document.getElementById('result').textContent='合计 '+document.getElementById('count').textContent"`}];
   let answer = app, calls = 0, prompt;
@@ -202,4 +213,67 @@ test('only a trusted feature tap builds a checked, reusable revision', {timeout:
   await frame.locator('#add').tap();
   await frame.locator('#idle').tap();
   assert.equal(await frame.locator('#count').innerText(),'-1');
+
+  // Native change can be trusted even if a script clicked a checkbox or label.
+  // Only a matching physical interaction may compile a deferred control.
+  const flag=frame.locator('#flag'), weight=frame.locator('#weight'), score=frame.locator('#score');
+  const start=requests.length;
+  await flag.evaluate(el=>{el.click();el.closest('label').click();});
+  await weight.evaluate(el=>el.dispatchEvent(new Event('change',{bubbles:true})));
+  await frame.locator('#double').evaluate(el=>{
+    const copy=el.cloneNode();
+    copy.id='privateRuntimeID';
+    copy.textContent='privateRuntimeLabel';
+    el.after(copy);
+  });
+  await frame.locator('#privateRuntimeID').tap();
+  await delay(200);
+  assert.equal(await page.locator('#notice button').count(),0);
+  assert.equal(requests.length,start);
+  answer={edits:[{find:'id="flag" data-ulemi-feature',
+    replace:`id="flag" onchange="document.getElementById('score').textContent=this.checked?'已标记':'未标记'"`}],
+    check:[['click','flag'],['see','score','已标记']]};
+  await flag.tap();
+  await frame.locator('#flag:not([data-ulemi-feature])').waitFor();
+  assert.equal(await flag.isChecked(),true);
+  assert.equal(await score.innerText(),'已标记');
+  await flag.tap();
+  assert.equal(await score.innerText(),'未标记');
+  answer={edits:[{find:'id="weight" data-ulemi-feature',
+    replace:`id="weight" onchange="document.getElementById('score').textContent='权重 '+this.value"`}],
+    check:[['fill','weight','6'],['see','score','权重 6']]};
+  await weight.press('ArrowRight');
+  await frame.locator('#weight:not([data-ulemi-feature])').waitFor();
+  assert.equal(await score.innerText(),'权重 5');
+  await weight.press('ArrowRight');
+  assert.equal(await score.innerText(),'权重 6');
+  assert.deepEqual(requests.slice(start).map(r=>r.interaction),['flag','weight']);
+
+  // A declared dynamic ID allows an offer only. Neither arbitrary live DOM
+  // nor the button's current label is included in the revision request.
+  const double=frame.locator('#double');
+  await double.evaluate(el=>el.removeAttribute('data-ulemi-feature'));
+  await double.tap();
+  await delay(1050);
+  await double.evaluate(el=>el.replaceWith(el.cloneNode(true)));
+  await double.tap();
+  await page.locator('#notice button').waitFor();
+  assert.equal(requests.length,start+2);
+  await page.locator('#notice').evaluate(el=>el.click());
+  await double.evaluate(el=>{el.dataset.ulemiFeature='';el.textContent='privateRuntimeLabel';});
+  await double.tap();
+  await page.locator('#notice button').waitFor();
+  assert.equal(requests.length,start+2);
+  answer={edits:[{find:"double.dataset.ulemiFeature='';",
+    replace:"double.onclick=()=>document.getElementById('score').textContent='翻倍完成';"}],
+    check:[['click','double'],['see','score','翻倍完成']]};
+  await page.locator('#notice button').tap();
+  await frame.locator('#double:not([data-ulemi-feature])').waitFor();
+  assert.equal(await score.innerText(),'待计算');
+  await double.tap();
+  assert.equal(await score.innerText(),'翻倍完成');
+  assert.equal(requests.at(-1).interaction,'double');
+  assert.equal(requests.length,start+3);
+  assert.ok(!JSON.stringify(requests).includes('privateRuntime'));
+  assert.ok(!prompt.includes('privateRuntime'));
 });

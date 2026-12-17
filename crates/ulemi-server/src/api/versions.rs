@@ -160,25 +160,24 @@ pub(super) async fn rollback(
         "restored_from":target,"validation":validation});
     let activity = json!({"app_id":id,"status":"done","version":version,"restored_from":target,
         "validation":validation,"answer":format!("Restored v{target} → v{version}")});
-    let result = state
-        .store
-        .write(Mutation {
-            guards: vec![
-                Guard::Version(key.clone(), body.expected_version),
-                Guard::Missing(Table::AppVersions, destination.clone()),
-            ],
-            changes: vec![
-                Change(Table::Apps, key.clone(), Some(app.clone())),
-                Change(Table::AppVersions, destination, Some(app)),
-                Change(
-                    Table::Activity,
-                    format!("{key}/{updated:016}-{}", new_id()),
-                    Some(activity),
-                ),
-            ],
-            receipt: Some((receipt_key, receipt.clone())),
-        })
-        .await?;
+    let mut mutation = Mutation {
+        guards: vec![
+            Guard::Version(key.clone(), body.expected_version),
+            Guard::Missing(Table::AppVersions, destination.clone()),
+        ],
+        changes: vec![
+            Change(Table::Apps, key.clone(), Some(app.clone())),
+            Change(Table::AppVersions, destination, Some(app)),
+            Change(
+                Table::Activity,
+                format!("{key}/{updated:016}-{}", new_id()),
+                Some(activity),
+            ),
+        ],
+        receipt: Some((receipt_key, receipt.clone())),
+    };
+    schedules::retain_publication(&state, &id, body.expected_version, &previous, &mut mutation);
+    let result = state.store.write(mutation).await?;
     if result.as_ref() != Some(&receipt) {
         return Err(Error::Conflict.into());
     }

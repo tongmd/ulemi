@@ -49,9 +49,17 @@
   const phase=Function.prototype.call.bind(Object.getOwnPropertyDescriptor(Event.prototype,'eventPhase').get);
   // Resolve common interactions locally. Never forward keystrokes, field values
   // or arbitrary page text as requests to change an app.
-  let observing, lastMiss, building;
+  let observing, lastMiss, building, changing;
   function inspect(event) {
-    if (!event.isTrusted) return;
+    // Even a scripted checkbox.click() can generate a trusted change.
+    // Match it to the input (or its label) that received the physical action.
+    if (!event.isTrusted) {
+      if (event.type==='click') changing=null;
+      return;
+    }
+    if (event.type==='pointerdown' || event.type==='keydown') {
+      changing=event.target.closest?.('label')?.control || event.target;
+    }
     observing?.disconnect();
     observing=null;
     if (event.type==='click') gesture=event;
@@ -60,10 +68,13 @@
     const control=event.submitter || event.target.closest?.('button,[role=button],input,select,textarea,a,form,[draggable=true]');
     if (!control || control.disabled || !/^[a-zA-Z][\w.-]{0,95}$/.test(control.id)) return;
     const button=control.matches('button,[role=button]');
-    const commit=event.type==='change' && control.matches('select');
+    const commit=event.type==='change' && (control.matches('select') ||
+      (control===changing && control.matches('input[type=checkbox],input[type=range]')));
+    if (event.type==='change') changing=null;
     const deferred=control.hasAttribute('data-ulemi-feature');
     if (!(event.type==='click' && button || commit || event.type==='submit' && button || event.type==='drop')) return;
     const controlId=control.id;
+    if (document.querySelectorAll('[id="'+controlId+'"]').length!==1) return;
     if (deferred && (commit || event.type==='click')) {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -100,13 +111,13 @@
         lastMiss=null;
         return;
       }
-      if (lastMiss===control) {
+      if (lastMiss===controlId) {
         lastMiss=null;
         post({action:'unresolved',controlId});
-      } else lastMiss=control;
+      } else lastMiss=controlId;
     },900);
   }
-  for (const type of ['click','input','change','submit','keydown','drop']) addEventListener(type,inspect,true);
+  for (const type of ['pointerdown','click','input','change','submit','keydown','drop']) addEventListener(type,inspect,true);
   function interact(action,detail) {
     if (!gesture || !phase(gesture)) return Promise.reject(new Error('Tap the control to continue.'));
     gesture=null;
@@ -136,6 +147,7 @@
   const bridge = Object.freeze({
     tool(name,args={}) { return interact('tool',{name:String(name),args}); },
     openFile(file) { return interact('openFile',{file}); },
+    scheduleStatus(name) { return request('scheduleStatus',{name:String(name)},(action,data)=>post({action,...data})); },
     schedule(name) { return interact('schedule',{name:String(name)}); },
     request(prompt) { return interact('request',{prompt:String(prompt)}); },
     ai(prompt,context = {}) { return request('ai',{prompt:String(prompt),context}); },

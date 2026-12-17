@@ -74,6 +74,62 @@ fn approved(app: &Value, action: &str, version: u64) -> Api<Value> {
     Ok(json!(plan))
 }
 
+fn publication<'a>(db: &'a StoreSnapshot, path: &'a str) -> Option<&'a Value> {
+    db.prefix(Table::Preferences, path)
+        .map(|(_, row)| row)
+        .filter(|row| row["publication"].is_object())
+        .max_by_key(|row| row["expected_version"].as_u64())
+}
+
+// A public post is one host-owned step. Carry only the immediately preceding
+// approval, in the same transaction as the edit. Restoring removed behavior
+// must never revive a lapsed grant.
+pub(super) fn retain_publication(
+    state: &State,
+    id: &str,
+    version: u64,
+    spec: &AppSpec,
+    update: &mut Mutation,
+) {
+    let (Some(site), AppSpec::Html { actions, .. }) = (&state.publisher, spec) else {
+        return;
+    };
+    if version == 0
+        || !actions
+            .iter()
+            .any(|a| matches!(a.steps.as_slice(), [ulemi_core::Step::DailyPost { .. }]))
+    {
+        return;
+    }
+    let db = state.store.snapshot();
+    let path = prefix(id);
+    let prior = publication(&db, &path);
+    let key = match prior.and_then(|s| s["id"].as_str()) {
+        Some(sid) => format!("{path}{sid}"),
+        None => format!("{path}post-{version}"),
+    };
+    // A concurrent approval, pause or timer claim must not be overwritten.
+    update.guards.push(Guard::Expected(
+        Table::Preferences,
+        key.clone(),
+        prior.cloned(),
+    ));
+    if let Some(raw) = prior
+        && raw["expected_version"] == version
+        && raw["publication"] == site.view()
+        && let Some(action) = actions.iter().find(|a| raw["action"] == a.id)
+        && raw["approved"]["steps"] == json!(action.steps)
+    {
+        let mut next = raw.clone();
+        next["expected_version"] = json!(version + 1);
+        next["approved"] = json!(action);
+        next["prompt"] = json!(action.label);
+        update
+            .changes
+            .push(Change(Table::Preferences, key, Some(next)));
+    }
+}
+
 // Order unread results newest first. These are pointers into the immutable
 // job history. Displaying one batch never acknowledges a different one.
 fn results(app: &str, id: &str) -> String {
@@ -147,12 +203,18 @@ pub(super) async fn mark_read(
     }
     let db = state.store.snapshot();
     let s = read(db.get(Table::Preferences, &key).ok_or(Error::Missing)?)?;
-    Ok(Json(s.view(&db, app_row(&db, &app)?)))
+    Ok(Json(s.view(&state, &db, app_row(&db, &app)?)))
 }
 
 impl Schedule {
-    fn current(&self, app: &Value) -> bool {
-        approved(app, &self.action, self.expected_version).is_ok_and(|plan| plan == self.approved)
+    fn current(&self, state: &State, app: &Value) -> bool {
+        self.publication.as_ref().is_none_or(|p| {
+            state
+                .publisher
+                .as_ref()
+                .is_some_and(|site| *p == site.view())
+        }) && approved(app, &self.action, self.expected_version)
+            .is_ok_and(|plan| plan == self.approved)
     }
 
     fn request_id(&self, slot: u64) -> String {
@@ -164,8 +226,8 @@ impl Schedule {
         db.get(Table::Jobs, &format!("turn/{}/{rid}", self.app_id))
     }
 
-    fn view(&self, db: &StoreSnapshot, app: &Value) -> Value {
-        let stale = !self.current(app);
+    fn view(&self, state: &State, db: &StoreSnapshot, app: &Value) -> Value {
+        let stale = !self.current(state, app);
         let active = self.enabled && !stale;
         let job = self.last_job(db);
         let last = self.last_at.map(|slot| self.request_id(slot));
@@ -254,7 +316,7 @@ pub(super) async fn all(Extract(state): Extract<State>) -> Api<Json<Value>> {
         let Ok(app) = app_row(&db, &s.app_id) else {
             continue;
         };
-        let mut row = s.view(&db, app);
+        let mut row = s.view(&state, &db, app);
         if let Some(job) = s.last_job(&db) {
             row["summary"] = json!(
                 job["answer"]
@@ -277,7 +339,7 @@ pub(super) async fn list(
     let app = app_row(&db, &id)?;
     let rows = db
         .prefix(Table::Preferences, &prefix(&id))
-        .map(|(_, raw)| Ok(read(raw)?.view(&db, app)))
+        .map(|(_, raw)| Ok(read(raw)?.view(&state, &db, app)))
         .collect::<Api<Vec<_>>>()?;
     Ok(Json(Value::Array(rows)))
 }
@@ -299,11 +361,9 @@ pub(super) async fn create(
         ));
     }
     let version = input.expected_version;
-    let plan = approved(
-        app_row(&state.store.snapshot(), &id)?,
-        &input.action,
-        version,
-    )?;
+    let db = state.store.snapshot();
+    let app = app_row(&db, &id)?;
+    let plan = approved(app, &input.action, version)?;
     if let Some(ref zone) = input.time_zone
         && zone.parse::<chrono_tz::Tz>().is_err()
     {
@@ -322,6 +382,7 @@ pub(super) async fn create(
     }
     let post = plan["steps"][0]["op"] == "daily_post";
     let mut first = input.first_at;
+    let mut previous = None;
     if post {
         let site = state
             .publisher
@@ -342,15 +403,28 @@ pub(super) async fn create(
                 input.first_at,
             )
             .ok_or_else(|| Fault::bad("Invalid publishing time"))?;
+        if let Some(raw) = publication(&db, &prefix(&id)) {
+            let existing = read(raw)?;
+            if existing.current(&state, app) {
+                if existing.approved != plan {
+                    return Err(Error::Conflict.into());
+                }
+                return Ok(Json(existing.view(&state, &db, app)));
+            }
+            previous = Some(raw.clone());
+        }
     } else if input.publication.is_some() {
         return Err(Fault::bad("The selected action cannot publish"));
     }
+    drop(db);
     let mut schedule = Schedule {
         publication: input.publication,
         topic,
         time_zone: input.time_zone,
-        // All devices approving this version share one publication slot.
-        id: if post {
+        // All devices share one publication slot, even across revisions.
+        id: if let Some(raw) = &previous {
+            raw["id"].as_str().ok_or(Error::Storage)?.to_owned()
+        } else if post {
             format!("post-{version}")
         } else {
             new_id()
@@ -375,16 +449,22 @@ pub(super) async fn create(
     }
     let path = prefix(&id);
     let key = format!("{path}{}", schedule.id);
+    let prune = previous
+        .is_some()
+        .then(|| (Table::Activity, results(&id, &schedule.id)));
     let creation = state
         .store
-        .write(Mutation {
-            guards: vec![
-                Guard::Version(account_key(&id), version),
-                Guard::Missing(Table::Preferences, key.clone()),
-            ],
-            changes: vec![Change(Table::Preferences, key, Some(json!(schedule)))],
-            receipt: Some((format!("{path}{}", input.request_id), json!(schedule.id))),
-        })
+        .write_pruning(
+            Mutation {
+                guards: vec![
+                    Guard::Version(account_key(&id), version),
+                    Guard::Expected(Table::Preferences, key.clone(), previous),
+                ],
+                changes: vec![Change(Table::Preferences, key, Some(json!(schedule)))],
+                receipt: Some((format!("{path}{}", input.request_id), json!(schedule.id))),
+            },
+            prune.into_iter().collect(),
+        )
         .await;
     let db = state.store.snapshot();
     let schedule_id = match creation {
@@ -407,7 +487,7 @@ pub(super) async fn create(
     {
         return Err(Error::Conflict.into());
     }
-    Ok(Json(saved.view(&db, app_row(&db, &id)?)))
+    Ok(Json(saved.view(&state, &db, app_row(&db, &id)?)))
 }
 
 fn lookup(store: &Store, app: &str, id: &str) -> Api<(String, Value)> {
@@ -442,7 +522,7 @@ pub(super) async fn update(
 ) -> Api<Json<Value>> {
     let (key, old) = lookup(&state.store, &app, &id)?;
     let mut s = read(&old)?;
-    if input.enabled && !s.current(app_row(&state.store.snapshot(), &app)?) {
+    if input.enabled && !s.current(&state, app_row(&state.store.snapshot(), &app)?) {
         return Err(Error::Conflict.into());
     }
     if s.enabled != input.enabled {
@@ -455,7 +535,7 @@ pub(super) async fn update(
         state.store.write(change(key, old, Some(&s))).await?;
     }
     let db = state.store.snapshot();
-    Ok(Json(s.view(&db, app_row(&db, &app)?)))
+    Ok(Json(s.view(&state, &db, app_row(&db, &app)?)))
 }
 
 pub(super) async fn remove(
@@ -486,7 +566,7 @@ async fn dispatch(state: State, key: String, at: u64) -> Api<()> {
     let mut s = read(&old)?;
     let slot = {
         let db = state.store.snapshot();
-        if !s.enabled || !s.current(app_row(&db, &s.app_id)?) {
+        if !s.enabled || !s.current(&state, app_row(&db, &s.app_id)?) {
             return Ok(());
         }
         let job = s.last_job(&db);
@@ -577,7 +657,7 @@ pub(super) fn check_publication(
         || !s.enabled
         || action != s.action
         || s.last_at != context["slot"].as_u64()
-        || !app_row(&db, app).is_ok_and(|a| s.current(a))
+        || !app_row(&db, app).is_ok_and(|a| s.current(state, a))
     {
         return Err("Publication approval changed".into());
     }
@@ -615,7 +695,7 @@ pub(super) async fn paper_search<F: Future<Output = Result<Value, String>> + Sen
             || schedule.topic.as_deref() != Some(query)
             || schedule.last_at.is_none()
             || schedule.last_at != context["slot"].as_u64()
-            || !app_row(&db, app).is_ok_and(|a| schedule.current(a))
+            || !app_row(&db, app).is_ok_and(|a| schedule.current(state, a))
         {
             return Err("Schedule is no longer active".into());
         }
@@ -705,6 +785,83 @@ mod tests {
             .map(|v| v.0)
     }
 
+    #[tokio::test]
+    async fn changed_publisher_requires_fresh_approval_for_the_same_slot() {
+        let (_dir, mut state) = setup().await;
+        let app = json!({"id":"pack","version":1,"spec":{"mode":"html","title":"Journal",
+            "html":"<p>Journal</p>","actions":[
+                {"id":"other","label":"Other","steps":[{"op":"daily_post","at":"22:00"}]},
+                {"id":"post","label":"Preview","steps":[{"op":"daily_post","at":"22:00"}]}]}});
+        state
+            .store
+            .write(Mutation {
+                changes: vec![Change(Table::Apps, account_key("pack"), Some(app))],
+                ..Mutation::default()
+            })
+            .await
+            .unwrap();
+        let site = |author, url| {
+            Arc::new(publisher::Publisher {
+                repository: "team/journal".into(),
+                author: String::from(author),
+                url: String::from(url),
+                style: "brief".into(),
+                time_zone: chrono_tz::Asia::Shanghai,
+            })
+        };
+        let consent = |s: &State, id: &str| Create {
+            publication: s.publisher.as_ref().map(|p| p.view()),
+            expected_version: 1,
+            action: "post".into(),
+            request_id: id.into(),
+            first_at: now() as u64,
+            interval_ms: 86_400_000,
+            time_zone: Some("Asia/Shanghai".into()),
+            ..input()
+        };
+        state.publisher = Some(site("Writer", "https://example.org"));
+        let original = submit(&state, consent(&state, "first")).await.unwrap();
+        let other = Create {
+            action: "other".into(),
+            ..consent(&state, "second")
+        };
+        assert_eq!(
+            submit(&state, other).await.unwrap_err().0,
+            StatusCode::CONFLICT
+        );
+        for changed in [
+            None,
+            Some(site("Other", "https://example.org")),
+            Some(site("Writer", "https://example.net")),
+        ] {
+            state.publisher = changed;
+            let Json(rows) = all(Extract(state.clone())).await.unwrap();
+            assert_eq!(rows[0]["stale"], true);
+            assert_eq!(rows[0]["enabled"], false);
+            assert!(rows[0]["next_at"].is_null());
+            let key = format!("{}{}", prefix("pack"), original["id"].as_str().unwrap());
+            dispatch(state.clone(), key, now() as u64).await.unwrap();
+            assert!(
+                state
+                    .store
+                    .snapshot()
+                    .prefix(Table::Jobs, "turn/")
+                    .next()
+                    .is_none()
+            );
+        }
+        let (a, b) = tokio::join!(
+            submit(&state, consent(&state, "deviceA")),
+            submit(&state, consent(&state, "deviceB"))
+        );
+        let approved = a.unwrap();
+        assert_eq!(approved, b.unwrap());
+        assert_eq!(approved["enabled"], true);
+        assert_eq!(approved["id"], original["id"]);
+        let Json(rows) = list(Extract(state), Path("pack".into())).await.unwrap();
+        assert_eq!(rows, json!([approved]));
+    }
+
     #[test]
     fn local_morning_survives_both_dst_changes() {
         let ts = |s: &str| {
@@ -742,10 +899,10 @@ mod tests {
         let (_, raw) = lookup(&state.store, "pack", row["id"].as_str().unwrap()).unwrap();
         let schedule = read(&raw).unwrap();
         let mut app = app_row(&state.store.snapshot(), "pack").unwrap().clone();
-        assert!(schedule.current(&app));
+        assert!(schedule.current(&state, &app));
         app["spec"]["actions"][0]["steps"][0] = json!({"op":"checked","field":"items"});
         assert!(approved(&app, "remaining", 1).is_ok());
-        assert!(!schedule.current(&app));
+        assert!(!schedule.current(&state, &app));
         app["spec"]["actions"][0]["steps"][0] = json!({"op":"selected"});
         assert!(workflow::resolve(&app["spec"], "remaining").is_ok());
         assert!(approved(&app, "remaining", 1).is_err());
