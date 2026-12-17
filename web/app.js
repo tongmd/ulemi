@@ -1078,6 +1078,7 @@ async function askDesk(prompt,restore,owner,retry) {
       turn.dataset.answered = '';
       pending.remove();
       showAnswer(turn,row);
+      if (owner) revealReply(turn);
       if (row.remembered && !row.automatic) turn.append(element('small','',t('remembered')));
       if (turn === turns.lastChild) turns.scrollTop = Math.max(0,turn.offsetTop - turns.offsetTop - 16);
       return;
@@ -1158,6 +1159,12 @@ function markTile(tile,id) {
   tile.dataset.state = ['failed','canceled','interrupted'].includes(status) ? 'failed' : status;
   tile.setAttribute('aria-label',tile.title+(status ? '  '+t(status) : ''));
 }
+function revealReply(turn) {
+  const panel=$('#reply'), answer=turn.querySelector('.desk-answer');
+  if (!answer || !panel.contains(answer) || panel.hidden) return;
+  const bounds=panel.getBoundingClientRect(), top=answer.getBoundingClientRect().top;
+  if (top+48>bounds.bottom) panel.scrollTop+=top-bounds.top-6;
+}
 function showProgress() {
   if (!current) return;
   const id = current.id, reply = $('#reply'), row = latest.get(id);
@@ -1174,6 +1181,7 @@ function showProgress() {
         void sendNext();
       }),app.chat);
       reply.scrollTop=0;
+      revealReply(app.chat);
     }
     return;
   }
@@ -2249,8 +2257,18 @@ async function schedulePost(app,name,foreground) {
     }));
   });
   if (!approved || !active() || day!==siteDay(publisher)) throw new Error(t('canceled'));
-  const row=await api(path,'POST',{request_id:requestId(),action:name,expected_version:version,
+  let row=await api(path,'POST',{request_id:requestId(),action:name,expected_version:version,
     confirmed:true,interval_ms:86400000,first_at:Date.now(),time_zone,publication:publisher});
+  // Only refresh the receipt. A slow or lost response must never repeat a publication.
+  for (const delay of [750,1250,2000,3000,5000]) {
+    if (!active() || !['queued','running'].includes(row.last_status)) break;
+    await new Promise(resolve=>setTimeout(resolve,delay));
+    const schedules=await api(path).catch(()=>null);
+    if (!schedules) break;
+    const next=schedules.find(s=>s.id===row.id);
+    if (!next || next.stale) throw new Error(t('changed'));
+    row=next;
+  }
   void taskSnapshot();
   return status(row);
 }

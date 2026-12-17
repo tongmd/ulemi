@@ -612,6 +612,19 @@ test('app controls and composer use the current workspace without tool declarati
   assert.deepEqual((await request).postDataJSON().focus,{id:app_id,version:1});
   await page.locator('#reply .connection-card[data-target="all"] .connection-line').first().waitFor();
   assert.equal(await page.locator('#desk-turns .connection-card').count(),0);
+  // A long question must not hide the start of the answer under the keyboard.
+  await page.setViewportSize({width:320,height:399});
+  await page.route('**/api/desk',route=>route.request().method()==='POST'
+    ? route.fulfill({json:{prompt:route.request().postDataJSON().prompt,status:'done',intent:'answered',answer:'首行可见'}})
+    : route.continue());
+  await page.fill('#goal','请解释这段文字。'.repeat(10));
+  await page.tap('#create');
+  const answer=page.locator('#reply .desk-answer').filter({hasText:'首行可见'});
+  await answer.waitFor();
+  assert.ok(await answer.evaluate(node=>{
+    const p=node.closest('#reply').getBoundingClientRect(), line=node.querySelector('p').getBoundingClientRect();
+    return line.top>=p.top && line.bottom<=p.bottom;
+  }));
 });
 
 for (const drops of [1, 3]) test('assistant rename survives ' + (drops === 1 ? 'a lost reply' : 'three lost replies and manual retry'), {timeout: 30000}, async t => {

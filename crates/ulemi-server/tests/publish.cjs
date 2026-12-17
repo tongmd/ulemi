@@ -135,6 +135,7 @@ console.log(JSON.stringify({content:{path:args[3].split('/contents/')[1]},commit
   assert.equal(row.last_status,'done',JSON.stringify(row));
   assert.equal(row.next_at,expected);
   assert.equal(row.last_at,data.first_at);
+  await frame.locator('#result').filter({hasText:'已完成'}).waitFor();
   // Lost replies replay the same request. Other tabs use independent IDs.
   await Promise.all(Array.from({length:8},async(_,i)=>{
     const again=await page.request.post(path,{data:i%2 ? data : {...data,request_id:'tab-'+i, first_at:Date.now()}});
